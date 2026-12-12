@@ -63,12 +63,20 @@ Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
 An edit confined to a nested function belongs to that inner function.
 When declarations share a line, the lookup uses their syntax byte
-ranges. A replacement excludes the common prefix and suffix. Changing
-the declaration itself on that line still counts as an added line,
+ranges. For every hunk, the comparison first separates each function's
+own bytes from those of its neighbors and nested items. Each name at
+the corresponding unchanged line or in that replacement can match only
+once. Common prefixes and suffixes are compared within one function,
+including when the number of lines changes. Changing the declaration
+itself on that line still counts as an added line,
 including when a function name or parameter list is shortened.
 Changes spanning multiple declarations can select each of them.
 A removed guard belongs to its original function even if a nested item
-immediately follows it.
+immediately follows it. For syntax-detected operations the parsed
+function bounds also disambiguate an operation that follows a nested
+helper on the same line. Local, repository and external diff review use
+the same parsed owner. A corrected owner can change the card ID. Review
+the current finding before updating a baseline or reusing prior evidence.
 Line comparisons normalize CRLF. The identity covers the original bytes.
 
 The analysis uses selected Rust sources and tests, the root manifest and

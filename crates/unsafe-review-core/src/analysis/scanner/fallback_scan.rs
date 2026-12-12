@@ -273,7 +273,7 @@ fn is_comment_line(line: &str) -> bool {
 struct FallbackShadowInput<'a> {
     lines: &'a [&'a str],
     syntax_sites: &'a [super::DetectedSyntaxSite],
-    syntax_index: &'a SyntaxSiteIndex,
+    syntax_index: &'a SyntaxSiteIndex<'a>,
     idx: usize,
     line_no: usize,
     detection_trimmed: &'a str,

@@ -42,25 +42,6 @@ fn spans(owners: &[OwnerRange]) -> Vec<(usize, usize, usize)> {
     fragments(owners, |owner| (owner.start_line, owner.end_line))
 }
 
-// Find each changed byte in its innermost syntax range. A nested
-// edit must not make the containing function look newly introduced.
-fn changed_lines(
-    owners: &[OwnerRange],
-    starts: &[usize],
-    edits: &[(usize, usize)],
-) -> Vec<Option<usize>> {
-    let mut result = vec![None; owners.len()];
-    for (start, end, id) in fragments(owners, |owner| (owner.syntax_start, owner.syntax_end - 1)) {
-        let visible = edits.partition_point(|&(first, _)| first <= end);
-        if let Some(&(_, last)) = edits[..visible].last()
-            && last >= start
-        {
-            result[id] = Some(offset_to_line(end.min(last), starts));
-        }
-    }
-    result
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct Impact {
     removed: bool,
@@ -99,55 +80,15 @@ impl LocalOwners {
 }
 
 mod edits;
-use edits::Edits;
 
 pub(crate) fn changed_owner_ranges(
     text: &str,
     previous: &str,
     changes: &imara_diff::Diff,
 ) -> LocalOwners {
-    let starts = line_starts(text);
-    let old_starts = line_starts(previous);
-    let edits = Edits::new(previous, &old_starts, text, &starts, changes);
-    let mut removed = BTreeMap::<String, BTreeSet<usize>>::new();
-    let mut shortened = BTreeSet::new();
-    if !edits.before.is_empty() {
-        let owners = owner_ranges(previous);
-        let lost = changed_lines(&owners, &old_starts, &edits.before);
-        for (owner, line) in owners.into_iter().zip(lost) {
-            shortened.extend(edits.shortened_signature(owner.syntax_start, owner.signature_end));
-            // The next line can belong to a different item. Carry removal
-            // evidence across a surviving line of the same named owner.
-            if line.is_some()
-                && let Some(anchor) = edits.survivor(owner.start_line, owner.end_line)
-            {
-                removed.entry(owner.name).or_default().insert(anchor);
-            }
-        }
-    }
     let owners = owner_ranges(text);
     let ranges = spans(&owners);
-    let added = changed_lines(&owners, &starts, &edits.after);
-    let impacts: Vec<_> = owners
-        .iter()
-        .zip(added)
-        .map(|(owner, last_added)| Impact {
-            // A shortened function name cannot be matched by its old name.
-            // Use its surviving signature's byte range on this side instead.
-            last_added: last_added.max(
-                shortened
-                    .range(owner.syntax_start..=owner.signature_end)
-                    .next_back()
-                    .map(|&offset| offset_to_line(offset, &starts)),
-            ),
-            removed: removed.get(&owner.name).is_some_and(|anchors| {
-                anchors
-                    .range(owner.start_line..=owner.end_line)
-                    .next()
-                    .is_some()
-            }),
-        })
-        .collect();
+    let impacts = edits::compare(previous, text, &owners, changes);
     LocalOwners {
         fragments: ranges
             .into_iter()
@@ -193,6 +134,66 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn selected(before: &str, after: &str) -> Vec<(String, bool)> {
+        let old = before.replace("\r\n", "\n");
+        let new = after.replace("\r\n", "\n");
+        let input = InternedInput::new(old.as_str(), new.as_str());
+        let mut diff = Diff::compute(Algorithm::Myers, &input);
+        diff.postprocess_lines(&input);
+        let owners = changed_owner_ranges(after, before, &diff);
+        owner_ranges(after)
+            .into_iter()
+            .filter_map(|o| {
+                let (touched, changed) =
+                    owners.function(o.syntax_start, o.syntax_end, o.start_line)?;
+                touched.then_some((o.name, changed))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sibling_placement_and_line_endings_cannot_lend_or_hide_declaration_edits() {
+        let sibling = "pub unsafe fn adjacent() {}";
+        for separator in [" ", "\n", "\r\n"] {
+            for other in ["", "pub unsafe fn deleted() {}\n"] {
+                for (from, to, name, changed) in [
+                    ("fn first() {}", "fn firs() {}", "firs", true),
+                    ("fn café() {}", "fn caf() {}", "caf", true),
+                    ("fn read(x: u8) {}", "fn read() {}", "read", true),
+                    (
+                        "fn read() {\n    check();\n}",
+                        "fn read() {}",
+                        "read",
+                        false,
+                    ),
+                ] {
+                    let old = format!("pub unsafe {from}{separator}{other}{sibling}\n");
+                    let new = format!("pub unsafe {to}{separator}{sibling}\n");
+                    assert_eq!(
+                        selected(&old, &new),
+                        [(name.to_string(), changed)],
+                        "{old:?} -> {new:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adding_or_deleting_siblings_does_not_reselect_the_survivor() {
+        for (before, after) in [
+            ("fn first() {} fn second() {}", "fn second() {}"),
+            ("fn first() {} fn second() {}", "fn first() {}"),
+            ("fn outer() {\n    fn nested() {}\n}\n", "fn outer() {\n}\n"),
+            ("fn outer() { fn nested() {} }\n", "fn outer() { }\n"),
+        ] {
+            assert!(selected(before, after).is_empty(), "{before}");
+            let added = selected(after, before);
+            assert_eq!(added.len(), 1, "{before} -> {added:?}");
+            assert!(added[0].1);
         }
     }
 }

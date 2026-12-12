@@ -48,6 +48,8 @@ pre-publish #2250); not in the published 0.5.0 crates.
   changes against that index, and includes untracked Rust files in combined
   worktree review. Follow-up commands for individual cards verify the original
   change set before showing details. Policy reports use the selected ledgers.
+  Parsed operations use the enclosing function even when items share a
+  line. A corrected owner can change the card ID across scan modes.
   Rust callers constructing an `AnalyzeOutput` literal for a checkout should
   set the new `local_source` field to `None`. Working comparisons disable
   configured Git clean and process drivers and skip submodule contents.

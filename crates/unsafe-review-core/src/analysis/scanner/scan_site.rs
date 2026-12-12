@@ -197,40 +197,55 @@ pub(super) fn syntax_site(
     repo_mode: bool,
     lines: &[&str],
     detected: DetectedSyntaxSite,
+    function: Option<&crate::analysis::syntax::FunctionRange>,
 ) -> Option<ScannedSite> {
-    let local_function = if !repo_mode && detected.kind == UnsafeSiteKind::UnsafeFn {
-        diff.and_then(|d| d.local_owners.get(rel))
-            .and_then(|owners| owners.function(detected.start, detected.end, detected.line))
-    } else {
-        None
+    let function = function.filter(|_| {
+        matches!(
+            detected.kind,
+            UnsafeSiteKind::UnsafeFn
+                | UnsafeSiteKind::UnsafeBlock
+                | UnsafeSiteKind::Operation
+                | UnsafeSiteKind::FfiCall
+        )
+    });
+    let local = function.and_then(|f| {
+        diff.filter(|_| !repo_mode)
+            .and_then(|d| d.local_owners.get(rel))
+            .and_then(|owners| owners.function(f.start, f.end, detected.line))
+    });
+    let on_added_line = || {
+        site_on_added_lines(
+            diff,
+            repo_mode,
+            rel,
+            detected.line,
+            detected.end_line,
+            &detected.kind,
+        )
     };
-    let changed = match local_function {
+    let changed = match local {
         Some((false, _)) => return None,
-        Some((true, changed)) => changed,
-        None => {
-            if !site_in_scope(
-                diff,
-                repo_mode,
-                rel,
-                detected.line,
-                detected.end_line,
-                &detected.kind,
-            ) {
-                return None;
-            }
-            site_on_added_lines(
-                diff,
-                repo_mode,
-                rel,
-                detected.line,
-                detected.end_line,
-                &detected.kind,
-            )
+        Some((true, added)) => {
+            added && (detected.kind == UnsafeSiteKind::UnsafeFn || on_added_line())
         }
+        None if site_in_scope(
+            diff,
+            repo_mode,
+            rel,
+            detected.line,
+            detected.end_line,
+            &detected.kind,
+        ) =>
+        {
+            on_added_line()
+        }
+        None => return None,
     };
 
     let idx = detected.line.saturating_sub(1);
-    let owner = syntax_owner(&detected, lines, idx);
+    let owner = function
+        .map(|f| f.name.clone())
+        .or_else(|| syntax_owner(&detected, lines, idx));
     let visibility = visibility_for_snippet(&detected.source_snippet).to_string();
     let public_api_surface = is_public_api_surface(&detected.kind, &detected.source_snippet);
     let context_before = context_before_site(lines, idx);

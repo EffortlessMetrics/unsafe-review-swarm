@@ -224,6 +224,108 @@ fn shortening_an_unsafe_declaration_still_selects_its_exact_node() -> Result<(),
 }
 
 #[test]
+fn unequal_replacements_preserve_the_exact_surviving_declaration() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-surviving-declaration")?;
+    let file = root.join("src/lib.rs");
+    for (before, after, name, line, changed) in [
+        (
+            "pub unsafe fn first() {}\nfn helper() {}\n",
+            "pub unsafe fn firs() {}\n",
+            "firs",
+            1,
+            true,
+        ),
+        (
+            "pub unsafe fn read(p: *const u8) {\n    assert!(!p.is_null());\n}\n",
+            "pub unsafe fn read(p: *const u8) {}\n",
+            "read",
+            1,
+            false,
+        ),
+        (
+            "pub unsafe fn read() {\n    unsafe fn read() {\n        assert!(false);\n        let _ = 2;\n    }\n}\n",
+            "pub unsafe fn read() {\n    unsafe fn read() {\n        let _ = 2;\n    }\n}\n",
+            "read",
+            2,
+            false,
+        ),
+    ] {
+        fs::write(&file, before)?;
+        run_git(&root, &["commit", "-qam", "before"])?;
+        fs::write(&file, after)?;
+        for scope in ["--unstaged", "--worktree", "--staged"] {
+            if scope == "--staged" {
+                run_git(&root, &["add", "src/lib.rs"])?;
+            }
+            let work = work_json(&root, scope)?;
+            let index = agent_index(&root, &[scope])?;
+            assert_eq!(work["changeset"], index["changeset"]);
+            let cards = work["cards"].as_array().ok_or("missing cards")?;
+            let tasks = index["tasks"].as_array().ok_or("missing tasks")?;
+            assert_eq!(cards.len(), 1, "{scope} {after}");
+            assert_eq!(tasks.len(), 1, "{scope} {after}");
+            assert_eq!(cards[0]["site"]["owner"], name);
+            assert_eq!(cards[0]["site"]["line"], line);
+            assert_eq!(tasks[0]["card_id"], cards[0]["id"]);
+            assert_eq!(tasks[0]["changed"], changed, "{scope} {after}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_operation_after_a_nested_function_keeps_its_enclosing_owner() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-operation-owner")?;
+    let file = root.join("src/lib.rs");
+    let before = concat!(
+        "pub fn read(p: *const u8) -> u8 {\n",
+        "    assert!(!p.is_null());\n",
+        "    fn helper() {} unsafe { *p }\n",
+        "}\n",
+    );
+    fs::write(&file, before)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&file, before.replace("    assert!(!p.is_null());\n", ""))?;
+    let work = work_json(&root, "--unstaged")?;
+    let tasks = agent_index(&root, &["--unstaged"])?;
+    let cards = work["cards"].as_array().ok_or("missing cards")?;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["site"]["owner"], "read");
+    assert_eq!(tasks["tasks"][0]["changed"], false);
+    assert_eq!(tasks["tasks"][0]["card_id"], cards[0]["id"]);
+    let full = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .args(["unsafe-review", "repo", "--root"])
+            .arg(&root)
+            .arg("--json"),
+    )?;
+    let repo: Value = serde_json::from_slice(&full.stdout)?;
+    assert_eq!(repo["cards"][0]["id"], cards[0]["id"]);
+    // Editing just the helper must not pull the surviving read back in.
+    fs::write(&file, before.replace("helper", "other"))?;
+    assert_eq!(
+        work_json(&root, "--unstaged")?["cards"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn adding_a_function_to_an_existing_file_introduces_its_operations() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-added-function")?;
+    let file = root.join("src/lib.rs");
+    let old = "pub fn old() {}\n";
+    fs::write(&file, old)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&file, format!("{old}{STAGED}"))?;
+    let index = agent_index(&root, &["--unstaged"])?;
+    let tasks = index["tasks"].as_array().ok_or("missing tasks")?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t["changed"] == true));
+    Ok(())
+}
+
+#[test]
 fn unstaged_does_not_inherit_the_adjacent_staged_function() -> Result<(), Box<dyn Error>> {
     let (_temp, root) = work_fixture_repo("snapshot-adjacent")?;
     fs::write(root.join("src/lib.rs"), STAGED)?;

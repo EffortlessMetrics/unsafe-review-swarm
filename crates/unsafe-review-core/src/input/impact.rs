@@ -181,6 +181,8 @@ struct OwnerRange {
     /// Exact syntax byte range, used to distinguish functions sharing a line.
     syntax_start: usize,
     syntax_end: usize,
+    /// Declaration anchor, independent of any attached docs or attributes.
+    name_start: usize,
     /// Exclusive end of the signature, before the opening body brace.
     signature_end: usize,
     /// First line including attached doc and attribute lines.
@@ -266,6 +268,7 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
             name: name.text().to_string(),
             syntax_start: text_size_to_usize(range.start()),
             syntax_end: text_size_to_usize(range.end()),
+            name_start: text_size_to_usize(name.syntax().text_range().start()),
             signature_end: body_start.unwrap_or_else(|| text_size_to_usize(range.end())),
             start_line,
             body_line,

@@ -43,7 +43,7 @@ pub(crate) struct NonNullDecisions {
 /// travels with the syntax coverage it constrains.
 pub(crate) struct FallbackDispatch<'a> {
     pub(crate) syntax_sites: &'a [super::DetectedSyntaxSite],
-    pub(crate) syntax_index: &'a super::syntax_scan::SyntaxSiteIndex,
+    pub(crate) syntax_index: &'a super::syntax_scan::SyntaxSiteIndex<'a>,
     pub(crate) nonnull: &'a NonNullDecisions,
     pub(crate) entries: Vec<FallbackEntry>,
 }
