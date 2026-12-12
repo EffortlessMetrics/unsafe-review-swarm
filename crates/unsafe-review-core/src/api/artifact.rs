@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Create missing parent directories for an explicit output path.
-pub fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -61,6 +61,15 @@ fn temporary_sibling(path: &Path, destination: Option<&Path>) -> io::Result<(Pat
         io::ErrorKind::AlreadyExists,
         "could not reserve a temporary file",
     ))
+}
+
+/// Test writing and deleting a fresh file without touching prior artifacts.
+pub fn probe_directory(dir: &Path) -> io::Result<()> {
+    let (path, mut file) = temporary_sibling(&dir.join(".doctor-write-check"), None)?;
+    let result = file.write_all(b"ok");
+    drop(file);
+    fs::remove_file(path)?;
+    result
 }
 
 /// Stage a complete sibling and rename it over the requested output.

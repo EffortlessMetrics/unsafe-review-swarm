@@ -1,4 +1,5 @@
 use crate::command::{Format, InitOptions};
+use crate::output_file;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,14 +15,8 @@ pub(super) fn run(options: InitOptions) -> Result<(), String> {
         .map_err(|err| format!("failed to render init proposal: {err}"))?;
 
     if let Some(out_dir) = options.out {
-        fs::create_dir_all(&out_dir).map_err(|err| {
-            format!(
-                "failed to create init proposal directory {}: {err}",
-                out_dir.display()
-            )
-        })?;
         let output = out_dir.join(PROPOSAL_FILE);
-        fs::write(&output, format!("{json_text}\n"))
+        output_file::replace(&output, &format!("{json_text}\n"))
             .map_err(|err| format!("failed to write init proposal {}: {err}", output.display()))?;
         if matches!(&options.format, Format::Json) {
             eprintln!("Proposal written: {}", output.display());

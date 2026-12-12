@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -13,8 +12,9 @@ use unsafe_review_core::{
 };
 
 use crate::command::{CheckOptions, ConfirmOptions};
+use crate::output_file;
 
-use super::{FIRST_RUN_TRUST_BOUNDARY, card_lookup, diff_source, ensure_parent_dir};
+use super::{FIRST_RUN_TRUST_BOUNDARY, card_lookup, diff_source};
 
 const CONFIRM_LIMITATION: &str = "executed via unsafe-review confirm --allow-heavy; single local run, not site-execution proof for other configurations";
 const DEFAULT_EXPIRES_DAYS: i64 = 30;
@@ -121,9 +121,7 @@ pub(super) fn run(options: ConfirmOptions) -> Result<(), String> {
         }
     };
     let receipt_path = receipt_output_path(&options, &receipt);
-    ensure_parent_dir(&receipt_path)?;
-    fs::write(&receipt_path, receipt.to_pretty_json()?)
-        .map_err(|err| format!("write {} failed: {err}", receipt_path.display()))?;
+    output_file::replace(&receipt_path, &receipt.to_pretty_json()?)?;
     println!("unsafe-review confirm");
     println!("card: {}", card.id.0);
     println!("route: {}", kind.as_str());
@@ -569,8 +567,7 @@ fn write_raw_output_log(root: &Path, card_id: &str, output: &str) -> Result<Stri
         return Ok("; no command output was captured".to_string());
     }
     let path = confirm_log_path(root, card_id);
-    ensure_parent_dir(&path)?;
-    fs::write(&path, output).map_err(|err| format!("write {} failed: {err}", path.display()))?;
+    output_file::replace(&path, output)?;
     Ok(format!("; raw output saved at {}", path.display()))
 }
 
@@ -689,6 +686,24 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn confirm_log_replaces_a_stale_hard_link() -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            std::env::temp_dir().join(format!("unsafe-review-confirm-log-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let source = root.join("original");
+        fs::write(&source, "existing")?;
+        let log = confirm_log_path(&root, "card");
+        fs::create_dir_all(log.parent().ok_or("missing parent")?)?;
+        fs::hard_link(&source, &log)?;
+        write_raw_output_log(&root, "card", "captured output")?;
+        assert_eq!(fs::read_to_string(source)?, "existing");
+        assert_eq!(fs::read_to_string(log)?, "captured output");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn parse_command_line_splits_env_assignments_and_argv() -> Result<(), String> {

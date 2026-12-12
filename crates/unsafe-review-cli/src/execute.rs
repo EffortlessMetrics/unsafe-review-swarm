@@ -5,7 +5,7 @@ use crate::command::{
     ContextQuery, DiffInput, EnvFeatureSelect, ExternalPrSetupOptions, FirstPrOptions, Format,
     OutcomeOptions, ReceiptTemplateOptions, SavedOutputReceiptOptions, SubcommandHelpTarget,
 };
-use crate::output_file::{self, ensure_parent_dir};
+use crate::output_file;
 use serde_json::json;
 use std::fs;
 use std::io::{self, Read, Write as _};
@@ -1366,10 +1366,7 @@ fn artifact_dir_writable(root: &Path) -> bool {
     if fs::create_dir_all(&artifact_dir).is_err() {
         return false;
     }
-    let probe = artifact_dir.join(format!(".doctor-write-check-{}", std::process::id()));
-    let wrote = fs::write(&probe, b"ok")
-        .and_then(|_| fs::remove_file(&probe))
-        .is_ok();
+    let wrote = output_file::probe_directory(&artifact_dir).is_ok();
     if !artifact_existed {
         let _ = fs::remove_dir(&artifact_dir);
     }
@@ -3368,6 +3365,26 @@ mod tests {
         let resolved = resolve_diff_path(root, diff);
 
         assert_eq!(resolved, PathBuf::from("/tmp/patch.diff"));
+    }
+
+    #[test]
+    fn doctor_probe_preserves_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("unsafe-review-doctor-{pid}"));
+        fs::create_dir(&root)?;
+        let dir = root.join("target/unsafe-review");
+        fs::create_dir_all(&dir)?;
+        let stale = dir.join(format!(".doctor-write-check-{pid}"));
+        let reserved = dir.join(format!(".unsafe-review-{pid}-0.tmp"));
+        fs::write(&stale, "existing")?;
+        fs::write(&reserved, "reserved")?;
+        assert!(super::artifact_dir_writable(&root));
+        assert_eq!(fs::read_to_string(stale)?, "existing");
+        assert_eq!(fs::read_to_string(reserved)?, "reserved");
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
