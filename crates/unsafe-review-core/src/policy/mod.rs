@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 /// (`SnapshotCoverage::is_worsened_by`/`is_improved_by`, exact counted-card-id matching,
 /// `review_after` comparison) — no second movement model.
 pub(crate) mod baseline_health;
+mod ledger_output;
+pub(crate) use ledger_output::write_baseline;
 
 /// Per-card coverage state recorded in the baseline snapshot (SPEC-0030).
 ///
@@ -98,6 +100,7 @@ impl From<&CoverageBlock> for SnapshotCoverage {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PolicyState {
     baseline_ids: BTreeSet<String>,
+    bindings: BTreeMap<String, BaselineBinding>,
     suppression_ids: BTreeSet<String>,
     /// Coverage snapshot loaded from `policy/unsafe-review-baseline-snapshot.toml`.
     /// Empty when the snapshot file does not exist.
@@ -114,11 +117,36 @@ pub fn baseline_ledger_path(root: &Path) -> PathBuf {
     root.join("policy").join("unsafe-review-baseline.toml")
 }
 
+/// Inspect one normal component at a time. Neither broken symlinks nor
+/// inaccessible directories prove deletion, and we never follow a link.
+fn confirmed_deleted(root: &Path, file: &Path) -> bool {
+    let mut path = root.to_path_buf();
+    for component in file {
+        path.push(component);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return false,
+            Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => {}
+        }
+    }
+    false
+}
+
 impl PolicyState {
     pub(crate) fn load(root: &Path) -> Result<Self, String> {
         let policy_dir = root.join("policy");
+        let entries = load_ledger_entries(&baseline_ledger_path(root), LedgerKind::Baseline)?;
+        let mut baseline_ids = BTreeSet::new();
+        let mut bindings = BTreeMap::new();
+        for entry in entries {
+            if let Some(binding) = entry.binding {
+                bindings.insert(entry.card_id.clone(), binding);
+            }
+            baseline_ids.insert(entry.card_id);
+        }
         Ok(Self {
-            baseline_ids: load_ledger_ids(&baseline_ledger_path(root), LedgerKind::Baseline)?,
+            baseline_ids,
+            bindings,
             suppression_ids: load_ledger_ids(
                 &policy_dir.join("unsafe-review-suppressions.toml"),
                 LedgerKind::Suppression,
@@ -127,6 +155,45 @@ impl PolicyState {
                 &policy_dir.join("unsafe-review-baseline-snapshot.toml"),
             )?,
         })
+    }
+
+    pub(crate) fn binding_for(&self, id: &str) -> Option<&BaselineBinding> {
+        self.bindings.get(id)
+    }
+
+    pub(crate) fn has_unbound_prefix(&self, prefix: &str) -> bool {
+        let matching = |ids: &BTreeSet<String>| {
+            ids.range(prefix.to_string()..)
+                .take_while(|id| id.starts_with(prefix))
+                .any(|id| !self.bindings.contains_key(id))
+        };
+        matching(&self.baseline_ids) || matching(&self.suppression_ids)
+    }
+
+    /// Count exact sources absent from discovery that cannot be confirmed
+    /// deleted. A path excluded by an ignore rule still exists on disk.
+    pub(crate) fn unverified_sources(
+        &self,
+        root: &Path,
+        package: &str,
+        files: &[PathBuf],
+    ) -> usize {
+        if self.bindings.is_empty() {
+            return 0;
+        }
+        let discovered: BTreeSet<_> = files.iter().collect();
+        self.bindings
+            .values()
+            .filter(|b| b.package != package || !discovered.contains(&b.file))
+            .map(|b| (b.package.as_str(), b.file.as_path()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|(name, file)| *name != package || !confirmed_deleted(root, file))
+            .count()
+    }
+
+    pub(crate) fn has_unbound_ids(&self) -> bool {
+        self.baseline_ids.len() != self.bindings.len() || !self.suppression_ids.is_empty()
     }
 
     pub(crate) fn is_baseline_known(&self, id: &CardId) -> bool {
@@ -163,9 +230,35 @@ impl LedgerKind {
     }
 }
 
+/// Additional source attribution for a counted identity. Both components
+/// of the ID are lossy slugs, so neither can establish the original path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BaselineBinding {
+    pub(crate) package: String,
+    pub(crate) file: PathBuf,
+}
+
+impl BaselineBinding {
+    pub(crate) fn new(package: &str, file: &Path) -> Result<Self, String> {
+        if package.trim().is_empty()
+            || file.to_str().is_none_or(|v| v.trim().is_empty())
+            || file
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("expected a package and a relative UTF-8 source file".to_string());
+        }
+        Ok(Self {
+            package: package.to_string(),
+            file: file.to_path_buf(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LedgerEntry {
     pub(crate) card_id: String,
+    pub(crate) binding: Option<BaselineBinding>,
     pub(crate) owner: String,
     pub(crate) reason: String,
     pub(crate) evidence: String,
@@ -188,6 +281,34 @@ fn load_ledger_ids(path: &Path, kind: LedgerKind) -> Result<BTreeSet<String>, St
         .collect())
 }
 
+fn ledger_rows<'a>(value: &'a toml::Value, path: &Path) -> Result<&'a [toml::Value], String> {
+    let status = match value.get("status") {
+        None => "active",
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| format!("{} status must be a string", path.display()))?,
+    };
+    let entries: &[toml::Value] = match value.get("entries") {
+        None => &[],
+        Some(raw) => raw
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("{} entries must be an array", path.display()))?,
+    };
+
+    if status == "empty" {
+        if entries.is_empty() {
+            return Ok(&[]);
+        }
+        return Err(format!(
+            "{} status is empty but has entries",
+            path.display()
+        ));
+    }
+
+    Ok(entries)
+}
+
 pub(crate) fn load_ledger_entries(
     path: &Path,
     kind: LedgerKind,
@@ -201,25 +322,7 @@ pub(crate) fn load_ledger_entries(
         .parse::<toml::Table>()
         .map(toml::Value::Table)
         .map_err(|err| format!("{} is not valid TOML: {err}", path.display()))?;
-    let status = value
-        .get("status")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("active");
-    let entries = value
-        .get("entries")
-        .and_then(toml::Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-
-    if status == "empty" {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(format!(
-            "{} status is empty but has entries",
-            path.display()
-        ));
-    }
-
+    let entries = ledger_rows(&value, path)?;
     let mut records = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_table() else {
@@ -253,8 +356,21 @@ pub(crate) fn load_ledger_entries(
                 kind.name()
             ));
         }
+        let binding = if matches!(kind, LedgerKind::Baseline)
+            && (entry.contains_key("source_package") || entry.contains_key("source_file"))
+        {
+            let package = required_string(entry, "source_package", path, idx)?;
+            let file = required_string(entry, "source_file", path, idx)?;
+            Some(
+                BaselineBinding::new(package, Path::new(file))
+                    .map_err(|err| format!("{} entries[{idx}] {err}", path.display()))?,
+            )
+        } else {
+            None
+        };
         records.push(LedgerEntry {
             card_id: card_id.to_string(),
+            binding,
             owner: owner.to_string(),
             reason: reason.to_string(),
             evidence: evidence.to_string(),
@@ -303,33 +419,7 @@ pub(crate) fn load_baseline_entries_lenient(path: &Path) -> Result<Vec<RawLedger
         .parse::<toml::Table>()
         .map(toml::Value::Table)
         .map_err(|err| format!("{} is not valid TOML: {err}", path.display()))?;
-    // Distinguish MISSING (keep the documented default) from PRESENT-BUT-WRONG-TYPE
-    // (a structural ledger error, not something this lenient loader can paper over)
-    // (issue #1893 review finding).
-    let status = match value.get("status") {
-        None => "active",
-        Some(raw) => raw
-            .as_str()
-            .ok_or_else(|| format!("{} status must be a string", path.display()))?,
-    };
-    let entries: &[toml::Value] = match value.get("entries") {
-        None => &[],
-        Some(raw) => raw
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| format!("{} entries must be an array", path.display()))?,
-    };
-
-    if status == "empty" {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(format!(
-            "{} status is empty but has entries",
-            path.display()
-        ));
-    }
-
+    let entries = ledger_rows(&value, path)?;
     let mut records = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_table() else {
@@ -450,10 +540,7 @@ pub(crate) fn load_coverage_snapshot(
         .parse::<toml::Table>()
         .map(toml::Value::Table)
         .map_err(|err| format!("{} is not valid TOML: {err}", path.display()))?;
-    let entries = value
-        .get("entries")
-        .and_then(toml::Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+    let entries = ledger_rows(&value, path)?;
     let mut map = BTreeMap::new();
     for (idx, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_table() else {
@@ -479,97 +566,6 @@ pub(crate) fn load_coverage_snapshot(
         );
     }
     Ok(map)
-}
-
-/// Write a coverage snapshot file deterministically (sorted by card_id, LF, UTF-8 no-BOM).
-pub(crate) fn write_coverage_snapshot(
-    path: &Path,
-    entries: &BTreeMap<String, SnapshotCoverage>,
-) -> Result<(), String> {
-    let mut text = String::new();
-    text.push_str("schema_version = \"0.1\"\n");
-    text.push_str("policy = \"unsafe-review-baseline-snapshot\"\n");
-    text.push('\n');
-    for (card_id, cov) in entries {
-        text.push_str("[[entries]]\n");
-        text.push_str(&format!("card_id = \"{card_id}\"\n"));
-        text.push_str(&format!(
-            "contract_coverage = \"{}\"\n",
-            cov.contract_coverage
-        ));
-        text.push_str(&format!("guard_coverage = \"{}\"\n", cov.guard_coverage));
-        text.push_str(&format!(
-            "test_reach_coverage = \"{}\"\n",
-            cov.test_reach_coverage
-        ));
-        text.push_str(&format!(
-            "witness_receipt_coverage = \"{}\"\n",
-            cov.witness_receipt_coverage
-        ));
-        text.push('\n');
-    }
-    // Ensure LF line endings regardless of platform.
-    let lf_text = text.replace("\r\n", "\n");
-    ensure_parent_dir_exists(path)?;
-    fs::write(path, lf_text.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", path.display()))
-}
-
-/// Write the baseline ledger file deterministically (sorted by card_id, LF, UTF-8 no-BOM).
-///
-/// If the path already exists its entries are merged (existing wins; new entries are added).
-pub(crate) fn merge_and_write_baseline_ledger(
-    path: &Path,
-    new_entries: &[LedgerEntry],
-) -> Result<(), String> {
-    // Load existing entries (may be empty if file is new).
-    let mut existing = load_ledger_entries(path, LedgerKind::Baseline).unwrap_or_default();
-    // Add or update: new_entries win for the same card_id.
-    for new in new_entries {
-        if let Some(pos) = existing.iter().position(|e| e.card_id == new.card_id) {
-            existing[pos] = new.clone();
-        } else {
-            existing.push(new.clone());
-        }
-    }
-    // Sort by card_id for determinism.
-    existing.sort_by(|a, b| a.card_id.cmp(&b.card_id));
-
-    let mut text = String::new();
-    text.push_str("schema_version = \"0.1\"\n");
-    text.push_str("policy = \"unsafe-review-baseline\"\n");
-    text.push_str("owner = \"baseline-init\"\n");
-    if existing.is_empty() {
-        text.push_str("status = \"empty\"\n");
-    } else {
-        text.push_str("status = \"active\"\n");
-    }
-    text.push('\n');
-    for entry in &existing {
-        text.push_str("[[entries]]\n");
-        text.push_str(&format!("card_id = \"{}\"\n", entry.card_id));
-        text.push_str(&format!("owner = \"{}\"\n", entry.owner));
-        text.push_str(&format!("reason = \"{}\"\n", entry.reason));
-        text.push_str(&format!("evidence = \"{}\"\n", entry.evidence));
-        if let Some(review_after) = &entry.review_after {
-            text.push_str(&format!("review_after = \"{review_after}\"\n"));
-        }
-        text.push('\n');
-    }
-    let lf_text = text.replace("\r\n", "\n");
-    ensure_parent_dir_exists(path)?;
-    fs::write(path, lf_text.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", path.display()))
-}
-
-fn ensure_parent_dir_exists(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {} failed: {err}", parent.display()))?;
-    }
-    Ok(())
 }
 
 fn snapshot_required_string<'a>(
@@ -833,7 +829,7 @@ expires = "2026-08-01"
             snap("missing", "missing", "missing", "present"),
         );
 
-        write_coverage_snapshot(&path, &entries)?;
+        crate::api::artifact::replace(&path, &ledger_output::snapshot_text(&entries))?;
         let loaded = load_coverage_snapshot(&path)?;
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp root failed: {err}"))?;

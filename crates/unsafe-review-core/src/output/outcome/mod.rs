@@ -229,7 +229,7 @@ struct SnapshotCard {
     analyzer_discovered: Option<bool>,
     #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "site")]
     location: Option<SnapshotLocation>,
     #[serde(default)]
     operation: Option<String>,
@@ -583,6 +583,7 @@ fn card_identity_key(card: &SnapshotCard) -> String {
 struct SideComparability {
     incomplete: Option<String>,
     repo_scoped: bool,
+    evidence_limited: bool,
 }
 
 fn side_comparability(snapshot: &Snapshot) -> SideComparability {
@@ -607,6 +608,7 @@ fn side_comparability(snapshot: &Snapshot) -> SideComparability {
     }
     SideComparability {
         incomplete: (!reasons.is_empty()).then(|| reasons.join(", ")),
+        evidence_limited: !snapshot.summary.scan_limitations.is_empty(),
         repo_scoped: matches!(snapshot.scope.as_deref(), None | Some("repo")),
     }
 }
@@ -629,6 +631,12 @@ fn obligation_keys(card: &SnapshotCard) -> Option<BTreeSet<&str>> {
             .map(|obligation| obligation.key.as_str())
             .collect()
     })
+}
+
+fn different_files(before: &SnapshotCard, after: &SnapshotCard) -> bool {
+    !is_manual_card(before)
+        && !is_manual_card(after)
+        && matches!((&before.location, &after.location), (Some(a), Some(b)) if a.file != b.file)
 }
 
 fn outcome_status(
@@ -658,7 +666,18 @@ fn outcome_status(
             {
                 return "unknown";
             }
-            changed_status(before, after)
+            if different_files(before, after) {
+                return "unknown";
+            }
+            let status = changed_status(before, after);
+            // A file filter can remove a test while retaining the site.
+            // A post-analysis card cap does not change evidence collection.
+            if status != "unchanged"
+                && (before_side.evidence_limited || after_side.evidence_limited)
+            {
+                return "unknown";
+            }
+            status
         }
         (None, None) => "unchanged",
     }
@@ -703,6 +722,10 @@ fn outcome_reason(
                     "unknown: unrecognized class string `{}` vs `{}`; no verdict without a known class vocabulary",
                     before.class_name, after.class_name
                 )
+            } else if different_files(before, after) {
+                "The counted ID refers to different source files, so movement is unknown.".to_string()
+            } else if before_side.evidence_limited || after_side.evidence_limited {
+                "A limited scan may have changed which evidence was collected, so movement is unknown.".to_string()
             } else {
                 "unknown: obligation sets differ between before and after; equal missing counts do not establish evidence identity".to_string()
             }
@@ -897,6 +920,10 @@ fn snapshot_id(snapshot: &Snapshot) -> String {
         feed_hash(&mut hash, &limits.filtered.to_string());
         feed_hash(&mut hash, &limits.omitted_files.to_string());
         feed_hash(&mut hash, &limits.parse_error_files.to_string());
+        if limits.unverified_baseline_files > 0 {
+            feed_hash(&mut hash, "unverified_baseline_files");
+            feed_hash(&mut hash, &limits.unverified_baseline_files.to_string());
+        }
         feed_hash(&mut hash, &limits.incomplete.to_string());
     }
     if let Some(files) = &snapshot.unresolved_diff_files {

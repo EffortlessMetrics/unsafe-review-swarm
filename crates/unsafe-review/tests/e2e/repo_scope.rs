@@ -8,6 +8,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 
+#[path = "baseline_identity.rs"]
+mod baseline_identity;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn baselined_pair() -> TestResult<TempDir> {

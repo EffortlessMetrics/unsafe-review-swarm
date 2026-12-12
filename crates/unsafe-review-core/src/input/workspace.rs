@@ -9,7 +9,7 @@ pub(crate) fn discover_rust_files(
     root: &Path,
     options: &DiscoveryOptions,
 ) -> Result<Vec<PathBuf>, String> {
-    Ok(discover_rust_files_with_progress(root, options, None)?.files)
+    Ok(discover_rust_files_with_progress(root, options, None, None)?.files)
 }
 
 pub(crate) struct Discovery {
@@ -20,6 +20,7 @@ pub(crate) struct Discovery {
 pub(crate) fn discover_rust_files_with_progress(
     root: &Path,
     options: &DiscoveryOptions,
+    mut observe_path: Option<&mut dyn FnMut(&Path)>,
     mut progress: Option<DiscoveryProgressFn<'_>>,
 ) -> Result<Discovery, String> {
     let matcher = DiscoveryMatcher::new(options)?;
@@ -52,6 +53,11 @@ pub(crate) fn discover_rust_files_with_progress(
             continue;
         }
         let rel = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        // Legacy counted identities can collide with a filtered-out
+        // sibling. Observe its path without opening or scanning the file.
+        if let Some(observe) = observe_path.as_deref_mut() {
+            observe(&rel);
+        }
         if matcher.allows(&rel) {
             if let Some(progress) = progress.as_deref_mut() {
                 progress(out.len() + 1, &rel)?;

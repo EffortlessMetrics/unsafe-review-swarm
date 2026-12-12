@@ -1,4 +1,5 @@
 use super::card_identity::DiffFileScope;
+use crate::analysis::movement::{outside_subjects, subject_base};
 use crate::api::{AnalyzeOutput, Scope, Summary};
 use crate::domain::coverage::CoverageBlock;
 use crate::domain::{ReviewCard, ReviewClass, SourceRole};
@@ -27,12 +28,20 @@ pub(super) fn summarize(
         .filter(|_| can_resolve)
         .map(|discovered| DiffFileScope::new(package, discovered, &output.diff_scoped_files));
     let current: BTreeSet<_> = output.cards.iter().map(|card| card.id.0.as_str()).collect();
+    // Removing an early duplicate can shift every surviving counter.
+    // No member of that subject can be resolved from a partial window.
+    let outside = outside_subjects(&summary.outside_diff_ids);
     for id in policy.baseline_ids() {
         if current.contains(id.as_str()) {
             continue;
         }
         if can_resolve
-            && !summary.outside_diff_ids.contains(id)
+            && !outside.contains(subject_base(id))
+            && policy.binding_for(id).is_none_or(|binding| {
+                binding.package == package
+                    && (diff_discovery.is_none()
+                        || output.diff_scoped_files.contains(&binding.file))
+            })
             && file_scope.as_ref().is_none_or(|scope| scope.covers(id))
         {
             summary.resolved_baseline_ids.insert(id.clone());

@@ -730,3 +730,56 @@ fn repeated_operations_keep_their_full_scan_identity_in_a_narrow_diff() -> Resul
     assert_eq!(report.summary.unknown, 1);
     Ok(())
 }
+
+#[test]
+fn filters_that_hide_test_calls_cannot_change_evidence_movement() -> Result<(), String> {
+    use unsafe_review_core::{DiscoveryOptions, analyze_with_discovery};
+    let root = unique_root("reach-filters")?;
+    write_crate(&root, BASE_LIB)?;
+    fs::create_dir(root.join("tests")).map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("tests/local.rs"),
+        "#[test] fn local() { peek_word(&1); }",
+    )
+    .map_err(|e| e.to_string())?;
+    let full = analyze_repo(&root, None)?;
+    let filtered = analyze_with_discovery(
+        AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Repo,
+            mode: AnalysisMode::Repo,
+            diff: DiffSource::NoneRepoScan,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        },
+        DiscoveryOptions {
+            include: vec!["src/**".to_string()],
+            ..DiscoveryOptions::repo_defaults()
+        },
+    )?;
+    cleanup(&root)?;
+    for (before, after) in [(&full, &filtered), (&filtered, &full)] {
+        let report = evaluate_base_head_movement(before, after);
+        assert_reconciled(&report);
+        assert_eq!(report.summary.unknown, 1);
+        assert_eq!(report.summary.inherited, 1);
+        assert_eq!(report.summary.worsened, 0);
+        assert_eq!(report.summary.improved, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_slugs_for_distinct_paths_do_not_prove_subject_identity() -> Result<(), String> {
+    let root = unique_root("path-collision")?;
+    write_crate(&root, BASE_LIB)?;
+    let first = analyze_repo(&root, None)?;
+    fs::rename(root.join("src/lib.rs"), root.join("src-lib.rs")).map_err(|e| e.to_string())?;
+    let second = analyze_repo(&root, None)?;
+    cleanup(&root)?;
+    let report = evaluate_base_head_movement(&first, &second);
+    assert_reconciled(&report);
+    assert_eq!(report.summary.unknown, 2);
+    Ok(())
+}

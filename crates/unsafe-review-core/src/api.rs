@@ -1018,7 +1018,7 @@ struct BaselineInitPlan {
 
 /// `baseline init` (SPEC-0030): scan the repo for open actionable cards, capture each
 /// card's identity and coverage state, and write both the baseline ledger and the coverage
-/// snapshot.  Idempotent — re-running overwrites with a fresh snapshot of the current state.
+/// snapshot.  Re-running preserves the coverage floor for debt already on the ledger.
 ///
 /// The honest default `reason` and `review_after` are set to record pre-existing debt only;
 /// no card is marked safe, reviewed, or UB-free.
@@ -1030,8 +1030,12 @@ pub fn baseline_init(
     review_after: Option<&str>,
 ) -> Result<BaselineInitResult, String> {
     let plan = baseline_init_plan(root, out, review_after)?;
-    crate::policy::merge_and_write_baseline_ledger(&plan.result.ledger_path, &plan.ledger_entries)?;
-    crate::policy::write_coverage_snapshot(&plan.result.snapshot_path, &plan.snapshot_entries)?;
+    crate::policy::write_baseline(
+        &plan.result.ledger_path,
+        &plan.result.snapshot_path,
+        plan.ledger_entries,
+        plan.snapshot_entries,
+    )?;
     Ok(plan.result)
 }
 
@@ -1052,7 +1056,7 @@ fn baseline_init_plan(
     review_after: Option<&str>,
 ) -> Result<BaselineInitPlan, String> {
     use crate::domain::coverage::CoverageBlock;
-    use crate::policy::{LedgerEntry, SnapshotCoverage};
+    use crate::policy::{BaselineBinding, LedgerEntry, SnapshotCoverage};
     use std::collections::BTreeMap;
 
     let ledger_path = out
@@ -1078,6 +1082,7 @@ fn baseline_init_plan(
         .unwrap_or_else(default_review_after_date);
 
     // Collect open actionable cards.
+    let package = pipeline::package_name(root);
     let mut ledger_entries: Vec<LedgerEntry> = Vec::new();
     let mut snapshot_entries: BTreeMap<String, SnapshotCoverage> = BTreeMap::new();
     let mut actionable_cards: Vec<ReviewCard> = Vec::new();
@@ -1086,6 +1091,7 @@ fn baseline_init_plan(
         if card.class.is_actionable() {
             ledger_entries.push(LedgerEntry {
                 card_id: card.id.0.clone(),
+                binding: Some(BaselineBinding::new(&package, &card.site.location.file)?),
                 owner: "baseline-init".to_string(),
                 reason: "captured by `baseline init`; pre-existing debt, not reviewed as safe"
                     .to_string(),
@@ -1093,15 +1099,9 @@ fn baseline_init_plan(
                 review_after: Some(review_after.clone()),
                 expires: None,
             });
-            let block = CoverageBlock::derive(card);
             snapshot_entries.insert(
                 card.id.0.clone(),
-                SnapshotCoverage {
-                    contract_coverage: block.contract_coverage.as_str().to_string(),
-                    guard_coverage: block.guard_coverage.as_str().to_string(),
-                    test_reach_coverage: block.test_reach_coverage.as_str().to_string(),
-                    witness_receipt_coverage: block.witness_receipt_coverage.as_str().to_string(),
-                },
+                SnapshotCoverage::from(&CoverageBlock::derive(card)),
             );
             actionable_cards.push(card.clone());
         }
@@ -1135,10 +1135,7 @@ pub fn baseline_add(
     out: Option<&Path>,
 ) -> Result<(), String> {
     use crate::domain::coverage::CoverageBlock;
-    use crate::policy::{
-        LedgerEntry, SnapshotCoverage, load_coverage_snapshot, merge_and_write_baseline_ledger,
-        write_coverage_snapshot,
-    };
+    use crate::policy::{BaselineBinding, LedgerEntry, SnapshotCoverage, write_baseline};
     use std::collections::BTreeMap;
 
     let ledger_path = out
@@ -1170,6 +1167,10 @@ pub fn baseline_add(
 
     let entry = LedgerEntry {
         card_id: card_id.to_string(),
+        binding: Some(BaselineBinding::new(
+            &pipeline::package_name(root),
+            &card.site.location.file,
+        )?),
         owner: owner.to_string(),
         reason: reason.to_string(),
         evidence: evidence.to_string(),
@@ -1177,26 +1178,13 @@ pub fn baseline_add(
         expires: None,
     };
 
-    // Update the snapshot.
-    let mut snapshot = load_coverage_snapshot(&snapshot_path)?;
-    let block = CoverageBlock::derive(card);
-    snapshot.insert(
-        card_id.to_string(),
-        SnapshotCoverage {
-            contract_coverage: block.contract_coverage.as_str().to_string(),
-            guard_coverage: block.guard_coverage.as_str().to_string(),
-            test_reach_coverage: block.test_reach_coverage.as_str().to_string(),
-            witness_receipt_coverage: block.witness_receipt_coverage.as_str().to_string(),
-        },
-    );
-
-    // Sort snapshot to BTreeMap (already sorted).
-    let sorted_snapshot: BTreeMap<String, SnapshotCoverage> = snapshot.into_iter().collect();
-
-    merge_and_write_baseline_ledger(&ledger_path, &[entry])?;
-    write_coverage_snapshot(&snapshot_path, &sorted_snapshot)?;
-
-    Ok(())
+    let coverage = SnapshotCoverage::from(&CoverageBlock::derive(card));
+    write_baseline(
+        &ledger_path,
+        &snapshot_path,
+        vec![entry],
+        BTreeMap::from([(card_id.to_string(), coverage)]),
+    )
 }
 
 /// `baseline status` (issue #1893): classify every baseline ledger entry, plus every

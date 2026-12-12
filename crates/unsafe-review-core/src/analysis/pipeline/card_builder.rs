@@ -54,7 +54,7 @@ pub(super) struct CardBuildContext<'a, 'source> {
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
-    pub identity_counts: &'a mut std::collections::BTreeMap<String, usize>,
+    pub identity_counts: &'a mut super::card_identity::IdentityCounts,
     pub outside_diff_ids: &'a mut std::collections::BTreeSet<String>,
     pub tree_facts: &'a receipts::CurrentTreeFacts,
 }
@@ -67,8 +67,9 @@ pub(super) fn build_card(
     // Count identities in the same source order as a full scan. A site
     // outside the hunk can still establish presence, including when it
     // precedes an otherwise identical site in the diff.
-    let id =
-        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
+    let id = ctx
+        .identity_counts
+        .card_id(ctx.package, &scanned_site, &hazards, ctx.policy_state);
     if !scanned_site.in_scope {
         ctx.outside_diff_ids.insert(id.0);
         return None;

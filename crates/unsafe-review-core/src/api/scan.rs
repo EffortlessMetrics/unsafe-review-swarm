@@ -16,8 +16,16 @@ pub struct ScanLimitations {
     pub omitted_files: usize,
     /// Scanned files where the Rust parser reported at least one error.
     pub parse_error_files: usize,
+    /// Bound source files missing from discovery without confirmed deletion,
+    /// or ambiguous legacy file markers that cannot be attributed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unverified_baseline_files: usize,
     /// This is a checkpoint of the files processed so far.
     pub incomplete: bool,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl ScanLimitations {
@@ -26,7 +34,10 @@ impl ScanLimitations {
     }
 
     pub(crate) fn partial(&self) -> bool {
-        self.incomplete || self.omitted_files > 0 || self.parse_error_files > 0
+        self.incomplete
+            || self.omitted_files > 0
+            || self.parse_error_files > 0
+            || self.unverified_baseline_files > 0
     }
 
     pub(crate) fn description(&self) -> Option<String> {
@@ -50,6 +61,12 @@ impl ScanLimitations {
             reasons.push(format!(
                 "parse errors in {} Rust file(s)",
                 self.parse_error_files
+            ));
+        }
+        if self.unverified_baseline_files > 0 {
+            reasons.push(format!(
+                "{} baseline file(s) could not be verified",
+                self.unverified_baseline_files
             ));
         }
         Some(reasons.join(", "))

@@ -10,7 +10,8 @@ mod summary;
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
-use self::input_loading::{load_diff_index, package_name};
+use self::input_loading::load_diff_index;
+pub(crate) use self::input_loading::package_name;
 use self::observer::Observer;
 use self::progress::Progress;
 use self::summary::summarize;
@@ -23,7 +24,7 @@ use crate::freshness::{AnalysisIdentity, AnalysisState};
 use crate::input::scope_git::{discover_repo, worktree_dirty};
 use crate::input::workspace;
 use crate::policy::PolicyState;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub(crate) fn analyze(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
@@ -98,25 +99,39 @@ fn analyze_with_receipts(
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
     progress.discovering(0, None)?;
+    let package = package_name(&input.root);
+    let policy_state = PolicyState::load(&input.root)?;
+    let mut slugs = card_identity::PathSlugs::default();
+    let mut observe = |path: &Path| slugs.observe(path);
+    let observe_path = policy_state
+        .has_unbound_ids()
+        .then_some(&mut observe as &mut dyn FnMut(&Path));
     let discovered = if progress.observed() {
         workspace::discover_rust_files_with_progress(
             &input.root,
             &discovery,
+            observe_path,
             Some(&mut |count, path| progress.discovering(count, Some(path))),
         )?
     } else {
-        workspace::discover_rust_files_with_progress(&input.root, &discovery, None)?
+        workspace::discover_rust_files_with_progress(&input.root, &discovery, observe_path, None)?
     };
+    let ambiguous = slugs.ambiguous(&policy_state, &package);
     let all_rust_files = discovered.files;
     let discovered_files = all_rust_files.len();
+    let filtered = !discovery.include.is_empty() || !discovery.exclude.is_empty();
+    let unverified = if filtered || discovered.omitted_by_limit != 0 {
+        0 // Explicit limits already prevent confirming absence.
+    } else {
+        policy_state.unverified_sources(&input.root, &package, &all_rust_files)
+    };
     let scan_limitations = ScanLimitations {
-        filtered: !discovery.include.is_empty() || !discovery.exclude.is_empty(),
+        filtered,
         omitted_files: discovered.omitted_by_limit,
+        unverified_baseline_files: unverified + ambiguous.len(),
         incomplete: true,
         ..ScanLimitations::default()
     };
-    let package = package_name(&input.root);
-    let policy_state = PolicyState::load(&input.root)?;
     let receipt_index = if import_receipts {
         receipts::ReceiptIndex::load(&input.root)?
     } else {
@@ -208,7 +223,7 @@ fn analyze_with_receipts(
     };
     let reach_sources = evidence::ReachSources::new(&input.root, test_files);
     let mut cards = Vec::new();
-    let mut identity_counts = BTreeMap::new();
+    let mut identity_counts = card_identity::IdentityCounts::new(ambiguous);
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
     // Timing diagnostics are for observers and stay bounded.
     let mut timings = (progress.observed() && candidate_files.len() < FILE_TIMINGS_CAP)
