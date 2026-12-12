@@ -16,11 +16,31 @@ use std::process::{Command, Stdio};
 // or fetch objects from a partial clone.
 pub(crate) fn git_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
+    // Git exports repository-local overrides to hooks. They take precedence
+    // over -C and could supply another checkout's index or objects. Resolve
+    // the selected worktree and its own index, including linked worktrees.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.arg("-C")
         .arg(root)
         .args(["-c", "core.fsmonitor=false"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        // Older Git versions may not recognize GIT_NO_LAZY_FETCH.
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     cmd

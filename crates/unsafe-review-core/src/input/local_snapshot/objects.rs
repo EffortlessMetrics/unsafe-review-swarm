@@ -66,14 +66,17 @@ fn parse_tree(records: &str, index: bool, renames: &[FileRename]) -> Result<Tree
                 "unmerged index entry at {name:?}; no single staged source"
             ));
         }
-        if !is_source(path) && !previous.contains(path) {
+        // A gitlink or symlink can be selected regardless of its suffix.
+        // Keep the mode for omission accounting without loading its target.
+        let regular = matches!(mode, "100644" | "100755");
+        if regular && !is_source(path) && !previous.contains(path) {
             continue;
         }
         let id = if index { second } else { third };
         if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid Git object id".to_string());
         }
-        let value = if matches!(mode, "100644" | "100755") {
+        let value = if regular {
             Entry::Blob(id.to_string())
         } else {
             Entry::NonRegular

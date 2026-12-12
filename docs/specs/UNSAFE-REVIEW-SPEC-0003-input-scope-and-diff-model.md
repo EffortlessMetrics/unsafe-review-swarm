@@ -27,6 +27,10 @@ defines the bytes used for comparison, review cards and static evidence.
 | `--worktree` (default) | HEAD | Final working files, including non-ignored untracked Rust |
 | `scope --base B --head H` | Commit B | Commit H (defaults to HEAD) |
 
+The selected directory determines the Git checkout and its normal index.
+Repository paths, object directories and alternate indexes exported by a
+calling Git hook do not override that selection.
+
 An unborn HEAD supplies an empty base. Renames keep the previous path and
 text. A deletion has no current text. Removing a guard may bring the enclosing
 function into review while the surviving operation remains unchanged. Line
@@ -58,11 +62,15 @@ again. These checks detect observed changes without locking the checkout.
 Git listings and individual file reads are limited to 16 MiB each. Each
 endpoint retains up to 50,000 source files and 64 MiB of UTF-8 text. The
 local line comparison accepts up to one million lines across both sides.
-Oversized input, ambiguous index stages, invalid encoding, unavailable blobs,
-missing tracked support files in a sparse checkout and unresolved commit
-names produce an error. A selected link or unreadable working file appears as
-an omission. Only available history is used in a shallow clone. The command
-never widens a failed local query to a repository scan.
+Oversized input, ambiguous index stages, NUL bytes in source, invalid encoding,
+unavailable blobs and unresolved commit names produce an error. Working-file
+review also fails when `--assume-unchanged` or `--skip-worktree` could hide
+edits to a tracked input, including paths outside a sparse checkout.
+
+Selected links, submodules and unreadable working files appear as omissions.
+A change in these omissions invalidates the report. Only available history
+is used in a shallow clone. A failed local query never widens to a repository
+scan.
 
 ## Non-goals
 

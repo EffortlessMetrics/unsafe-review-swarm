@@ -295,3 +295,107 @@ fn missing_objects_fail_without_fetch_or_an_ambient_fallback() -> Result<(), Str
     assert!(LocalSourceSnapshot::acquire(&dir, LocalScope::Staged).is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn review_rechecks_selected_omissions_in_both_directions() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-new-omission")?;
+    let old = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    let tracked = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    std::os::unix::fs::symlink(SRC, dir.join("skip.rs")).map_err(|e| e.to_string())?;
+    // A new untracked path is outside the tracked-only selection.
+    tracked.verify_current()?;
+    let partial = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_ne!(old.change_set().digest, partial.change_set().digest);
+    assert!(!partial.change_set().completeness.is_complete());
+    assert!(
+        old.verify_current()
+            .is_err_and(|e| e.contains("stale snapshot"))
+    );
+    assert!(
+        old.analyze(None)
+            .is_err_and(|e| e.contains("stale snapshot"))
+    );
+    fs::remove_file(dir.join("skip.rs")).map_err(|e| e.to_string())?;
+    assert!(
+        partial
+            .verify_current()
+            .is_err_and(|e| e.contains("stale snapshot"))
+    );
+    Ok(())
+}
+
+#[test]
+fn review_rejects_binary_text_even_when_it_is_valid_utf8() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-binary")?;
+    write(&dir, "odd.rs", &format!("\0\0{FIRST}"))?;
+    let reject = |scope| {
+        assert!(
+            LocalSourceSnapshot::acquire(&dir, scope)
+                .is_err_and(|msg| msg.contains("odd.rs") && msg.contains("binary"))
+        );
+    };
+    reject(LocalScope::Worktree);
+    git(&dir, &["add", "odd.rs"])?;
+    write(&dir, "odd.rs", ORIGINAL)?;
+    reject(LocalScope::Staged);
+    reject(LocalScope::Unstaged); // Binary index preimage
+    git(&dir, &["commit", "-qm", "binary"])?;
+    reject(LocalScope::CommitRange {
+        base: "HEAD^".into(),
+        head: "HEAD".into(),
+    });
+    Ok(())
+}
+
+#[test]
+fn review_marks_gitlinks_and_links_without_rust_extensions_partial() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-gitlink")?;
+    let commit = git(&dir, &["rev-parse", "HEAD"])?;
+    let blob = git(&dir, &["rev-parse", &format!("HEAD:{SRC}")])?;
+    for entry in [
+        format!("160000,{},vendor", commit.trim()),
+        format!("120000,{},shortcut", blob.trim()),
+    ] {
+        git(&dir, &["update-index", "--add", "--cacheinfo", &entry])?;
+    }
+    let check = |scope| -> Result<(), String> {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let set = snapshot.change_set();
+        for name in ["vendor", "shortcut"] {
+            assert_eq!(
+                omitted_as(&set.omitted_files, name),
+                Some(OmissionReason::NonRegularFile)
+            );
+            assert!(!has_path(&set.included_files, name));
+        }
+        assert!(!set.completeness.is_complete());
+        assert!(snapshot.analyze(None)?.cards.is_empty());
+        Ok(())
+    };
+    check(LocalScope::Staged)?;
+    git(&dir, &["commit", "-qm", "links"])?;
+    check(LocalScope::CommitRange {
+        base: "HEAD^".into(),
+        head: "HEAD".into(),
+    })
+}
+
+#[test]
+fn hidden_working_edits_cannot_be_reported_as_an_empty_review() -> Result<(), String> {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let dir = fresh_repo("snapshot-hidden")?;
+        git(&dir, &["update-index", flag, SRC])?;
+        write(&dir, SRC, FIRST)?;
+        assert!(git(&dir, &["diff", "--name-only"])?.is_empty());
+        for scope in [LocalScope::Worktree, LocalScope::Unstaged] {
+            assert!(
+                LocalSourceSnapshot::acquire(&dir, scope)
+                    .is_err_and(|e| e.contains(SRC) && e.contains(flag))
+            );
+        }
+        let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+        assert_eq!(staged.current_text(Path::new(SRC)), Some(ORIGINAL));
+    }
+    Ok(())
+}

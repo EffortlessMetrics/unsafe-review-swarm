@@ -34,6 +34,12 @@ impl SourceText {
                 "snapshot exceeds {MAX_FILES} files or {MAX_BYTES_PER_SIDE} bytes per side"
             ));
         }
+        if data.contains(&0) {
+            return Err(format!(
+                "snapshot input {} contains binary data (NUL byte)",
+                path.display()
+            ));
+        }
         self.bytes += data.len();
         let text = String::from_utf8(data)
             .map_err(|err| format!("snapshot input {} is not UTF-8: {err}", path.display()))?;

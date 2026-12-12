@@ -269,3 +269,39 @@ fn local_card_flags_reject_ambiguous_queries_before_analysis() -> Result<(), Box
     }
     Ok(())
 }
+
+#[test]
+fn review_root_is_independent_of_inherited_git_worktree_and_index() -> Result<(), Box<dyn Error>> {
+    let (_a, other) = work_fixture_repo("snapshot-ambient")?;
+    let (_b, selected) = work_fixture_repo("snapshot-root")?;
+    fs::write(other.join("src/lib.rs"), STAGED)?;
+    run_git(&other, &["add", "src/lib.rs"])?;
+    let expected = work_json(&selected, "--staged")?;
+    assert_eq!(expected["summary"]["cards"], 0);
+    assert_eq!(work_json(&other, "--staged")?["summary"]["cards"], 2);
+    for foreign_repo in [true, false] {
+        let mut command = work_binary();
+        command
+            .arg("--root")
+            .arg(&selected)
+            .args(["--staged", "--json"]);
+        if foreign_repo {
+            command
+                .env("GIT_DIR", other.join(".git"))
+                .env("GIT_WORK_TREE", &other);
+        } else {
+            command
+                .env("GIT_INDEX_FILE", other.join(".git/index"))
+                .env("GIT_OBJECT_DIRECTORY", other.join(".git/objects"));
+        }
+        let output = checked_output(&mut command)?;
+        let actual: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            actual["provenance"]["root_abs"],
+            expected["provenance"]["root_abs"]
+        );
+        assert_eq!(actual["changeset"], expected["changeset"]);
+        assert_eq!(actual["summary"]["cards"], 0);
+    }
+    Ok(())
+}

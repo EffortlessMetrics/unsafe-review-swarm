@@ -4,14 +4,37 @@
 use super::{LocalScope, LocalSourceSnapshot, SourceText, objects};
 use crate::input::changeset::{ChangeSet, FileChangeKind, OmissionReason};
 use crate::input::changeset_local::{capture_unstaged, capture_worktree};
-use crate::input::scope_git::{Capture, DiscoverOptions, RepoFacts, read_worktree_file};
+use crate::input::scope_git::{
+    Capture, DiscoverOptions, RepoFacts, git_output, read_worktree_file,
+};
 use std::collections::BTreeSet;
+
+// Git may report no diff for a modified tracked file under these flags.
+// Never certify an empty working selection when Git has hidden source edits.
+fn ensure_visible_sources(root: &std::path::Path) -> Result<(), String> {
+    let files = git_output(root, &["ls-files", "-v", "-z"], "read working file flags")?;
+    for record in files.split_terminator('\0') {
+        let (status, path) = record.split_once(' ').ok_or("malformed Git file flags")?;
+        let flag = match status {
+            "S" | "s" => "--skip-worktree (possibly a sparse checkout)",
+            "h" => "--assume-unchanged",
+            _ => continue,
+        };
+        if super::is_source(std::path::Path::new(path)) {
+            return Err(format!(
+                "tracked input {path:?} has {flag}. Git may hide working edits. Use a full checkout or review --staged."
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn capture(
     repo: &RepoFacts,
     selection: &LocalScope,
     consume: &mut Capture<'_>,
 ) -> Result<ChangeSet, String> {
+    ensure_visible_sources(&repo.toplevel)?;
     let discover = match selection {
         LocalScope::Unstaged => capture_unstaged,
         LocalScope::Worktree => capture_worktree,
@@ -39,7 +62,7 @@ pub(super) fn complete(
     // Unchanged tracked tests and policy can affect cards. Capture them as
     // well, without bringing excluded untracked files into the analysis.
     for (path, entry) in base {
-        if skipped.contains(path) || current.files.contains_key(path) {
+        if !super::is_source(path) || skipped.contains(path) || current.files.contains_key(path) {
             continue;
         }
         match read_worktree_file(&set.root, path)? {
@@ -90,6 +113,8 @@ pub(super) fn verify(snapshot: &LocalSourceSnapshot) -> Result<(), String> {
     // the selected paths also catches pure deletions with no current bytes.
     if observed.identities.index_state != original.identities.index_state
         || observed.identities.worktree_digest != original.identities.worktree_digest
+        || super::selected_omissions(&observed.omitted_files)
+            .ne(super::selected_omissions(&original.omitted_files))
         || observed.included_files != original.included_files
         || observed.renames != original.renames
     {

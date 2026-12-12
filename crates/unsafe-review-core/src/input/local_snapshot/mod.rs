@@ -211,11 +211,14 @@ fn required_index(set: &ChangeSet) -> Result<&str, String> {
         .ok_or_else(|| "missing index identity".to_string())
 }
 
-fn reconcile_omissions(set: &mut ChangeSet) {
-    let excluded: BTreeSet<_> = set
-        .omitted_files
+fn selected_omissions(files: &[OmittedFile]) -> impl Iterator<Item = &OmittedFile> {
+    files
         .iter()
         .filter(|file| !matches!(file.reason, OmissionReason::UntrackedExcludedByScope))
+}
+
+fn reconcile_omissions(set: &mut ChangeSet) {
+    let excluded: BTreeSet<_> = selected_omissions(&set.omitted_files)
         .map(|file| &file.path)
         .collect();
     if excluded.is_empty() {
