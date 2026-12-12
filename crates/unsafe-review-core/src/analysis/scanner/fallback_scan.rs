@@ -143,7 +143,10 @@ fn unsafe_block_scope_per_line(lines: &[String]) -> Vec<bool> {
                 '{' => {
                     // Look at what precedes this `{` on the current detection text.
                     let before = detection[..byte_idx].trim_end();
-                    if before.ends_with("unsafe") {
+                    if before
+                        .strip_suffix("unsafe")
+                        .is_some_and(super::starts_unsafe_keyword)
+                    {
                         unsafe_stack.push(brace_depth);
                         opened_unsafe_this_line = true;
                     }
@@ -283,4 +286,32 @@ fn fallback_is_shadowed_by_syntax(input: FallbackShadowInput<'_>) -> bool {
             && input
                 .syntax_index
                 .covers_specific_operation(input.line_no, input.lines, input.idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsafe_block_scope_per_line;
+
+    #[test]
+    fn fallback_scope_opens_only_for_the_keyword_and_ends_at_its_own_brace() {
+        let lines = [
+            "if is_unsafe {",
+            "    if r#unsafe {",
+            "        let value = unsafe{",
+            "            ptr.read()",
+            "        };",
+            "    }",
+            "}",
+            "if !δunsafe { quiet(); }",
+            "consume(unsafe    { ptr.read() });",
+            "after();",
+        ]
+        .map(String::from);
+        assert_eq!(
+            unsafe_block_scope_per_line(&lines),
+            [
+                false, false, true, true, true, false, false, false, true, false
+            ]
+        );
+    }
 }

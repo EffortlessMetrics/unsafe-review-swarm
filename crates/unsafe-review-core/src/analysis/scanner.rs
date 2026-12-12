@@ -244,7 +244,7 @@ fn detect_site_with_nonnull(
     if is_target_feature_attribute(line) {
         return Some((UnsafeSiteKind::Operation, OperationFamily::TargetFeature));
     }
-    if line.contains("unsafe {") || line == "unsafe" {
+    if starts_unsafe_block(line) {
         return Some((UnsafeSiteKind::UnsafeBlock, OperationFamily::Unknown));
     }
     None
@@ -258,33 +258,14 @@ fn detect_site_with_nonnull(
 /// A named declaration always has an identifier character immediately after the
 /// whitespace that follows `fn`.  A fn-pointer type has `(` directly there.
 fn line_contains_unsafe_fn_declaration(line: &str) -> bool {
-    let mut cursor = line;
-    while let Some(pos) = cursor.find("unsafe fn") {
-        let before = cursor[..pos].chars().next_back();
-        let after = &cursor[pos + "unsafe fn".len()..];
-        // `unsafe` must start on an identifier boundary.
-        let starts_on_boundary = before.is_none_or(|ch| !is_ident_continue(ch));
-        // `fn` must end on an identifier boundary (the char after is not ident).
-        let fn_end_char = after.chars().next();
-        let ends_on_boundary = fn_end_char.is_none_or(|ch| !is_ident_continue(ch));
-        if starts_on_boundary && ends_on_boundary {
-            // Look at what follows `unsafe fn` after optional whitespace.
-            let rest = after.trim_start_matches([' ', '\t']);
-            let next_ch = rest.chars().next();
-            // A named declaration starts with an identifier character (letter or `_`).
-            // A fn-pointer type starts with `(`.
-            if next_ch.is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic()) {
-                return true;
-            }
-            // Not a declaration at this occurrence; keep scanning.
-        }
-        let skip = after
-            .char_indices()
-            .next()
-            .map_or(after.len(), |(_, ch)| ch.len_utf8());
-        cursor = &after[skip..];
-    }
-    false
+    line.match_indices("unsafe fn").any(|(pos, keyword)| {
+        let after = &line[pos + keyword.len()..];
+        starts_unsafe_keyword(&line[..pos])
+            && after.starts_with(char::is_whitespace)
+            && after
+                .trim_start()
+                .starts_with(|ch: char| ch == '_' || ch.is_alphabetic())
+    })
 }
 
 fn is_extern_boundary(line: &str) -> bool {
@@ -645,10 +626,7 @@ fn contains_call_name(line: &str, name: &str) -> bool {
 }
 
 fn unsafe_block_contains_call(line: &str) -> bool {
-    let Some(after_unsafe) = unsafe_keyword_tail(line) else {
-        return false;
-    };
-    let Some((_before_block, after_open)) = after_unsafe.split_once('{') else {
+    let Some(after_open) = unsafe_block_body(line) else {
         return false;
     };
     after_open.contains('(') && after_open.contains(')')
@@ -669,13 +647,10 @@ fn unsafe_block_contains_call(line: &str) -> bool {
 fn unsafe_block_content_is_ref_deref(line: &str) -> bool {
     // Only handle blocks where `unsafe` is the start of the statement; nested
     // `f(unsafe { ... })` forms are correctly classified by the syntax scanner.
-    if !line.starts_with("unsafe") {
-        return false;
-    }
-    let Some(after_unsafe) = unsafe_keyword_tail(line) else {
-        return false;
-    };
-    let Some((_before_block, after_open)) = after_unsafe.split_once('{') else {
+    let Some(after_open) = line
+        .strip_prefix("unsafe")
+        .and_then(|tail| tail.trim_start().strip_prefix('{'))
+    else {
         return false;
     };
     // Only the ref-wrapped forms: content must start with `&` (optionally followed by
@@ -684,22 +659,28 @@ fn unsafe_block_content_is_ref_deref(line: &str) -> bool {
     content.starts_with('&') && is_raw_pointer_deref(content)
 }
 
-fn unsafe_keyword_tail(line: &str) -> Option<&str> {
-    let mut cursor = line;
-    while let Some(pos) = cursor.find("unsafe") {
-        let before = cursor[..pos].chars().next_back();
-        let after = &cursor[pos + "unsafe".len()..];
-        let starts_on_boundary = before.is_none_or(|ch| !is_ident_continue(ch));
-        let ends_on_boundary = after.chars().next().is_none_or(|ch| !is_ident_continue(ch));
-        if starts_on_boundary && ends_on_boundary {
-            return Some(after);
+// On masked Rust source, valid separators are whitespace and ASCII
+// punctuation other than underscore. Keep Unicode identifier characters
+// (including combining marks) attached and exclude raw identifiers.
+fn starts_unsafe_keyword(before: &str) -> bool {
+    !before.ends_with("r#")
+        && before
+            .chars()
+            .next_back()
+            .is_none_or(|ch| ch.is_whitespace() || (ch.is_ascii_punctuation() && ch != '_'))
+}
+
+fn unsafe_block_body(line: &str) -> Option<&str> {
+    line.match_indices("unsafe").find_map(|(pos, keyword)| {
+        if !starts_unsafe_keyword(&line[..pos]) {
+            return None;
         }
-        cursor = &after[after
-            .char_indices()
-            .next()
-            .map_or(after.len(), |(idx, ch)| idx + ch.len_utf8())..];
-    }
-    None
+        line[pos + keyword.len()..].trim_start().strip_prefix('{')
+    })
+}
+
+fn starts_unsafe_block(line: &str) -> bool {
+    line == "unsafe" || unsafe_block_body(line).is_some()
 }
 
 fn call_suffix(after_name: &str) -> bool {
@@ -816,7 +797,7 @@ fn fallback_unsafe_block_contains_specific_operation(lines: &[&str], start_idx: 
         }
 
         if !entered {
-            if trimmed.contains("unsafe {") || trimmed == "unsafe" {
+            if starts_unsafe_block(trimmed) {
                 entered = true;
             } else {
                 continue;
@@ -2869,6 +2850,31 @@ impl<T> Tagged<T> {\n\
                 "{source:?} generated {sites:#?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn identifiers_ending_in_unsafe_do_not_open_unsafe_blocks() -> Result<(), String> {
+        for name in [
+            "is_unsafe",
+            "notunsafe",
+            "δunsafe",
+            "a\u{0301}unsafe",
+            "r#unsafe",
+        ] {
+            for prefix in ["", "!"] {
+                let guard = format!("if {prefix}{name} {{");
+                assert_eq!(detect_site(&guard), None, "{guard}");
+                let source = format!("fn decide({name}: bool) {{\n    {guard}\n    }}\n}}");
+                assert!(scan_changed_source(&source)?.is_empty(), "{source}");
+                let call = format!("fn decide({name}: bool) {{\n    {guard} quiet(); }}\n}}");
+                assert!(scan_changed_source(&call)?.is_empty(), "{call}");
+            }
+        }
+        let both = "fn decide(is_unsafe: bool, p: *const u8) {\nif is_unsafe { let _ = unsafe { *p }; }\n}";
+        let sites = scan_changed_source(both)?;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].operation.family, OperationFamily::RawPointerDeref);
         Ok(())
     }
 
