@@ -1338,3 +1338,7 @@ mod bootstrap_admission_tests {
         Ok(())
     }
 }
+
+// The hosted verdict script uses Linux Bash and GNU coreutils.
+#[cfg(all(test, target_os = "linux"))]
+mod failure_evidence_tests;
