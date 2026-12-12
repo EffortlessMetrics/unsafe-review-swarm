@@ -4,10 +4,8 @@ use crate::output::{NO_CHANGED_GAPS_LIMITATION, NO_CHANGED_GAPS_MESSAGE};
 use crate::policy::{
     LedgerEntry as PolicyLedgerRecord, LedgerKind, is_expired, load_ledger_entries,
 };
-use crate::util::slug;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TRUST_BOUNDARY: &str = "Advisory no-new-debt policy report only; this is static unsafe contract review over existing ReviewCards and policy ledgers. It does not execute witnesses, is not a proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim unless a matching witness receipt says so, and does not enforce blocking policy.";
@@ -129,32 +127,15 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
             )
         }
     };
-    let current_ids = output
-        .cards
-        .iter()
-        .map(|card| card.id.0.clone())
-        .collect::<BTreeSet<_>>();
-    // On a diff-scoped run, only count a baseline entry as resolved if its file was
-    // in the scanned candidate set.  If the file was not scanned, the baseline card
-    // is absent because the PR didn't touch that file — not because the gap was fixed.
-    // (SPEC-0030 §diff-scope constraint; mirrors the summary.rs resolved_count logic.)
+    // Project the scanner's exact decision, including mixed ledgers where
+    // one file was deleted and another was excluded from discovery.
     let resolved_baseline = baseline_entries
         .iter()
-        // The analyzer withholds absence claims on selected-owner and
-        // incomplete scans, even if the same file appears in the report.
-        .filter(|entry| output.summary.resolved_gaps != 0 && !current_ids.contains(&entry.card_id))
         .filter(|entry| {
-            if output.scope == crate::api::Scope::Repo {
-                // Full scan: all unmatched baseline entries are resolved.
-                true
-            } else {
-                // Diff-scoped: only count as resolved if the card's file was scanned.
-                output.diff_scoped_files.iter().any(|path| {
-                    let file_str = path.to_string_lossy().replace(['/', '\\'], "_");
-                    let file_slug = slug(&file_str);
-                    entry.card_id.contains(&format!("-{file_slug}-"))
-                })
-            }
+            output
+                .summary
+                .resolved_baseline_ids
+                .contains(&entry.card_id)
         })
         .cloned()
         .map(PolicyLedgerEntry::from)
@@ -498,7 +479,8 @@ impl Default for PolicyReportClassificationExplanations {
             baseline_known: policy_reason(PolicyStatus::BaselineKnown).to_string(),
             suppressed: policy_reason(PolicyStatus::Suppressed).to_string(),
             resolved_baseline:
-                "Baseline ledger entry no longer appears in the current ReviewCard set.".to_string(),
+                "A complete repository scan established that this baseline entry is absent."
+                    .to_string(),
             expired_suppression:
                 "Suppression ledger entry expiry date is before the report audit date.".to_string(),
             non_actionable: policy_reason(PolicyStatus::NonActionable).to_string(),
@@ -754,71 +736,7 @@ expires = "2026-01-01"
         Ok(())
     }
 
-    #[test]
-    fn repo_ledger_counts_deleted_files_when_other_sources_survive() -> Result<(), String> {
-        let root = unique_temp_dir("repo-deleted-ledger")?;
-        let source = root.join("src");
-        fs::create_dir_all(&source).map_err(|err| err.to_string())?;
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname=\"ledger-demo\"\nversion=\"0.1.0\"\n",
-        )
-        .map_err(|err| err.to_string())?;
-        fs::write(source.join("alive.rs"), "pub fn alive() {}\n").map_err(|err| err.to_string())?;
-        fs::write(
-            source.join("removed.rs"),
-            "pub unsafe fn read(p: *const u8) -> u8 { unsafe { *p } }\n",
-        )
-        .map_err(|err| err.to_string())?;
-        let input = AnalyzeInput {
-            root: root.clone(),
-            scope: Scope::Repo,
-            diff: DiffSource::NoneRepoScan,
-            mode: AnalysisMode::Repo,
-            policy: PolicyMode::Advisory,
-            include_unchanged_tests: true,
-            max_cards: None,
-        };
-        let original = analyze(input.clone())?;
-        assert!(!original.cards.is_empty());
-        let entries = original.cards.iter().map(|card| format!(
-            "[[entries]]\ncard_id = \"{}\"\nowner = \"fixture\"\nreason = \"known\"\nevidence = \"fixture\"\nreview_after = \"2030-01-01\"\n", card.id.0
-        )).collect::<String>();
-        fs::create_dir(root.join("policy")).map_err(|err| err.to_string())?;
-        fs::write(crate::baseline_ledger_path(&root), entries).map_err(|err| err.to_string())?;
-        fs::remove_file(source.join("removed.rs")).map_err(|err| err.to_string())?;
-        // A restricted scan cannot tell that this file was deleted.
-        let filtered = crate::analyze_with_discovery(
-            input.clone(),
-            crate::DiscoveryOptions {
-                include: vec!["src/alive.rs".to_string()],
-                ..crate::DiscoveryOptions::repo_defaults()
-            },
-        )?;
-        assert_eq!(filtered.summary.rust_files, 1);
-        assert_eq!(filtered.summary.resolved_gaps, 0);
-        assert_eq!(filtered.summary.inherited_gaps, original.cards.len());
-        assert!(
-            evaluate_with_date(&filtered, "2026-05-18")?
-                .resolved_baseline
-                .is_empty()
-        );
-
-        let current = analyze(input.clone())?;
-        fs::write(source.join("alive.rs"), "pub fn incomplete(").map_err(|err| err.to_string())?;
-        let incomplete = analyze(input)?;
-        assert_eq!(incomplete.summary.resolved_gaps, 0);
-        assert_eq!(incomplete.summary.inherited_gaps, original.cards.len());
-        let report = evaluate_with_date(&current, "2026-05-18")?;
-        fs::remove_dir_all(&root).map_err(|err| err.to_string())?;
-        assert_eq!(current.summary.rust_files, 1);
-        assert_eq!(current.summary.resolved_gaps, original.cards.len());
-        assert_eq!(current.summary.inherited_gaps, 0);
-        assert_eq!(report.summary.resolved_baseline, original.cards.len());
-        assert_eq!(report.resolved_baseline.len(), original.cards.len());
-        assert_eq!(report.resolved_baseline, report.unmatched_baseline);
-        Ok(())
-    }
+    mod absence;
 
     #[test]
     fn policy_report_rejects_malformed_ledger_metadata() -> Result<(), String> {

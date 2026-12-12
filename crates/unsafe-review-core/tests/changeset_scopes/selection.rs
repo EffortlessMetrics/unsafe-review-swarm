@@ -291,3 +291,135 @@ fn direct_unsafe_declaration_edits_take_precedence_over_line_sharing() -> Result
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn nested_drivers_stay_idle_and_changed_gitlinks_remain_visible() -> Result<(), String> {
+    for driver in ["clean", "process"] {
+        let dir = fresh_repo("read-only-gitlink")?;
+        let vendor = dir.join("vendor");
+        write(&vendor, SRC, FIRST)?;
+        write(&vendor, ".gitattributes", "*.rs filter=probe\n")?;
+        git(&vendor, &["init", "-q"])?;
+        git(&vendor, &["config", "user.email", "test@example.com"])?;
+        git(&vendor, &["config", "user.name", "changeset-test"])?;
+        git(&vendor, &["add", "."])?;
+        git(&vendor, &["commit", "-qm", "nested"])?;
+        let commit = git(&vendor, &["rev-parse", "HEAD"])?;
+        write(
+            &dir,
+            ".gitmodules",
+            "[submodule \"vendor\"]\npath = vendor\nurl = ./vendor\n",
+        )?;
+        git(&dir, &["add", ".gitmodules"])?;
+        git(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},vendor"),
+            ],
+        )?;
+        git(&dir, &["commit", "-qm", "track submodule"])?;
+        let command = if driver == "clean" {
+            "touch driver-ran && cat"
+        } else {
+            "touch driver-ran && exit 1"
+        };
+        git(
+            &vendor,
+            &["config", &format!("filter.probe.{driver}"), command],
+        )?;
+        git(&vendor, &["config", "filter.probe.required", "true"])?;
+        write(&vendor, SRC, &FIRST.replace("read", "peek"))?;
+        let marker = vendor.join("driver-ran");
+        for scope in [
+            LocalScope::Staged,
+            LocalScope::Unstaged,
+            LocalScope::Worktree,
+        ] {
+            let view = LocalSourceSnapshot::acquire(&dir, scope)?;
+            assert!(!marker.exists(), "{driver} ran inside a gitlink");
+            assert!(view.current_text(Path::new("vendor/src/lib.rs")).is_none());
+        }
+        // Without inspecting the submodule, a clean parent cannot prove a clean tree.
+        assert_eq!(unsafe_review_core::worktree_dirty(&dir), None);
+        assert!(!marker.exists());
+        git(&dir, &["config", "diff.ignoreSubmodules", "all"])?;
+        let other = git(&dir, &["rev-parse", "HEAD"])?;
+        git(
+            &dir,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{other},vendor"),
+            ],
+        )?;
+        for scope in [LocalScope::Staged, LocalScope::Unstaged] {
+            let view = LocalSourceSnapshot::acquire(&dir, scope)?;
+            assert_eq!(
+                omitted_as(&view.change_set().omitted_files, "vendor"),
+                Some(OmissionReason::NonRegularFile)
+            );
+            assert!(!marker.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn edits_inside_a_shared_line_select_only_the_modified_function() -> Result<(), String> {
+    let dir = fresh_repo("shared-function-line")?;
+    for before in [
+        "pub unsafe fn outer() { fn inner() {\n    let _ = 1;\n}\n}\n",
+        "pub unsafe fn outer() { fn inner() {} }\n",
+        "pub unsafe fn outer() {} fn inner() {}\n",
+        "pub unsafe fn outer() { fn inner() {}\n let _ = 1;\n}\n",
+    ] {
+        write(&dir, SRC, before)?;
+        git(&dir, &["commit", "-qam", "shared"])?;
+        for edit in ["fn other", "unsafe fn inner", "fn changed"] {
+            write(&dir, SRC, &before.replace("fn inner", edit))?;
+            let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?.analyze(None)?;
+            let owners: Vec<_> = output
+                .cards
+                .iter()
+                .filter_map(|card| card.site.owner.as_deref())
+                .collect();
+            assert!(
+                !owners.contains(&"outer"),
+                "unexpected outer on {before} => {edit}: {owners:?}"
+            );
+            if edit.starts_with("unsafe") {
+                assert!(
+                    owners.contains(&"inner"),
+                    "missing nested declaration on {before}"
+                );
+                assert!(output.cards.iter().any(|c| c.site.changed));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_unsafe_declarations_on_the_same_line_survive_deduplication() -> Result<(), String> {
+    let dir = fresh_repo("same-line-declarations")?;
+    write(
+        &dir,
+        SRC,
+        "pub unsafe fn outer() { unsafe fn inner() {} }\n",
+    )?;
+    git(&dir, &["add", SRC])?;
+    let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?.analyze(None)?;
+    let mut names: Vec<_> = output
+        .cards
+        .iter()
+        .filter_map(|c| c.site.owner.as_deref())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["inner", "outer"]);
+    assert!(output.cards.iter().all(|c| c.site.changed));
+    Ok(())
+}

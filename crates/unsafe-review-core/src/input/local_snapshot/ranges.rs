@@ -56,7 +56,7 @@ impl LocalSourceSnapshot {
                 if added.is_empty() && removed.is_empty() {
                     Default::default()
                 } else {
-                    changed_owner_ranges(new, &added, old, &changes)
+                    changed_owner_ranges(new, old, &changes)
                 }
             };
             index.local_owners.insert(path.clone(), owners);

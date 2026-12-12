@@ -220,6 +220,9 @@ pub(crate) fn diff_name_status(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        // Report changed gitlink IDs even under diff.ignoreSubmodules=all.
+        // Never inspect a submodule checkout or run its configured drivers.
+        "--ignore-submodules=dirty",
     ];
     if cached {
         args.push("--cached");
@@ -553,27 +556,38 @@ pub(crate) fn apply_cap_note<T>(mut items: Vec<T>, cap: Option<usize>) -> (Vec<T
 /// The tool's own receipt store (`.unsafe-review/`, at any depth) is
 /// excluded from the pathspec: a saved receipt must not dirty the tree it
 /// evidences, or no captured receipt could ever import on re-review.
-/// Every other untracked or modified path still reports dirty. Capture and
-/// consumer share this probe so both sides read the tree the same way.
+/// A submodule checkout is never traversed. A visible change still counts
+/// as dirty, but hidden submodule state prevents a clean-tree assertion.
 pub fn worktree_dirty(start: &Path) -> Option<bool> {
-    let output = git_command(start)
-        .args(filters::driver_overrides(start).ok()?)
-        .args([
-            "status",
-            "--porcelain=v1",
-            // Report untracked files individually regardless of the user's
-            // `status.showUntrackedFiles` setting: a hidden untracked source
-            // file must never read as clean-tree provenance.
-            "--untracked-files=all",
-            "--",
-            ":(exclude).unsafe-review",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let status = git_listing(
+        git_command(start)
+            .args(filters::driver_overrides(start).ok()?)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=dirty",
+                // Override status.showUntrackedFiles so a hidden untracked
+                // source file cannot be mistaken for clean-tree provenance.
+                "--untracked-files=all",
+                "--",
+                ":(exclude).unsafe-review",
+            ]),
+        "read worktree status",
+    )
+    .ok()?;
+    if !status.is_empty() {
+        return Some(true);
     }
-    Some(!output.stdout.is_empty())
+    let index = git_listing(
+        git_command(start).args(["ls-files", "--stage", "-z", "--", ":/"]),
+        "check for submodules",
+    )
+    .ok()?;
+    let has_submodule = index
+        .split(|&byte| byte == 0)
+        .any(|row| row.starts_with(b"160000 "));
+    (!has_submodule).then_some(false)
 }
 
 // Enforce the metadata bound while reading, including for an oversized

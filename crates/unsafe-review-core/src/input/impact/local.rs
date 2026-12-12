@@ -1,38 +1,45 @@
 //! Select local changes at their innermost enclosing function. Keep line
 //! fragments disjoint so an outer edit cannot pull in a nested function.
 
-use super::{OwnerRange, owner_ranges};
+use super::{OwnerRange, line_starts, offset_to_line, owner_ranges};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Inclusive spans (first, last, owner index), in source order. A function
-/// can have multiple spans on either side of nested declarations. Use the
-/// same shortest-range, source-order tie break as relate_same_owner.
-fn spans(owners: &[OwnerRange]) -> Vec<(usize, usize, usize)> {
+/// Return disjoint inclusive fragments in source order. The shortest
+/// containing range wins. Line fragments map hunks and surviving anchors.
+/// Byte fragments separate declarations sharing the same physical line.
+fn fragments(
+    owners: &[OwnerRange],
+    bounds: impl Fn(&OwnerRange) -> (usize, usize),
+) -> Vec<(usize, usize, usize)> {
     let mut events = Vec::with_capacity(owners.len() * 2);
     for (id, owner) in owners.iter().enumerate() {
-        events.push((owner.start_line, id));
-        events.push((owner.end_line + 1, id));
+        let (start, end) = bounds(owner);
+        let key = (end - start, id);
+        events.push((start, true, key));
+        events.push((end + 1, false, key));
     }
     events.sort_unstable();
     let mut active = BTreeSet::new();
     let mut result = Vec::new();
-    let mut start = 1;
-    for (line, id) in events {
-        if start < line
+    let mut start = 0;
+    for (pos, opens, key) in events {
+        if start < pos
             && let Some(&(_, inner)) = active.first()
         {
-            result.push((start, line - 1, inner));
+            result.push((start, pos - 1, inner));
         }
-        let owner = &owners[id];
-        let key = (owner.end_line - owner.start_line, id);
-        if line == owner.start_line {
+        if opens {
             active.insert(key);
         } else {
             active.remove(&key);
         }
-        start = line;
+        start = pos;
     }
     result
+}
+
+fn spans(owners: &[OwnerRange]) -> Vec<(usize, usize, usize)> {
+    fragments(owners, |owner| (owner.start_line, owner.end_line))
 }
 
 // Link removed lines to their original owner and carry the selection over
@@ -47,7 +54,14 @@ fn removal_anchors(previous: &str, changes: &imara_diff::Diff) -> BTreeSet<usize
     for hunk in changes.hunks() {
         let common = hunk.before.start as usize - mapping.len();
         mapping.extend(new_line..new_line + common);
-        mapping.resize(hunk.before.end as usize, 0);
+        // A one-for-one replacement is attributed more precisely below
+        // by its changed bytes. Do not also select a different function
+        // whose declaration happens to start on that line.
+        if hunk.before.len() == hunk.after.len() {
+            mapping.extend((hunk.after.start as usize + 1)..=(hunk.after.end as usize));
+        } else {
+            mapping.resize(hunk.before.end as usize, 0);
+        }
         new_line = hunk.after.end as usize + 1;
     }
     for (start, end, id) in spans(&owners) {
@@ -83,8 +97,7 @@ struct Impact {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalOwners {
     fragments: BTreeMap<usize, (usize, Impact)>,
-    // An enclosing declaration and a nested item can start on the same
-    // line. Key by end then start to distinguish their syntax ranges.
+    // Exact half-open syntax byte range, including for single-line functions.
     functions: BTreeMap<(usize, usize), Impact>,
 }
 
@@ -99,33 +112,22 @@ impl LocalOwners {
             .is_some_and(|impact| impact.removed || impact.last_added.is_some())
     }
 
-    fn function(&self, start: usize, end: usize) -> Option<Impact> {
-        // A declaration can start after its attached attributes or docs.
-        self.functions
-            .range((end, 0)..=(end, start))
-            .next_back()
-            .map(|(_, &impact)| impact)
-    }
-
-    pub(crate) fn function_touched(&self, start: usize, end: usize) -> Option<bool> {
-        self.function(start, end)
-            .map(|impact| impact.removed || impact.last_added.is_some())
-    }
-
-    pub(crate) fn function_added(&self, start: usize, end: usize) -> Option<bool> {
-        self.function(start, end)
-            .or_else(|| self.at(start))
-            .map(|impact| {
-                impact
-                    .last_added
-                    .is_some_and(|line| (start..=end).contains(&line))
-            })
+    /// Return (in scope, changed) for the exact syntax node. An enclosing
+    /// function is not introduced by a change inside a nested declaration.
+    pub(crate) fn function(&self, start: usize, end: usize, line: usize) -> Option<(bool, bool)> {
+        let impact = self.functions.get(&(start, end))?;
+        Some((
+            impact.removed || impact.last_added.is_some(),
+            impact.last_added.is_some_and(|added| added >= line),
+        ))
     }
 }
 
+mod edits;
+use edits::byte_edits;
+
 pub(crate) fn changed_owner_ranges(
     text: &str,
-    added: &BTreeSet<usize>,
     previous: &str,
     changes: &imara_diff::Diff,
 ) -> LocalOwners {
@@ -139,8 +141,22 @@ pub(crate) fn changed_owner_ranges(
     let mut impacts = vec![Impact::default(); owners.len()];
     for &(start, end, id) in &ranges {
         impacts[id].removed |= removed.range(start..=end).next().is_some();
-        if let Some(&last) = added.range(start..=end).next_back() {
-            impacts[id].last_added = Some(last);
+    }
+    let starts = line_starts(text);
+    let edits = byte_edits(previous, text, &starts, changes);
+    for (start, end, id) in fragments(&owners, |owner| {
+        let first = if offset_to_line(owner.syntax_start, &starts) > owner.start_line {
+            starts[owner.start_line - 1]
+        } else {
+            owner.syntax_start
+        };
+        (first, owner.syntax_end - 1)
+    }) {
+        let visible = edits.partition_point(|&(first, _)| first <= end);
+        if let Some(&(_, last)) = edits[..visible].last()
+            && last >= start
+        {
+            impacts[id].last_added = Some(offset_to_line(end.min(last), &starts));
         }
     }
     LocalOwners {
@@ -151,7 +167,7 @@ pub(crate) fn changed_owner_ranges(
         functions: owners
             .iter()
             .zip(impacts)
-            .map(|(owner, impact)| ((owner.end_line, owner.start_line), impact))
+            .map(|(owner, impact)| ((owner.syntax_start, owner.syntax_end), impact))
             .collect(),
     }
 }
@@ -164,25 +180,29 @@ mod tests {
     #[test]
     fn direct_changes_and_deleted_guards_select_only_their_own_fragments() {
         let text = "fn outer() {\n let a = 1;\n fn inner() {\n  let b = 2;\n }\n let c = 3;\n}\n";
-        for (line, edit, outer) in [(2, "a = 1", true), (6, "c = 3", true), (4, "b = 2", false)] {
+        for (edit, outer) in [("a = 1", true), ("c = 3", true), ("b = 2", false)] {
             for delete in [false, true] {
                 let old = if delete {
-                    text.replace(edit, &format!("before = 1;\n let {edit}"))
+                    // Preserve the original indentation, including for
+                    // the nested function. This hunk must be deletion-only.
+                    let indent = if outer { " " } else { "  " };
+                    text.replace(edit, &format!("before = 1;\n{indent}let {edit}"))
                 } else {
                     text.replace(edit, "before = 1")
                 };
                 let diff = Diff::compute(Algorithm::Myers, &InternedInput::new(old.as_str(), text));
-                let added = if delete {
-                    BTreeSet::new()
-                } else {
-                    BTreeSet::from([line])
-                };
-                let owners = changed_owner_ranges(text, &added, &old, &diff);
+                assert_eq!(diff.count_additions() == 0, delete);
+                let owners = changed_owner_ranges(text, &old, &diff);
                 assert_eq!(owners.touched(1), outer);
                 assert_eq!(owners.touched(7), outer);
                 assert_eq!(owners.touched(4), !outer);
-                assert_eq!(owners.function_added(1, 7), Some(!delete && outer));
-                assert_eq!(owners.function_added(3, 5), Some(!delete && !outer));
+                for owner in owner_ranges(text) {
+                    let touched = (owner.name == "outer") == outer;
+                    assert_eq!(
+                        owners.function(owner.syntax_start, owner.syntax_end, owner.start_line),
+                        Some((touched, !delete && touched)),
+                    );
+                }
             }
         }
     }

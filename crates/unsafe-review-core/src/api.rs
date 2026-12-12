@@ -268,6 +268,9 @@ pub struct Summary {
     pub worsened_gaps: usize,
     pub improved_gaps: usize,
     pub resolved_gaps: usize,
+    /// Exact subset of the ledger whose absence was established. Policy
+    /// projections use these IDs rather than guessing from file membership.
+    pub resolved_baseline_ids: BTreeSet<String>,
     pub inherited_gaps: usize,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded and spread-selection dropped the remainder

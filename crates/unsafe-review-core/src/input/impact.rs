@@ -178,6 +178,9 @@ fn is_cfg_line(line: &str) -> bool {
 
 struct OwnerRange {
     name: String,
+    /// Exact syntax byte range, used to distinguish functions sharing a line.
+    syntax_start: usize,
+    syntax_end: usize,
     /// First line including attached doc and attribute lines.
     start_line: usize,
     /// First line of the function body block. Lines above it are the doc
@@ -262,6 +265,8 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
             .unwrap_or(end_line + 1);
         owners.push(OwnerRange {
             name: name.text().to_string(),
+            syntax_start: text_size_to_usize(range.start()),
+            syntax_end: text_size_to_usize(range.end()),
             start_line,
             body_line,
             end_line,

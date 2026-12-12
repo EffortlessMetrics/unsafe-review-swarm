@@ -23,6 +23,7 @@ pub(super) fn verify_modifications(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=dirty",
     ];
     args.extend(base);
     args.push("--");
@@ -71,6 +72,7 @@ fn binary_changed(
             "--diff-filter=M",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=dirty",
             "--no-color",
         ])
         .args(base)

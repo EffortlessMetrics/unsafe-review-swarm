@@ -56,7 +56,12 @@ pub(super) fn backfill_sites(
         {
             continue;
         }
-        if !seen.insert(site_key(detected.line, &detected.kind, &detected.family)) {
+        // Every syntax function is a distinct declaration. Line-only
+        // deduplication can let an unchanged outer function hide an edited
+        // inner declaration. The fallback already defers to syntax for FN.
+        if detected.kind != UnsafeSiteKind::UnsafeFn
+            && !seen.insert(site_key(detected.line, &detected.kind, &detected.family))
+        {
             continue;
         }
         if let Some(site) = scan_site::syntax_site(rel, diff, repo_mode, lines, detected) {

@@ -46,9 +46,11 @@ pre-publish #2250); not in the published 0.5.0 crates.
   change set before showing details. Policy reports use the selected ledgers.
   Rust callers constructing an `AnalyzeOutput` literal for a checkout should
   set the new `local_source` field to `None`. Working comparisons disable
-  configured Git clean and process drivers. Complete repository scans
-  count deleted files consistently. Empty diffs, restricted selections
-  and scans with parse errors inherit unseen baseline entries.
+  configured Git clean and process drivers and skip submodule contents.
+  Complete repository scans distinguish deleted files from ignored files.
+  Diffs, restricted selections and scans with parse errors inherit unseen
+  baseline entries. Rust callers building a `Summary` literal should set
+  `resolved_baseline_ids` or use `..Summary::default()`.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 
 ## 0.5.0 - 2026-09-17

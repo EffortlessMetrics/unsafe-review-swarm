@@ -62,9 +62,10 @@ file changed. Use a complete repository review to establish removal.
 Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
 An edit confined to a nested function belongs to that inner function.
-The declaration lookup uses both ends of the syntax range when an inner
-function shares the enclosing function's first line. Changing the
-declaration itself on that line still counts as an added line.
+When declarations share a line, the lookup uses their syntax byte
+ranges. A replacement excludes the common prefix and suffix. Changing
+the declaration itself on that line still counts as an added line.
+Changes spanning multiple declarations can select each of them.
 A removed guard belongs to its original function even if a nested item
 immediately follows it.
 Line comparisons normalize CRLF. The identity covers the original bytes.
@@ -73,10 +74,11 @@ The analysis uses selected Rust sources and tests, the root manifest and
 tracked review policy. Local snapshots exclude imported checkout receipts.
 Policy reports derived from these outputs use the captured ledgers, including
 their absence. A complete repository scan can resolve entries for a
-deleted file even when other Rust files survive. An empty diff, an
+deleted file even when other Rust files survive. All diffs, an
 interrupted or capped scan, an explicit file limit or selection filter,
-a parse error or a missing diff input leaves unseen entries inherited.
-The same rule applies to external `check --diff`.
+a parse error or a missing diff input leave unseen entries inherited.
+External `check --diff` also inherits unseen entries, including those
+in a different part of a file named in the diff.
 The JSON `changeset` names the Git identities, source digest, selected and
 omitted files, renames, and scope limitations. In a `work` report the outer
 `scope` describes the detector mode (`diff`). Use `changeset.scope` for the
@@ -110,7 +112,12 @@ review also fails when `--assume-unchanged` or `--skip-worktree` could hide
 edits to a tracked input, including paths outside a sparse checkout.
 
 Selected links and submodules, including deletions, appear as omissions.
-Unreadable working files also appear as omissions.
+An unreadable working file appears as an omission when Git can still
+enumerate the changes. If Git cannot compare the working files, the
+working review fails before emitting a report. Submodule checkouts stay
+outside the scan. A changed gitlink is reported even when Git is configured
+to hide submodules. A parent with submodules cannot establish clean-tree
+receipt provenance without inspecting those checkouts.
 A change in these omissions invalidates the report. Only available history
 is used in a shallow clone. A failed local query never widens to a repository
 scan.

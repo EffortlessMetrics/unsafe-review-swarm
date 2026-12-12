@@ -1,3 +1,4 @@
+mod absence;
 mod action_summary;
 mod card_builder;
 mod card_identity;
@@ -307,7 +308,8 @@ fn run(
     };
     // Only a complete selection can establish the absence of a card.
     // In particular, selected owners never cover every site in their file.
-    let can_establish_absence = !snapshot
+    let can_establish_absence = matches!(input.scope, Scope::Repo)
+        && !snapshot
         && !scan_capped
         && !parse_limited
         && unresolved_diff_files_set.is_empty()
@@ -325,7 +327,7 @@ fn run(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        can_establish_absence.then_some(candidate_files.as_slice()),
+        can_establish_absence.then_some((input.root.as_path(), candidate_files.as_slice())),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.

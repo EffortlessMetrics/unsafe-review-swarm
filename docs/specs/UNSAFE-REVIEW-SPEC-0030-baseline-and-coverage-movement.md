@@ -111,6 +111,21 @@ the whole baseline floor. A repo with 91 inherited gaps and a PR that adds 2 new
 and worsens 1 but improves 3 reports `new=2 worsened=1 improved=3 inherited=88`,
 not "94 failures."
 
+A diff can omit a site in a file it inspected. Unseen baseline IDs stay
+inherited on all diff views, interrupted or capped runs, explicitly filtered
+scans and scans with parse errors. A complete repository scan can resolve
+entries for deleted files as well as sites removed from surviving files.
+
+When a repository scan has unmatched ledger IDs, the scanner checks path
+names for sources skipped during discovery, including ignored files.
+Only directory prefixes compatible with a missing card's file slug are
+visited. This check reads no excluded source contents and follows no links.
+An ambiguous path match keeps the entry inherited. A listing error or a
+limit of 100,000 directory entries or four million candidate comparisons
+withholds all outstanding resolutions. The policy report projects the
+scanner's exact set of resolved IDs. It never infers resolution from
+membership in the list of changed files.
+
 The movement summary is the shape consumers read (and the basis for the
 `unsafe-review-gate.json` manifest in UNSAFE-REVIEW-SPEC-0034):
 

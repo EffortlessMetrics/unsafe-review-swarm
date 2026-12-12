@@ -198,25 +198,36 @@ pub(super) fn syntax_site(
     lines: &[&str],
     detected: DetectedSyntaxSite,
 ) -> Option<ScannedSite> {
-    if !site_in_scope(
-        diff,
-        repo_mode,
-        rel,
-        detected.line,
-        detected.end_line,
-        &detected.kind,
-    ) && !repo_mode
-    {
-        return None;
-    }
-    let changed = site_on_added_lines(
-        diff,
-        repo_mode,
-        rel,
-        detected.line,
-        detected.end_line,
-        &detected.kind,
-    );
+    let local_function = if !repo_mode && detected.kind == UnsafeSiteKind::UnsafeFn {
+        diff.and_then(|d| d.local_owners.get(rel))
+            .and_then(|owners| owners.function(detected.start, detected.end, detected.line))
+    } else {
+        None
+    };
+    let changed = match local_function {
+        Some((false, _)) => return None,
+        Some((true, changed)) => changed,
+        None => {
+            if !site_in_scope(
+                diff,
+                repo_mode,
+                rel,
+                detected.line,
+                detected.end_line,
+                &detected.kind,
+            ) {
+                return None;
+            }
+            site_on_added_lines(
+                diff,
+                repo_mode,
+                rel,
+                detected.line,
+                detected.end_line,
+                &detected.kind,
+            )
+        }
+    };
 
     let idx = detected.line.saturating_sub(1);
     let owner = syntax_owner(&detected, lines, idx);
@@ -265,17 +276,6 @@ fn site_in_scope(
     kind: &UnsafeSiteKind,
 ) -> bool {
     diff.is_none_or(|d| {
-        if !repo_mode
-            && *kind == UnsafeSiteKind::UnsafeFn
-            && let Some(touched) = d
-                .local_owners
-                .get(rel)
-                .and_then(|owners| owners.function_touched(line, end_line))
-        {
-            // An added declaration line is direct evidence even when a
-            // nested item shares the line and owns the rest of the edit.
-            return touched || d.contains_added_line(rel, line);
-        }
         repo_mode
             || if syntax_site_uses_exact_range(kind) {
                 d.in_changed_owner(rel, line)
@@ -302,14 +302,6 @@ fn site_on_added_lines(
         None => true,
         Some(_) if repo_mode => true,
         Some(d) => {
-            if *kind == UnsafeSiteKind::UnsafeFn
-                && let Some(selected) = d
-                    .local_owners
-                    .get(rel)
-                    .and_then(|owners| owners.function_added(line, end_line))
-            {
-                return selected || d.contains_added_line(rel, line);
-            }
             if syntax_site_uses_exact_range(kind) {
                 d.contains_in_range(rel, line, end_line)
             } else {
