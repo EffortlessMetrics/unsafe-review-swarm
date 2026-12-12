@@ -48,6 +48,24 @@ pre-publish #2250); not in the published 0.5.0 crates.
   each request and skip partial reports when only progress is needed.
   Linked files and directories no longer contribute static test evidence.
   ([#2309](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2309))
+- Local review now reads staged code from the Git index, compares unstaged
+  changes against that index, and includes untracked Rust files in combined
+  worktree review. Follow-up commands for individual cards verify the original
+  change set before showing details. Policy reports use the selected ledgers.
+  Parsed operations use the enclosing function even when items share a
+  line. Operations in separate functions on the same line now retain
+  separate cards. Local filtering preserves occurrence numbers within
+  each selected file so a later method cannot inherit an earlier method's
+  suppression. A corrected owner can change the card ID across scan modes.
+  Rust callers constructing an `AnalyzeOutput` literal for a checkout should
+  set the new `local_source` field to `None`. Working comparisons disable
+  configured Git clean and process drivers and skip submodule contents.
+  Complete repository scans distinguish deleted files from ignored files.
+  Local selections and incomplete scans inherit unseen baseline entries.
+  External diff review checks missing IDs against the selected file's
+  full text. Rust callers building a `Summary` literal should set
+  `resolved_baseline_ids` or use `..Summary::default()`.
+  ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 
 ## 0.5.0 - 2026-09-17
 

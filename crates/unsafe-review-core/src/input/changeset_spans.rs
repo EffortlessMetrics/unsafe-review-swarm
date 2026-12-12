@@ -22,12 +22,22 @@ pub fn discover_commit_range(
 ) -> Result<ChangeSet, String> {
     let base_commit = git_output(
         toplevel,
-        &["rev-parse", "--verify", base],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
         &format!("resolve the range base `{base}`"),
     )?;
     let head_commit = git_output(
         toplevel,
-        &["rev-parse", "--verify", head],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{commit}}"),
+        ],
         &format!("resolve the range head `{head}`"),
     )?;
     let rows = diff_name_status(toplevel, false, &[&base_commit, &head_commit])?;
@@ -195,6 +205,9 @@ pub fn render_changeset_human(set: &ChangeSet) -> String {
     }
     if let Some(digest) = &set.identities.diff_digest {
         out.push_str(&format!("diff: {digest}\n"));
+    }
+    if let Some(source) = &set.identities.source_digest {
+        out.push_str(&format!("source: {source}\n"));
     }
     if set.identities.shallow {
         out.push_str("shallow: true\n");

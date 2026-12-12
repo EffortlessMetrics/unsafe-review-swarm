@@ -268,6 +268,9 @@ pub struct Summary {
     pub worsened_gaps: usize,
     pub improved_gaps: usize,
     pub resolved_gaps: usize,
+    /// Exact subset of the ledger whose absence was established. Policy
+    /// projections use these IDs rather than guessing from file membership.
+    pub resolved_baseline_ids: BTreeSet<String>,
     pub inherited_gaps: usize,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded and spread-selection dropped the remainder
@@ -307,6 +310,16 @@ impl Summary {
     }
 }
 
+/// Captured inputs needed to project a local analysis without consulting
+/// the checkout again.
+#[derive(Clone, Debug)]
+pub struct LocalAnalysis {
+    pub(crate) policy: crate::policy::SelectedPolicy,
+    /// Pinned, shell-quoted command through the changeset argument. Append
+    /// the card ID. Absent for sources the local CLI cannot reproduce.
+    pub context_command_prefix: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalyzeOutput {
     pub analysis_identity: AnalysisIdentity,
@@ -343,6 +356,9 @@ pub struct AnalyzeOutput {
     /// from the same slot-level comparison the summary uses (SPEC-0030 §single-truth).
     /// Empty when no snapshot file exists (no worsened/improved projection possible).
     pub coverage_snapshot: BTreeMap<String, SnapshotCoverage>,
+    /// Selected policy ledgers and pinned lookups for local snapshots.
+    /// Ordinary checkout-based analyses use `None`.
+    pub local_source: Option<LocalAnalysis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,6 +431,8 @@ pub fn evaluate_policy_report(mut input: AnalyzeInput) -> Result<PolicyReport, S
     policy_report::evaluate(&output)
 }
 
+/// Local snapshots use their captured ledgers. Ordinary checkout analyses
+/// continue to read ledger metadata from the analysis root at report time.
 pub fn evaluate_policy_report_from_output(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
     policy_report::evaluate(output)
 }

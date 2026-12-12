@@ -10,6 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "changeset_scopes/endpoints.rs"]
+mod endpoints;
+#[path = "changeset_scopes/local_snapshot.rs"]
+mod local_snapshot;
+#[path = "changeset_scopes/selection.rs"]
+mod selection;
+#[path = "changeset_scopes/shared_declarations.rs"]
+mod shared_declarations;
 use unsafe_review_core::{
     ChangeScopeKind, ChangedFile, DiscoverOptions, FileChangeKind, FileProvenance, OmissionReason,
     OmittedFile, RepoFacts, ScopeCompleteness, changeset_from_external_diff,
@@ -724,7 +733,20 @@ fn shallow_range_reports_history_limitation() -> Result<(), String> {
     let head = git(&dst, &["rev-parse", "HEAD"])?;
     let base = git(&dst, &["rev-parse", "HEAD~1"])?;
     let set = discover_commit_range(&dst, repo.shallow, &base, &head)?;
-    require_partial_with(&set.completeness, "shallow", "shallow range")
+    require_partial_with(&set.completeness, "shallow", "shallow range")?;
+    let snapshot = unsafe_review_core::LocalSourceSnapshot::acquire(
+        &dst,
+        unsafe_review_core::LocalScope::CommitRange { base, head },
+    )?;
+    assert_eq!(
+        snapshot.current_text(Path::new("src/lib.rs")),
+        Some("pub fn v2() {}\n")
+    );
+    require_partial_with(
+        &snapshot.change_set().completeness,
+        "shallow",
+        "snapshot range",
+    )
 }
 
 #[test]

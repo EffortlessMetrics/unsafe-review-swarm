@@ -9,6 +9,7 @@ pub mod api;
 mod candidate;
 mod domain;
 pub mod freshness;
+pub mod handoff;
 mod input;
 mod output;
 mod policy;
@@ -38,11 +39,11 @@ pub use policy::baseline_ledger_path;
 pub use api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, BaselineHealthCounts, BaselineHealthEntry,
     BaselineHealthReport, BaselineInitResult, BaselineRefreshPlan, ConfigurationArgs, DiffSource,
-    DiscoveryOptions, FILE_TIMINGS_CAP, HealthBucket, MovementReport, MovementSummary,
-    OutcomeReport, PerFileScanStats, PolicyMode, PolicyReport, Provenance, ReceiptAuditReport,
-    RefreshAction, RefreshPlanEntry, RefreshPlanSummary, RepoScanEvent, RepoScanPhase,
-    RepoScanStatus, RepoStopReason, ReviewCardConfirmationProjection, ScanCost, Scope,
-    SubjectMovement, SubjectMovementEntry, analyze, analyze_with_discovery,
+    DiscoveryOptions, FILE_TIMINGS_CAP, HealthBucket, LocalAnalysis, MovementReport,
+    MovementSummary, OutcomeReport, PerFileScanStats, PolicyMode, PolicyReport, Provenance,
+    ReceiptAuditReport, RefreshAction, RefreshPlanEntry, RefreshPlanSummary, RepoScanEvent,
+    RepoScanPhase, RepoScanStatus, RepoStopReason, ReviewCardConfirmationProjection, ScanCost,
+    Scope, SubjectMovement, SubjectMovementEntry, analyze, analyze_with_discovery,
     analyze_with_discovery_and_progress, analyze_with_discovery_and_repo_events,
     audit_witness_receipts, baseline_add, baseline_init, baseline_init_preview,
     baseline_refresh_preview, baseline_status, bless_fixture_card_goldens,
@@ -99,6 +100,7 @@ pub use input::impact::{
     AffectedSeam, ChangedItem, IMPACT_SCHEMA_VERSION, ImpactCause, ImpactInventory, ImpactSubject,
     relate_same_owner, render_impact_human,
 };
+pub use input::local_snapshot::{LocalScope, LocalSourceSnapshot};
 pub use input::scope_git::{DiscoverOptions, RepoFacts, discover_repo, worktree_dirty};
 pub use input::stages::{
     AnalysisStage, FactRequirement, FactState, STAGE_SCHEMA_VERSION, StageCompleteness,

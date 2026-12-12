@@ -89,9 +89,11 @@ fn js_buffer_materialize_after_reentry_site(
     )?;
     let reentry = &owner_lines[reentry_idx];
     let materialize = &owner_lines[materialize_idx];
-    if !js_buffer_reentry_changed(diff, repo_mode, rel, capture, reentry, materialize) {
-        return None;
-    }
+    let selection = super::site_selection(
+        diff,
+        rel,
+        js_buffer_reentry_changed(diff, repo_mode, rel, capture, reentry, materialize),
+    )?;
 
     let raw = lines[materialize.idx];
     let context_before = context_before_site(lines, materialize.idx);
@@ -101,6 +103,7 @@ fn js_buffer_materialize_after_reentry_site(
         (materialize.idx + 8).min(lines.len()),
     );
     Some(ScannedSite {
+        selection,
         site: UnsafeSite {
             location: SourceLocation::new(
                 rel.clone(),
@@ -197,9 +200,7 @@ fn js_buffer_stale_span_use_site(
             || diff.contains_near(rel, reentry.line_no)
             || diff.contains_near(rel, use_line.line_no)
     });
-    if !changed {
-        return None;
-    }
+    let selection = super::site_selection(diff, rel, changed)?;
 
     let raw = lines[use_line.idx];
     let context_before = context_before_site(lines, use_line.idx);
@@ -209,6 +210,7 @@ fn js_buffer_stale_span_use_site(
         (use_line.idx + 8).min(lines.len()),
     );
     Some(ScannedSite {
+        selection,
         site: UnsafeSite {
             location: SourceLocation::new(rel.clone(), use_line.line_no, first_non_ws_column(raw)),
             kind: UnsafeSiteKind::Operation,

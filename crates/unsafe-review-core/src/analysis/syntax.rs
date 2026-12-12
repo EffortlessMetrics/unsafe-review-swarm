@@ -1,10 +1,24 @@
-use ra_ap_syntax::{AstNode, Edition, SourceFile};
+use ra_ap_syntax::{
+    AstNode, Edition, SourceFile,
+    ast::{self, HasName},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedSource {
     pub(crate) text: String,
     pub(crate) parse_errors: Vec<String>,
     pub(crate) nodes: Vec<SyntaxNodeFact>,
+    pub(crate) functions: Vec<FunctionRange>,
+}
+
+/// A parsed name and its half-open byte range in syntax traversal order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FunctionRange {
+    pub(crate) name: String,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +41,7 @@ pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
         .map(std::string::ToString::to_string)
         .collect::<Vec<_>>();
     let tree = parse.tree();
+    let mut functions = Vec::new();
     let nodes = tree
         .syntax()
         .descendants()
@@ -35,6 +50,17 @@ pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
             let start = text_size_to_usize(range.start());
             let end = text_size_to_usize(range.end());
             let position = line_column(&text, start, &line_starts);
+            if ast::Fn::can_cast(node.kind())
+                && let Some(name) = ast::Fn::cast(node.clone()).and_then(|f| f.name())
+            {
+                functions.push(FunctionRange {
+                    name: name.text().to_string(),
+                    start_line: position.line,
+                    end_line: line_starts.partition_point(|&line| line < end),
+                    start,
+                    end,
+                });
+            }
             SyntaxNodeFact {
                 kind: format!("{:?}", node.kind()),
                 start,
@@ -50,6 +76,7 @@ pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
         text,
         parse_errors,
         nodes,
+        functions,
     }
 }
 
