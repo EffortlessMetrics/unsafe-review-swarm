@@ -11,89 +11,22 @@ use std::collections::HashMap;
 
 /// Compute the comment-plan selection status for every card in `output`.
 ///
-/// Reuses the same eligibility gate (`should_plan_comment`) and budget/dedup
-/// logic as [`model::CommentPlan`] — the two cannot drift because they share
-/// the same `selection` module functions.  The returned map covers every card
-/// in `output.cards` with one of:
-///
-/// - `Selected` — the card was chosen for an inline comment slot.
-/// - `NotSelected` — the card was eligible but displaced by the budget cap or
-///   family/obligation dedup.
-/// - `NotEligible` — the card failed the `should_plan_comment` eligibility
-///   gate (e.g. unchanged site, non-actionable class, human-review-only
-///   surfacing disposition, or low confidence).
-///
-/// This function is the single source of truth for `comment_plan_status` in the
-/// coverage block (SPEC-0029 / SPEC-0032).  `json::render` and
-/// `agent::render_with_output` call it so that `cards.json` and agent packets
-/// report the same status as `comment-plan.json`.
+/// Use the same ranked selection for the coverage block and comment-plan.json.
+/// A card dropped for length or an occupied line is still eligible.
 pub(crate) fn card_statuses(output: &AnalyzeOutput) -> HashMap<CardId, CommentPlanStatus> {
-    use self::model::comment_budget_key;
-    use self::selection::{
-        importance_rank, should_plan_comment, target_feature_grouped_repetition_ids,
-    };
-    use std::collections::BTreeSet;
+    use self::model::Decision;
 
-    // Must match MAX_PLANNED_COMMENTS in model.rs — kept in sync by the
-    // fixture_card_goldens drift test: if these diverge, the goldens will
-    // disagree with comment-plan.json.
-    const MAX_PLANNED_COMMENTS: usize = 3;
-
-    let mut statuses: HashMap<CardId, CommentPlanStatus> =
-        HashMap::with_capacity(output.cards.len());
-
-    // Eligibility is decided first, on every card, exactly as
-    // `model::CommentPlan` decides it. `target_feature`-repetition grouping
-    // (issue #1894) is applied only AFTER that -- as a filter over the
-    // already-eligible set -- via the exact same
-    // `target_feature_grouped_repetition_ids` function `model::CommentPlan`
-    // calls, so this coverage-block status can never drift from
-    // comment-plan.json's `not_selected[]` disposition (SPEC-0029
-    // single-truth). An ineligible card keeps its `NotEligible` status
-    // regardless of any repetition group it belongs to.
-    let (all_eligible, ineligible): (
-        Vec<&crate::domain::ReviewCard>,
-        Vec<&crate::domain::ReviewCard>,
-    ) = output
-        .cards
-        .iter()
-        .partition(|card| should_plan_comment(card));
-
-    let repetition_omitted = target_feature_grouped_repetition_ids(output);
-    let (repetitive, mut eligible): (
-        Vec<&crate::domain::ReviewCard>,
-        Vec<&crate::domain::ReviewCard>,
-    ) = all_eligible
+    model::plan(output)
         .into_iter()
-        .partition(|card| repetition_omitted.contains(card.id.0.as_str()));
-    eligible.sort_by(|a, b| {
-        importance_rank(a)
-            .cmp(&importance_rank(b))
-            .then_with(|| a.id.0.cmp(&b.id.0))
-    });
-
-    let mut selected_budget_keys: BTreeSet<String> = BTreeSet::new();
-    let mut selected_count = 0usize;
-
-    for card in eligible {
-        let budget_key = comment_budget_key(card);
-        if selected_budget_keys.contains(&budget_key) {
-            statuses.insert(card.id.clone(), CommentPlanStatus::NotSelected);
-        } else if selected_count < MAX_PLANNED_COMMENTS {
-            selected_budget_keys.insert(budget_key);
-            selected_count += 1;
-            statuses.insert(card.id.clone(), CommentPlanStatus::Selected);
-        } else {
-            statuses.insert(card.id.clone(), CommentPlanStatus::NotSelected);
-        }
-    }
-    for card in ineligible {
-        statuses.insert(card.id.clone(), CommentPlanStatus::NotEligible);
-    }
-    for card in repetitive {
-        statuses.insert(card.id.clone(), CommentPlanStatus::NotSelected);
-    }
-    statuses
+        .map(|(card, choice)| {
+            let status = match choice {
+                Decision::Selected(_) => CommentPlanStatus::Selected,
+                Decision::NotSelected(_) => CommentPlanStatus::NotSelected,
+                Decision::NotEligible => CommentPlanStatus::NotEligible,
+            };
+            (card.id.clone(), status)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -308,6 +241,7 @@ mod tests {
             .map(|idx| {
                 let mut card = template.clone();
                 card.id.0 = format!("card-{idx}");
+                card.site.location.line += idx;
                 card.operation.family = [
                     OperationFamily::RawPointerRead,
                     OperationFamily::StrFromUtf8Unchecked,
@@ -405,6 +339,7 @@ mod tests {
             .retain(|evidence| evidence.obligation.key == "alignment");
         let mut initialized = template;
         initialized.id.0 = "raw-pointer-initialized-card".to_string();
+        initialized.site.location.line += 1;
         initialized
             .obligation_evidence
             .retain(|evidence| evidence.obligation.key == "initialized");
@@ -419,6 +354,47 @@ mod tests {
         assert_eq!(value["comments"][1]["operation_family"], "raw_pointer_read");
         assert!(value.get("not_selected").is_none());
         assert_review_budget_summary(&value, 2, 0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn one_inline_anchor_per_line_keeps_both_card_statuses() -> Result<(), String> {
+        let output = fixture_output("js_buffer_reentry_raw_parts_materialization")?;
+        let plan = parse_json(&render(&output))?;
+        assert_review_budget_summary(&plan, 1, 1)?;
+        let selected = &plan["comments"][0];
+        let omitted = &plan["not_selected"][0];
+        assert_eq!(selected["path"], omitted["path"]);
+        assert_eq!(selected["line"], omitted["line"]);
+        assert_ne!(selected["card_id"], omitted["card_id"]);
+        assert_eq!(omitted["reason_code"], "not_selected_by_policy");
+        let statuses = card_statuses(&output);
+        for card in &output.cards {
+            let expected = if card.id.0 == selected["card_id"] {
+                CommentPlanStatus::Selected
+            } else {
+                CommentPlanStatus::NotSelected
+            };
+            assert_eq!(statuses.get(&card.id), Some(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_operation_does_not_truncate_evidence_or_consume_an_anchor() -> Result<(), String> {
+        let mut output = fixture_output("raw_pointer_alignment")?;
+        let mut oversized = output.cards.first().cloned().ok_or("expected a card")?;
+        oversized.id.0 = "A-first-but-too-long".to_string();
+        oversized.operation.expression = "operation ".repeat(COMMENT_BODY_WORD_LIMIT);
+        assert!(selection::comment_body(&oversized).is_none());
+        output.cards.insert(0, oversized);
+        let plan = parse_json(&render(&output))?;
+        assert_review_budget_summary(&plan, 1, 1)?;
+        assert_eq!(plan["comments"][0]["card_id"], output.cards[1].id.0);
+        assert_eq!(
+            plan["not_selected"][0]["operation"],
+            output.cards[0].operation.expression
+        );
         Ok(())
     }
 
@@ -901,16 +877,15 @@ mod tests {
             "raw_pointer_alignment",
             "copy_nonoverlapping",
             "vec_set_len",
-            "transmute_unchecked",
-            "get_unchecked",
+            "transmute_bool_comment_not_guard",
+            "get_unchecked_mut_bounds",
             "box_from_raw",
+            "alignment_other_pointer_not_guard",
+            "js_buffer_stale_span_stale_detached_check",
+            "raw_pointer_read_same_receiver_is_null_guard",
         ];
         for &fixture in fixtures {
-            let output = match fixture_output(fixture) {
-                Ok(o) => o,
-                // Skip fixtures that are not found in this workspace layout.
-                Err(_) => continue,
-            };
+            let output = fixture_output(fixture)?;
             let plan_json = render(&output);
             let plan: serde_json::Value = serde_json::from_str(&plan_json)
                 .map_err(|err| format!("JSON parse for fixture `{fixture}`: {err}"))?;
@@ -918,8 +893,26 @@ mod tests {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            assert!(
+                !comments.is_empty(),
+                "{fixture}: expected at least one comment"
+            );
             for (idx, comment) in comments.iter().enumerate() {
-                let body = comment["body"].as_str().unwrap_or("");
+                let body = comment["body"].as_str().ok_or("missing comment body")?;
+                for key in ["hypothesis_to_confirm", "confirmation_step", "next_action"] {
+                    assert!(
+                        body.contains(comment[key].as_str().ok_or("missing field")?),
+                        "{fixture}: {key}"
+                    );
+                }
+                if let Some(kind) = comment["witness_routes"][0]["kind"].as_str() {
+                    assert!(
+                        body.contains(&format!("`{kind}`")),
+                        "{fixture}: route {kind}"
+                    );
+                }
+                assert!(body.contains("not UB-free status"));
+                assert!(body.contains("not Miri-clean status"));
                 let word_count = body.split_whitespace().count();
                 if word_count > selection::COMMENT_BODY_WORD_LIMIT {
                     return Err(format!(

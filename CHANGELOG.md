@@ -42,6 +42,8 @@ pre-publish #2250); not in the published 0.5.0 crates.
   branch advances.
 - Long GitHub summaries link to the full reproduction steps for the same
   card and keep manual handoff commands usable from the reviewed root.
+- Planned review comments stay within 220 words and use each file and
+  line at most once. Skipped cards remain in the report.
 - Repository and diff scans reuse a bounded inventory of test source within
   each request and skip partial reports when only progress is needed.
   Linked files and directories no longer contribute static test evidence.

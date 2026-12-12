@@ -7763,44 +7763,84 @@ fn require_comment_body_card_projection(
             ));
         }
     }
-    if !body.contains("Confirmation step: ") {
-        return Err(format!(
-            "{context} body must project ReviewCard confirmation step"
-        ));
+    // A matching phrase elsewhere in the body cannot validate a conflicting
+    // instruction under its own label.
+    let field = |label: &str| -> Result<Option<&str>, String> {
+        let mut values = body
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(label).map(str::trim_start));
+        let value = values.next();
+        if values.next().is_some() {
+            return Err(format!("{context} body repeats `{label}`"));
+        }
+        Ok(value)
+    };
+    for (label, expected) in [
+        ("Hypothesis to confirm:", expected_comment_hypothesis(card)),
+        (
+            "Confirmation step:",
+            expected_comment_confirmation_step(card),
+        ),
+    ] {
+        // Earlier reports used a final period on both lines.
+        if !field(label)?.is_some_and(|actual| {
+            actual == expected || actual.strip_suffix('.') == Some(expected.as_str())
+        }) {
+            return Err(format!("{context} body must project `{label} {expected}`"));
+        }
     }
-    let expected_hypothesis = expected_comment_hypothesis(card);
-    if !body.contains(&expected_hypothesis) {
-        return Err(format!(
-            "{context} body must project structured hypothesis_to_confirm `{expected_hypothesis}`"
-        ));
-    }
-    let expected_confirmation_step = format!(
-        "Confirmation step: {}",
-        expected_comment_confirmation_step(card)
-    );
-    if !body.contains(&expected_confirmation_step) {
-        return Err(format!(
-            "{context} body must project structured confirmation_step `{expected_confirmation_step}`"
-        ));
-    }
-    let expected_build_first = expected_comment_build_this_first(card);
-    if !body.contains(&expected_build_first.summary) {
-        return Err(format!(
-            "{context} body must project structured build_this_first summary `{}`",
-            expected_build_first.summary
-        ));
-    }
-    // Note: `Minimal repro cue` and `Witness route` sections are intentionally
-    // omitted from the body (their content is carried by the structured
-    // `minimal_repro` and `witness_routes` JSON fields). Removing them keeps the
-    // body within COMMENT_PLAN_BODY_WORD_LIMIT without dropping required guidance.
-    if let Some(command) = card.verify_commands.first() {
-        let expected = format!("Verify command: `{command}`");
-        if !body.contains(&expected) {
+    // The compact heading leaves the operation to the full hypothesis and
+    // the build instruction to the confirmation step. Both projections were
+    // checked above. The structured build_this_first is always validated.
+    let compact = body.starts_with(&format!(
+        "`unsafe-review` found `{}` (`{}`).\n\n",
+        card.class_name, card.operation_family
+    ));
+    let boundary = field("Trust boundary:")?
+        .ok_or_else(|| format!("{context} body is missing its trust boundary"))?;
+    super::require_boundary_text(boundary, context)?;
+    let build = field("Build/run this first:")?;
+    if compact {
+        if build.is_some() || !boundary.ends_with("not site-execution proof.") {
             return Err(format!(
-                "{context} body must project ReviewCard verify command `{expected}`"
+                "{context} compact body has a duplicate build instruction or missing site-execution limitation"
             ));
         }
+    } else {
+        let expected = expected_comment_build_this_first(card);
+        if build != Some(expected.summary.as_str()) {
+            return Err(format!(
+                "{context} body must project structured build_this_first summary `{}`",
+                expected.summary
+            ));
+        }
+    }
+    // A command-free confirmation step already names the first route. Keep
+    // accepting older full comments that put the route only in witness_routes.
+    let command = card
+        .verify_commands
+        .first()
+        .map(|value| format!("`{value}`"));
+    if field("Verify command:")? != command.as_deref() {
+        return Err(format!(
+            "{context} body must project the ReviewCard verify command"
+        ));
+    }
+    let route = field("Witness route:")?;
+    match card.witness_routes.first() {
+        Some(expected) if route.is_some() || (compact && command.is_some()) => {
+            let kind = format!("`{}`", expected.kind);
+            let with_reason = format!("{kind} because {}.", expected.reason);
+            if route != Some(kind.as_str()) && route != Some(with_reason.as_str()) {
+                return Err(format!(
+                    "{context} body must project the first witness route {kind}"
+                ));
+            }
+        }
+        None if route.is_some() => {
+            return Err(format!("{context} body names an unexpected witness route"));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -11512,6 +11552,62 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
     }
 
     #[test]
+    fn compact_comment_checks_the_full_hypothesis_command_and_limitations() -> Result<(), String> {
+        let (mut card, _) = command_confirmation_fixture(true);
+        card.witness_routes.push(WitnessRouteProjection {
+            kind: "miri".to_string(),
+            reason: "pointer arithmetic".to_string(),
+            command: card.verify_commands.first().cloned(),
+            required: false,
+        });
+        let body = format!(
+            "`unsafe-review` found `contract_missing` (`raw_pointer_read`).\n\nMissing evidence: contract\nProof path: `contract`.\nHypothesis to confirm: {}.\nNext action: add safety contract\nConfirmation step: {}\nWitness route: `miri`\nVerify command: `cargo +nightly miri test f`\nTrust boundary: Static unsafe contract review only. Not memory-safety proof, not UB-free status, not Miri-clean status, not site-execution proof.",
+            expected_comment_hypothesis(&card),
+            expected_comment_confirmation_step(&card)
+        );
+        require_comment_body_card_projection(&body, &card, "compact test")?;
+        for label in [
+            "Verify command:",
+            "Confirmation step:",
+            "Hypothesis to confirm:",
+            "Witness route:",
+            "Trust boundary:",
+        ] {
+            let duplicate = format!("{body}\n  {label} conflicting instruction");
+            let err = err_text(require_comment_body_card_projection(
+                &duplicate,
+                &card,
+                "compact test",
+            ))?;
+            assert!(err.contains("repeats"), "{err}");
+        }
+        let displaced = body.replace(
+            "Hypothesis to confirm: ",
+            "Hypothesis to confirm: static `contract_missing` ReviewCard\nNote: ",
+        );
+        err_text(require_comment_body_card_projection(
+            &displaced,
+            &card,
+            "compact test",
+        ))?;
+        for original in [
+            "for `raw_pointer_read`",
+            "Witness route: `miri`",
+            "cargo +nightly miri test f",
+            "not Miri-clean status",
+            "not site-execution proof.",
+        ] {
+            let changed = body.replace(original, "changed");
+            err_text(require_comment_body_card_projection(
+                &changed,
+                &card,
+                "compact test",
+            ))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn confirmation_verifier_distinguishes_comment_and_legacy_witness_steps() -> Result<(), String>
     {
         for unreached in [true, false] {
@@ -11527,9 +11623,20 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
                 .as_str()
                 .ok_or("fixture hypothesis missing")?;
             let body = format!(
-                "`unsafe-review` found `contract_missing` for `raw_pointer_read` (`raw_pointer_read`).\nMissing evidence: contract\nProof path: `contract`.\nNext action: add safety contract\nHypothesis to confirm: {hypothesis}\nBuild/run this first: {summary}\nConfirmation step: {step}\nVerify command: `cargo +nightly miri test f`"
+                "`unsafe-review` found `contract_missing` for `raw_pointer_read` (`raw_pointer_read`).\nMissing evidence: contract\nProof path: `contract`.\nNext action: add safety contract\nHypothesis to confirm: {hypothesis}\nBuild/run this first: {summary}\nConfirmation step: {step}\nVerify command: `cargo +nightly miri test f`\nTrust boundary: static unsafe contract review only; not memory-safety proof, not UB-free status, and not a Miri result unless a witness receipt is attached."
             );
             require_comment_body_card_projection(&body, &card, "test body")?;
+            let duplicate = format!("{body}\nVerify command: `different`");
+            err_text(require_comment_body_card_projection(
+                &duplicate,
+                &card,
+                "test body",
+            ))?;
+            err_text(require_comment_body_card_projection(
+                &body.replace("not a Miri result", "a Miri result"),
+                &card,
+                "test body",
+            ))?;
             let forged_label = body.replace(
                 &format!("Confirmation step: {step}"),
                 &format!("Confirmation step: forged\nNote: {step}"),
