@@ -24,7 +24,7 @@ use unsafe_review_core::{
     CardConfiguration, CardId, CargoCarefulReceiptInput, CfgInputs, ConcurrencyReceiptInput,
     ConfigurationArgs, DiffSource, DiscoveryOptions, EnvDiscoverOptions, EnvironmentSource,
     ImpactInventory, ImpactSubject, MiriReceiptInput, PolicyMode, ProofReceiptInput, Provenance,
-    RepoScanPhase, RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost, Scope,
+    RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost, Scope,
     StageConfigurationInput, StageInventory, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
     analyze, analyze_with_discovery, analyze_with_discovery_and_progress,
     analyze_with_discovery_and_repo_events, assemble_aperture, assemble_stage_inventory,
@@ -245,10 +245,7 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
             DiscoveryOptions::default(),
         ),
         Command::FirstPr(options) => first_pr(options).map_err(crate::RunFailure::Tool),
-        Command::PrSetup(options) => {
-            pr_setup(options);
-            Ok(())
-        }
+        Command::PrSetup(options) => pr_setup(options).map_err(crate::RunFailure::Tool),
         Command::Badges { root, out } => badges(&root, &out).map_err(crate::RunFailure::Tool),
         Command::Explain { root, id, format } => {
             explain(&root, &id, format).map_err(crate::RunFailure::Tool)
@@ -1783,7 +1780,7 @@ fn maybe_pause_for_repo_interrupt_after_scan(status: &RepoScanStatus) {
     let Ok(threshold) = raw_threshold.parse::<usize>() else {
         return;
     };
-    if status.phase != RepoScanPhase::Scanning
+    if status.phase != unsafe_review_core::RepoScanPhase::Scanning
         || status.completed
         || status.files_scanned < threshold
     {
@@ -2664,19 +2661,28 @@ fn badges(root: &Path, out: &Path) -> Result<(), String> {
         .map_err(|err| format!("write badge failed: {err}"))?;
     fs::write(out.join("unsafe-review-plus.json"), plus)
         .map_err(|err| format!("write badge failed: {err}"))?;
-    println!("wrote:");
-    println!("  {}", out.join("unsafe-review.json").display());
-    println!("  {}", out.join("unsafe-review-plus.json").display());
-    println!();
-    println!("next:");
-    println!("  git add {}", out.display());
-    println!("  add Shields endpoint badges for your own OWNER/REPO/BRANCH");
-    println!();
-    println!("trust boundary:");
-    println!(
-        "  badge JSON counts unsafe-review gaps; it is not safety, UB-free, or Miri-clean status."
-    );
-    Ok(())
+    write_report(|writer| {
+        writeln!(writer, "wrote:")?;
+        writeln!(writer, "  {}", out.join("unsafe-review.json").display())?;
+        writeln!(
+            writer,
+            "  {}",
+            out.join("unsafe-review-plus.json").display()
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "next:")?;
+        writeln!(writer, "  git add {}", out.display())?;
+        writeln!(
+            writer,
+            "  add Shields endpoint badges for your own OWNER/REPO/BRANCH"
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "trust boundary:")?;
+        writeln!(
+            writer,
+            "  badge JSON counts unsafe-review gaps; it is not safety, UB-free, or Miri-clean status."
+        )
+    })
 }
 
 fn explain(root: &Path, id: &str, format: Format) -> Result<(), String> {
@@ -2750,23 +2756,26 @@ fn candidate_new(options: CandidateNewOptions) -> Result<(), String> {
                 out.display()
             )
         })?;
-        println!("wrote manual candidate skeleton: {}", out.display());
-        println!("id: {}", candidate.id);
-        println!("stable-byte class: {}", options.class);
-        println!("source: manual");
-        println!("manual_candidate: true");
-        println!(
-            "next: replace the TODO placeholders, then run `unsafe-review candidate lint {}` before `candidate import`.",
-            out.display()
-        );
-        println!(
-            "boundary: this skeleton is an authoring aid only; it is not analyzer discovery, not witness execution, not proof, and not policy gating."
-        );
-        println!("trust boundary: {}", candidate.trust_boundary);
+        write_report(|writer| {
+            writeln!(writer, "wrote manual candidate skeleton: {}", out.display())?;
+            writeln!(writer, "id: {}", candidate.id)?;
+            writeln!(writer, "stable-byte class: {}", options.class)?;
+            writeln!(writer, "source: manual")?;
+            writeln!(writer, "manual_candidate: true")?;
+            writeln!(
+                writer,
+                "next: replace the TODO placeholders, then run `unsafe-review candidate lint {}` before `candidate import`.",
+                out.display()
+            )?;
+            writeln!(
+                writer,
+                "boundary: this skeleton is an authoring aid only; it is not analyzer discovery, not witness execution, not proof, and not policy gating."
+            )?;
+            writeln!(writer, "trust boundary: {}", candidate.trust_boundary)
+        })
     } else {
-        write_report(|out| write!(out, "{rendered}"))?;
+        write_report(|out| write!(out, "{rendered}"))
     }
-    Ok(())
 }
 
 fn candidate_lint(options: CandidateLintOptions) -> Result<(), String> {
@@ -2778,14 +2787,17 @@ fn candidate_lint(options: CandidateLintOptions) -> Result<(), String> {
     })?;
     let problems = lint_manual_candidate_text(&text);
     if problems.is_empty() {
-        println!("candidate lint: ok");
-        println!(
-            "checked: manual-candidate/v1 schema, cross-field consistency, and TODO markers; nothing was imported or written."
-        );
-        println!(
-            "boundary: lint is advisory authoring validation only; it is not analyzer discovery, not witness execution, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim, and not policy gating."
-        );
-        return Ok(());
+        return write_report(|writer| {
+            writeln!(writer, "candidate lint: ok")?;
+            writeln!(
+                writer,
+                "checked: manual-candidate/v1 schema, cross-field consistency, and TODO markers; nothing was imported or written."
+            )?;
+            writeln!(
+                writer,
+                "boundary: lint is advisory authoring validation only; it is not analyzer discovery, not witness execution, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim, and not policy gating."
+            )
+        });
     }
     let mut message = format!(
         "candidate lint: {} problem(s) in {}",
@@ -2808,15 +2820,16 @@ fn candidate_import(options: CandidateImportOptions) -> Result<(), String> {
         ensure_parent_dir(&out)?;
         fs::write(&out, rendered)
             .map_err(|err| format!("write manual candidate {} failed: {err}", out.display()))?;
-        println!("wrote manual candidate: {}", out.display());
-        println!("id: {}", candidate.id);
-        println!("source: manual");
-        println!("manual_candidate: true");
-        println!("trust boundary: {}", candidate.trust_boundary);
+        write_report(|writer| {
+            writeln!(writer, "wrote manual candidate: {}", out.display())?;
+            writeln!(writer, "id: {}", candidate.id)?;
+            writeln!(writer, "source: manual")?;
+            writeln!(writer, "manual_candidate: true")?;
+            writeln!(writer, "trust boundary: {}", candidate.trust_boundary)
+        })
     } else {
-        write_report(|out| write!(out, "{rendered}"))?;
+        write_report(|out| write!(out, "{rendered}"))
     }
-    Ok(())
 }
 
 fn candidate_list(options: CandidateListOptions) -> Result<(), String> {
@@ -3236,8 +3249,7 @@ fn receipt_validate(root: &Path) -> Result<(), String> {
         return Err(format!("root {} is not a directory", root.display()));
     }
     let count = validate_witness_receipts(root.to_path_buf())?;
-    println!("witness receipts: {count} valid");
-    Ok(())
+    write_report(|out| writeln!(out, "witness receipts: {count} valid"))
 }
 
 fn receipt_audit(options: CheckOptions) -> Result<(), String> {
@@ -3494,11 +3506,11 @@ fn run_baseline_status(options: BaselineStatusOptions) -> Result<(), String> {
 /// writes the JSON plan to `<out>/baseline-refresh-plan.json`.
 fn run_baseline_refresh(options: BaselineRefreshOptions) -> Result<(), String> {
     let plan = baseline_refresh_preview(&options.root)?;
-    print!("{}", render_baseline_refresh_human(&plan));
+    write_report(|out| write!(out, "{}", render_baseline_refresh_human(&plan)))?;
     if let Some(out) = &options.out {
         let path = out.join(BASELINE_REFRESH_PLAN_ARTIFACT);
         write_artifact(&path, render_baseline_refresh_json(&plan))?;
-        println!("plan written: {}", repo_path_display(&path));
+        write_report(|out| writeln!(out, "plan written: {}", repo_path_display(&path)))?;
     }
     Ok(())
 }
@@ -3518,10 +3530,12 @@ fn run_baseline_init(options: BaselineInitOptions) -> Result<(), String> {
         )?
     };
     match options.format {
-        Format::Json => println!("{}", render_baseline_init_json(&result, options.dry_run)?),
-        _ => print_baseline_init_human(&result, options.dry_run),
+        Format::Json => {
+            let rendered = render_baseline_init_json(&result, options.dry_run)?;
+            write_report(|out| writeln!(out, "{rendered}"))
+        }
+        _ => write_report(|out| write_baseline_init_human(out, &result, options.dry_run)),
     }
-    Ok(())
 }
 
 const BASELINE_INIT_TRUST_BOUNDARY: &str = "baseline entries are debt records, not safety records; a baseline init pass records pre-existing gaps and does not prove memory safety, UB-free status, Miri-clean status, or site execution";
@@ -3556,59 +3570,85 @@ fn render_baseline_init_json(
     .map_err(|error| format!("render baseline init JSON failed: {error}"))
 }
 
-fn print_baseline_init_human(result: &unsafe_review_core::BaselineInitResult, dry_run: bool) {
+fn write_baseline_init_human(
+    writer: &mut dyn io::Write,
+    result: &unsafe_review_core::BaselineInitResult,
+    dry_run: bool,
+) -> io::Result<()> {
     if dry_run {
-        println!("baseline init: preview (no files written)");
+        writeln!(writer, "baseline init: preview (no files written)")?;
     } else {
-        println!("baseline init: ok");
+        writeln!(writer, "baseline init: ok")?;
     }
-    println!("captured: {} open actionable card(s)", result.captured);
+    writeln!(
+        writer,
+        "captured: {} open actionable card(s)",
+        result.captured
+    )?;
     if !result.cards.is_empty() {
-        println!("debt scope:");
+        writeln!(writer, "debt scope:")?;
         for card in &result.cards {
             let file = repo_path_display(&card.site.location.file);
             let line = card.site.location.line;
             let family = card.operation.family.as_str();
             let hazards: Vec<&str> = card.hazards.iter().map(|h| h.as_str()).collect();
-            println!(
+            writeln!(
+                writer,
                 "  {}  {}:{}  {}  [{}]",
                 card.id.0,
                 file,
                 line,
                 family,
                 hazards.join(", ")
-            );
+            )?;
         }
     }
     if dry_run {
-        println!("would write ledger: {}", result.ledger_path.display());
-        println!("would write snapshot: {}", result.snapshot_path.display());
-        println!("note: preview only; the scanned repository was not modified.");
+        writeln!(
+            writer,
+            "would write ledger: {}",
+            result.ledger_path.display()
+        )?;
+        writeln!(
+            writer,
+            "would write snapshot: {}",
+            result.snapshot_path.display()
+        )?;
+        writeln!(
+            writer,
+            "note: preview only; the scanned repository was not modified."
+        )?;
     } else {
-        println!("ledger: {}", result.ledger_path.display());
-        println!("snapshot: {}", result.snapshot_path.display());
+        writeln!(writer, "ledger: {}", result.ledger_path.display())?;
+        writeln!(writer, "snapshot: {}", result.snapshot_path.display())?;
         if result.ledger_existed {
-            println!(
+            writeln!(
+                writer,
                 "note: ledger already existed; merged existing entries (new entries added, unchanged entries kept)."
-            );
+            )?;
         } else {
-            println!("note: new ledger created.");
+            writeln!(writer, "note: new ledger created.")?;
         }
-        println!();
-        println!("next:");
-        println!(
+        writeln!(writer)?;
+        writeln!(writer, "next:")?;
+        writeln!(
+            writer,
             "  git add {} {}",
             result.ledger_path.display(),
             result.snapshot_path.display()
-        );
-        println!("  git commit -m 'baseline: record pre-existing debt floor'");
-        println!("  # from now on:");
-        println!(
+        )?;
+        writeln!(
+            writer,
+            "  git commit -m 'baseline: record pre-existing debt floor'"
+        )?;
+        writeln!(writer, "  # from now on:")?;
+        writeln!(
+            writer,
             "  unsafe-review check --policy no-new-debt   # fails only when the diff adds or worsens debt"
-        );
+        )?;
     }
-    println!();
-    println!("trust boundary: {BASELINE_INIT_TRUST_BOUNDARY}.");
+    writeln!(writer)?;
+    writeln!(writer, "trust boundary: {BASELINE_INIT_TRUST_BOUNDARY}.")
 }
 
 fn run_baseline_add(options: BaselineAddOptions) -> Result<(), String> {
@@ -3621,16 +3661,18 @@ fn run_baseline_add(options: BaselineAddOptions) -> Result<(), String> {
         options.review_after.as_deref(),
         options.out.as_deref(),
     )?;
-    println!("baseline add: ok");
-    println!("card: {}", options.card_id);
-    println!("owner: {}", options.owner);
-    println!(
-        "trust boundary: baseline entries are debt records, not safety records. Adding a card to the baseline records that the gap pre-existed; it does not prove memory safety, UB-free status, Miri-clean status, or that the unsafe site executed safely."
-    );
-    Ok(())
+    write_report(|writer| {
+        writeln!(writer, "baseline add: ok")?;
+        writeln!(writer, "card: {}", options.card_id)?;
+        writeln!(writer, "owner: {}", options.owner)?;
+        writeln!(
+            writer,
+            "trust boundary: baseline entries are debt records, not safety records. Adding a card to the baseline records that the gap pre-existed; it does not prove memory safety, UB-free status, Miri-clean status, or that the unsafe site executed safely."
+        )
+    })
 }
 
-fn pr_setup(options: ExternalPrSetupOptions) {
+fn pr_setup(options: ExternalPrSetupOptions) -> Result<(), String> {
     let root = shell_path_arg(&options.root);
     let out_dir = shell_path_arg(&options.out_dir);
     let diff_out = shell_path_arg(&options.diff_out);
@@ -3639,43 +3681,59 @@ fn pr_setup(options: ExternalPrSetupOptions) {
         .parent()
         .map(shell_path_arg)
         .unwrap_or_else(|| shell_path_arg(Path::new(".")));
-    println!("unsafe-review pr-setup");
-    println!();
-    println!(
-        "Read-only setup commands for external GitHub PR {}#{}.",
-        options.repo, options.number
-    );
-    println!(
-        "This command did not fetch, checkout, run unsafe-review, execute witnesses, post comments, or edit source."
-    );
-    println!();
-    println!("Capture immutable PR refs:");
-    println!(
-        "  gh pr view {} --repo {} --json baseRefName,baseRefOid,headRefOid",
-        options.number, options.repo
-    );
-    println!();
-    println!("Checkout-based review route (copy as one shell block):");
-    println!(
-        "  git -C {root} fetch origin {} pull/{}/head && git -C {root} checkout --detach {} && unsafe-review pr --root {root} --base-sha {} --head-sha {} --out-dir {out_dir}",
-        options.base_ref, options.number, options.head_sha, options.base_sha, options.head_sha,
-    );
-    println!();
-    println!("Saved raw-diff route (copy as one shell block after checkout):");
-    println!(
-        "  mkdir -p {diff_out_parent} && git -C {root} diff --binary --full-index --output={diff_out} {}...{} && unsafe-review pr --root {root} --diff {diff_out} --out-dir {out_dir}",
-        options.base_sha, options.head_sha,
-    );
-    println!();
-    println!("Inputs kept visible:");
-    println!("  repo: {}", options.repo);
-    println!("  number: {}", options.number);
-    println!("  baseRefName: {}", options.base_ref);
-    println!("  baseRefOid: {}", options.base_sha);
-    println!("  headRefOid: {}", options.head_sha);
-    println!("  out_dir: {}", options.out_dir.display());
-    println!();
-    println!("Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}");
+    write_report(|writer| {
+        writeln!(writer, "unsafe-review pr-setup")?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Read-only setup commands for external GitHub PR {}#{}.",
+            options.repo, options.number
+        )?;
+        writeln!(
+            writer,
+            "This command did not fetch, checkout, run unsafe-review, execute witnesses, post comments, or edit source."
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "Capture immutable PR refs:")?;
+        writeln!(
+            writer,
+            "  gh pr view {} --repo {} --json baseRefName,baseRefOid,headRefOid",
+            options.number, options.repo
+        )?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Checkout-based review route (copy as one shell block):"
+        )?;
+        writeln!(
+            writer,
+            "  git -C {root} fetch origin {} pull/{}/head && git -C {root} checkout --detach {} && unsafe-review pr --root {root} --base-sha {} --head-sha {} --out-dir {out_dir}",
+            options.base_ref, options.number, options.head_sha, options.base_sha, options.head_sha,
+        )?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Saved raw-diff route (copy as one shell block after checkout):"
+        )?;
+        writeln!(
+            writer,
+            "  mkdir -p {diff_out_parent} && git -C {root} diff --binary --full-index --output={diff_out} {}...{} && unsafe-review pr --root {root} --diff {diff_out} --out-dir {out_dir}",
+            options.base_sha, options.head_sha,
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "Inputs kept visible:")?;
+        writeln!(writer, "  repo: {}", options.repo)?;
+        writeln!(writer, "  number: {}", options.number)?;
+        writeln!(writer, "  baseRefName: {}", options.base_ref)?;
+        writeln!(writer, "  baseRefOid: {}", options.base_sha)?;
+        writeln!(writer, "  headRefOid: {}", options.head_sha)?;
+        writeln!(writer, "  out_dir: {}", options.out_dir.display())?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
 fn shell_path_arg(path: &Path) -> String {

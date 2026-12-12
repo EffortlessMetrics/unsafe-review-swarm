@@ -1,5 +1,6 @@
+use super::write_report;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
@@ -53,7 +54,7 @@ pub(super) fn run(options: ConfirmOptions) -> Result<(), String> {
     let command_text = options.command.clone().unwrap_or(routed_command);
     let invocation = parse_command_line(&command_text)?;
     if options.dry_run {
-        print_dry_run(
+        return print_dry_run(
             &options,
             &card,
             kind,
@@ -62,14 +63,17 @@ pub(super) fn run(options: ConfirmOptions) -> Result<(), String> {
             command_source,
             &invocation,
         );
-        return Ok(());
     }
     reject_diff_execution(&options)?;
-    println!("command provenance: {}", command_source.label());
-    println!("parsed program: {}", invocation.program);
-    println!("parsed argv: {}", describe_argv(&invocation));
-    if !invocation.env.is_empty() {
-        println!("parsed env: {}", describe_env(&invocation));
+    // Keep command provenance visible before starting an opted-in process.
+    // A failed preview must stop execution, even for a closed pipe.
+    {
+        let mut stdout = io::stdout().lock();
+        write_provenance(&mut stdout, command_source, &invocation)
+            .and_then(|()| stdout.flush())
+            .map_err(|err| {
+                format!("write command provenance failed: {err}. No command was run.")
+            })?;
     }
     let execution = execute_with_timeout(
         &invocation.env,
@@ -124,25 +128,41 @@ pub(super) fn run(options: ConfirmOptions) -> Result<(), String> {
     ensure_parent_dir(&receipt_path)?;
     fs::write(&receipt_path, receipt.to_pretty_json()?)
         .map_err(|err| format!("write {} failed: {err}", receipt_path.display()))?;
-    println!("unsafe-review confirm");
-    println!("card: {}", card.id.0);
-    println!("route: {}", kind.as_str());
-    println!("command: {command_text}");
-    println!("exit: {}", describe_terminal(execution.terminal));
-    if let Some(subject) = &receipt.subject {
-        println!("subject: {}", subject.subject_digest);
+    write_report(|writer| {
+        writeln!(writer, "unsafe-review confirm")?;
+        writeln!(writer, "card: {}", card.id.0)?;
+        writeln!(writer, "route: {}", kind.as_str())?;
+        writeln!(writer, "command: {command_text}")?;
+        writeln!(writer, "exit: {}", describe_terminal(execution.terminal))?;
+        if let Some(subject) = &receipt.subject {
+            writeln!(writer, "subject: {}", subject.subject_digest)?;
+        }
+        writeln!(writer, "tool: {}", receipt.tool)?;
+        writeln!(writer, "strength recorded: {}", receipt.strength)?;
+        writeln!(writer, "receipt: {}", receipt_path.display())?;
+        if let Some(note) = receipt_install_note(&options.root, &receipt_path) {
+            writeln!(writer, "{note}")?;
+        }
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "next: re-run check or first-pr to import this receipt; the card upgrades only through the saved receipt."
+        )?;
+        writeln!(writer, "trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")
+    })
+}
+
+fn write_provenance(
+    writer: &mut dyn io::Write,
+    command_source: CommandSource,
+    invocation: &Invocation,
+) -> io::Result<()> {
+    writeln!(writer, "command provenance: {}", command_source.label())?;
+    writeln!(writer, "parsed program: {}", invocation.program)?;
+    writeln!(writer, "parsed argv: {}", describe_argv(invocation))?;
+    if !invocation.env.is_empty() {
+        writeln!(writer, "parsed env: {}", describe_env(invocation))?;
     }
-    println!("tool: {}", receipt.tool);
-    println!("strength recorded: {}", receipt.strength);
-    println!("receipt: {}", receipt_path.display());
-    if let Some(note) = receipt_install_note(&options.root, &receipt_path) {
-        println!("{note}");
-    }
-    println!();
-    println!(
-        "next: re-run check or first-pr to import this receipt; the card upgrades only through the saved receipt."
-    );
-    println!("trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
     Ok(())
 }
 
@@ -154,29 +174,32 @@ fn print_dry_run(
     command_text: &str,
     command_source: CommandSource,
     invocation: &Invocation,
-) {
-    println!("unsafe-review confirm (dry run)");
-    println!("card: {}", card.id.0);
-    println!("operation family: {}", card.operation.family.as_str());
-    println!("route: {}", kind.as_str());
-    println!("command: {command_text}");
-    println!("command provenance: {}", command_source.label());
-    println!("parsed program: {}", invocation.program);
-    println!("parsed argv: {}", describe_argv(invocation));
-    if !invocation.env.is_empty() {
-        println!("parsed env: {}", describe_env(invocation));
-    }
-    println!("working directory: {}", options.root.display());
-    println!("timeout: {}s", options.timeout_seconds);
-    println!(
-        "expected evidence: a `{}` witness receipt classified by the explicit executed-output constructor",
-        lane.tool_name(),
-    );
-    println!();
-    println!(
-        "limits: dry run only; nothing was executed; unsafe-review never executes witnesses by default."
-    );
-    println!("trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+) -> Result<(), String> {
+    write_report(|writer| {
+        writeln!(writer, "unsafe-review confirm (dry run)")?;
+        writeln!(writer, "card: {}", card.id.0)?;
+        writeln!(
+            writer,
+            "operation family: {}",
+            card.operation.family.as_str()
+        )?;
+        writeln!(writer, "route: {}", kind.as_str())?;
+        writeln!(writer, "command: {command_text}")?;
+        write_provenance(writer, command_source, invocation)?;
+        writeln!(writer, "working directory: {}", options.root.display())?;
+        writeln!(writer, "timeout: {}s", options.timeout_seconds)?;
+        writeln!(
+            writer,
+            "expected evidence: a `{}` witness receipt classified by the explicit executed-output constructor",
+            lane.tool_name(),
+        )?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "limits: dry run only; nothing was executed; unsafe-review never executes witnesses by default."
+        )?;
+        writeln!(writer, "trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
 /// Best-effort source revision probe. Returns `None` outside a git checkout

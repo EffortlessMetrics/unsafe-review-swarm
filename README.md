@@ -258,6 +258,7 @@ With rustup installed, run the checkout's CLI and verify the example bundle
 from the repository root. Cargo uses the Rust version in `rust-toolchain.toml`.
 
 ```bash
+cargo run --locked -p unsafe-review -- doctor
 cargo run --locked -p unsafe-review -- first-pr \
   --root fixtures/raw_pointer_alignment \
   --diff fixtures/raw_pointer_alignment/change.diff \
@@ -277,12 +278,13 @@ Run the workspace checks from the repository root with the same toolchain.
 cargo fmt --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo run --locked -p xtask -- check-pr
-cargo run --locked -p xtask -- check-calibration
-cargo run --locked -p xtask -- check-dogfood
 ```
+
+`check-pr` includes calibration, dogfood, and a live LSP smoke test.
 
 The [VS Code extension](editors/vscode/README.md) reads the saved `lsp.json`.
 To check it locally with Node.js 22, run the following from `editors/vscode`.
