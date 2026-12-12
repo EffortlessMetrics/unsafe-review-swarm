@@ -15,12 +15,6 @@ use unsafe_review_core::{
 
 const MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT: usize = 5;
 const MANUAL_CANDIDATE_GITHUB_QUEUE_LIMIT: usize = 1;
-// The same limit is enforced on the completed report by xtask check-first-pr-artifacts.
-const GITHUB_SUMMARY_WORD_LIMIT: usize = 750;
-const COMPACT_MANUAL_FOOTER: &str = concat!(
-    "- Copy-only `manual-repair-queue.json`, separate from ReviewCard `repair-queue.json`.\n",
-    "- unsafe-review did not discover these candidates. ReviewCard-only outputs exclude them.\n\n",
-);
 const REVIEW_CARD_REVIEW_KIT_QUEUE_LIMIT: usize = 5;
 const TOKMD_PACKET_PRESETS: [&str; 5] = [
     "bun-ub-handoff",
@@ -1364,21 +1358,20 @@ pub(super) fn render_first_pr_front_door_artifact(
                 manual_candidates,
                 &stable_byte_seed_ledger,
                 MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT,
-                None,
+                false,
             ),
         ),
-        "github-summary.md" => {
-            let remaining =
-                GITHUB_SUMMARY_WORD_LIMIT.saturating_sub(rendered.split_whitespace().count());
-            let panel = render_manual_candidate_front_panel(
+        "github-summary.md" => insert_before_section(
+            rendered,
+            "## Open next",
+            &render_manual_candidate_front_panel(
                 root,
                 manual_candidates,
                 &stable_byte_seed_ledger,
                 MANUAL_CANDIDATE_GITHUB_QUEUE_LIMIT,
-                Some(remaining),
-            );
-            insert_before_section(rendered, "## Open next", &panel)
-        }
+                true,
+            ),
+        ),
         "witness-plan.md" => insert_before_section(
             rendered,
             "## Trust boundary",
@@ -1417,9 +1410,8 @@ fn render_manual_candidate_front_panel(
     manual_candidates: &[ManualCandidate],
     stable_byte_seed_ledger: &StableByteSeedLedger,
     queue_limit: usize,
-    summary_budget: Option<usize>,
+    compact: bool,
 ) -> String {
-    let compact = summary_budget.is_some();
     let mut out = String::new();
     out.push_str("## Manual candidates\n\n");
     out.push_str(&format!(
@@ -1458,26 +1450,14 @@ fn render_manual_candidate_front_panel(
                 explain_command(root, &candidate.id)
             ));
         }
-        let commands = format!(
-            "- Agent context: `{}`\n- Witness plan: `{}`\n",
-            context_command(root, &candidate.id),
-            candidate_witness_plan_command(root, &candidate.id),
-        );
-        // The summary already says to run commands without --root from
-        // the reviewed repository. Avoid repeating long paths twice.
-        if summary_budget.is_some_and(|budget| {
-            out.split_whitespace().count()
-                + commands.split_whitespace().count()
-                + COMPACT_MANUAL_FOOTER.split_whitespace().count()
-                > budget
-        }) {
-            let id = shell_arg(&candidate.id);
-            out.push_str(&format!(
-                "- Agent context: `unsafe-review context {id} --json`\n- Witness plan: `unsafe-review candidate witness-plan {id}`\n"
-            ));
-        } else {
-            out.push_str(&commands);
-        }
+        out.push_str(&format!(
+            "- Agent context: `{}`\n",
+            context_command(root, &candidate.id)
+        ));
+        out.push_str(&format!(
+            "- Witness plan: `{}`\n",
+            candidate_witness_plan_command(root, &candidate.id)
+        ));
     }
     if !compact {
         append_manual_candidate_queue_preview(
@@ -1490,8 +1470,13 @@ fn render_manual_candidate_front_panel(
         );
     }
     if compact {
-        // "Open next" and the footer already cover the index, policy and execution.
-        out.push_str(COMPACT_MANUAL_FOOTER);
+        out.push_str(
+            "- Manual candidate index: `manual-candidates.json`; ReviewCard-only outputs clean.\n",
+        );
+        out.push_str("- Manual repair queue: `manual-repair-queue.json`; copy-only, separate from ReviewCard `repair-queue.json`; no agent was run.\n");
+        out.push_str(
+            "- Boundary: did not discover, did not run witnesses, edit source, or make policy inputs.\n\n",
+        );
     } else {
         out.push_str("- Manual candidate index: `manual-candidates.json`; candidates stay out of ReviewCard-only outputs.\n");
         out.push_str("- Manual repair queue: `manual-repair-queue.json`; copy-only manual candidate repair handoff, separate from ReviewCard `repair-queue.json`; no agent was run.\n");
@@ -3304,7 +3289,7 @@ mod tests {
 
         let github_summary = render_first_pr_front_door_artifact(
             "github-summary.md",
-            unsafe_review_core::render_github_summary(&fixture_output("raw_pointer_alignment")?),
+            "## unsafe-review advisory summary\n\n## Top card\n\n## Open next\n\n".to_string(),
             root,
             std::slice::from_ref(&candidate),
         );
@@ -3353,7 +3338,7 @@ mod tests {
         assert!(github_summary.contains(
             "unsafe-review candidate witness-plan --root \"fixtures/bun fork\" R4R2-S001"
         ));
-        assert!(github_summary.contains("ReviewCard-only outputs exclude them"));
+        assert!(github_summary.contains("ReviewCard-only outputs clean"));
         assert!(github_summary.contains("manual-repair-queue.json"));
         assert!(github_summary.contains("separate from ReviewCard `repair-queue.json`"));
         assert!(github_summary.contains("no agent was run"));

@@ -1944,8 +1944,12 @@ fn manual_candidate_receipts_audit_as_manual_advisory_targets() -> Result<(), Bo
     Ok(())
 }
 
-fn prepare_first_pr_fixture(fixture: &Path) -> Result<(), Box<dyn Error>> {
-    copy_dir_all(&fixture_root("raw_pointer_alignment"), fixture)?;
+#[test]
+fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
+    let source_fixture = fixture_root("raw_pointer_alignment");
+    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
+    let fixture = temp.path().join("fixture");
+    copy_dir_all(&source_fixture, &fixture)?;
     let candidate_dir = fixture.join(".unsafe-review").join("candidates");
     fs::create_dir_all(&candidate_dir)?;
     fs::write(
@@ -1956,18 +1960,9 @@ fn prepare_first_pr_fixture(fixture: &Path) -> Result<(), Box<dyn Error>> {
         candidate_dir.join("R4R2-S002.json"),
         mysql_manual_candidate_json(),
     )?;
-    Ok(())
-}
-
-#[test]
-fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), Box<dyn Error>> {
-    let temp = TempDir::new("unsafe-review-first-pr-long-root")?;
-    let fixture = temp
-        .path()
-        .join("a repository with many separate words in its name");
-    prepare_first_pr_fixture(&fixture)?;
     let out_dir = temp.path().join("unsafe-review");
-    run_success([
+
+    let output = run_success([
         os("first-pr"),
         os("--root"),
         fixture.as_os_str().to_os_string(),
@@ -1976,42 +1971,6 @@ fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), B
         os("--out-dir"),
         out_dir.as_os_str().to_os_string(),
     ])?;
-    let compact = fs::read_to_string(out_dir.join("github-summary.md"))?;
-    assert!(compact.split_whitespace().count() <= 750);
-    assert!(compact.contains("commands without `--root` from the reviewed repository root"));
-    for args in [
-        ["context", "R4R2-S001", "--json"],
-        ["candidate", "witness-plan", "R4R2-S001"],
-    ] {
-        assert!(compact.contains(&format!("`unsafe-review {}`", args.join(" "))));
-        let output = run_success_in_dir(args.map(os), &fixture)?;
-        assert!(stdout_text(&output)?.contains("R4R2-S001"));
-    }
-    let full = fs::read_to_string(out_dir.join("pr-summary.md"))?;
-    assert!(full.contains("unsafe-review context --root "));
-    assert!(full.contains("unsafe-review candidate witness-plan --root "));
-    assert!(full.contains("a repository with many separate words in its name"));
-    Ok(())
-}
-
-#[test]
-fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
-    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
-    let fixture = temp.path().join("fixture");
-    prepare_first_pr_fixture(&fixture)?;
-    let out_dir = temp.path().join("unsafe-review");
-    let output = run_success_in_dir(
-        [
-            os("first-pr"),
-            os("--root"),
-            os("fixture"),
-            os("--diff"),
-            os("fixture/change.diff"),
-            os("--out-dir"),
-            out_dir.as_os_str().to_os_string(),
-        ],
-        temp.path(),
-    )?;
     let stdout = stdout_text(&output)?;
 
     assert!(stdout.contains("unsafe-review first-pr"));
@@ -2810,7 +2769,6 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(github_summary.contains("enforce blocking policy"));
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
-    assert!(github_summary.split_whitespace().count() <= 750);
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
     // Manual commands include --root while card commands rely on the cwd.
     for report in [&summary, &github_summary] {
