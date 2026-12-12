@@ -193,8 +193,7 @@ pub(crate) fn run(options: &WorkOptions) -> Result<(), crate::RunFailure> {
         _ => return Err(tool("work supports human and JSON output".into())),
     };
     snapshot.verify_current().map_err(tool)?;
-    println!("{report}");
-    Ok(())
+    super::write_report(|out| writeln!(out, "{report}")).map_err(tool)
 }
 
 /// A local handoff must not fall through to a repo scan or a manual
@@ -228,6 +227,5 @@ pub(super) fn local_card(
         )
     };
     snapshot.verify_current()?;
-    println!("{rendered}");
-    Ok(())
+    super::write_report(|out| writeln!(out, "{rendered}"))
 }

@@ -34,6 +34,5 @@ pub(crate) fn run(options: &ScopeOptions) -> Result<(), String> {
         _ => return Err("unsupported scope format; scope projects `human` and `json` only".into()),
     };
     snapshot.verify_current()?;
-    println!("{rendered}");
-    Ok(())
+    super::write_report(|out| writeln!(out, "{rendered}"))
 }

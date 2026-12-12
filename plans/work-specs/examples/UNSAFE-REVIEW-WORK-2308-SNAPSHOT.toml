@@ -7,7 +7,7 @@ claim_boundary = "Static advisory review of bounded local text. No execution, re
 linked_specs = ["UNSAFE-REVIEW-SPEC-0003", "UNSAFE-REVIEW-SPEC-0006"]
 
 [scope]
-included = ["Basis 5acbd86eb34cff6c68e8c2c1b1460c01f547e0bd", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Inherit unseen baseline entries for empty, capped or interrupted scans, including check --diff", "work, scope, agent tasks and exact local handoff queries"]
+included = ["Basis dce9b5065469a4df6586eb3331f32afa663521e5", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Inherit unseen baseline entries for empty, capped or interrupted scans, including check --diff", "work, scope, agent tasks and exact local handoff queries"]
 excluded = ["Persistent cache", "Editor overlays or patch application", "Changing the check --diff input format or scanner selection", "Cross-scope receipt import or history"]
 
 [[invariant]]
@@ -25,7 +25,7 @@ proof = ["cargo test --locked -p unsafe-review-core --test changeset_scopes", "c
 
 [[acceptance]]
 id = "AC-2"
-text = "Use real Git and CLI processes to cross-check cards and task identities, omissions, foreign roots, selected handoffs, pinned policy reports and no writes."
+text = "Use real Git and CLI processes to cross-check cards and task identities, omissions, foreign roots, selected handoffs, pinned policy reports, closed output pipes and no writes."
 proof = ["cargo test --locked -p unsafe-review-cli --test e2e local_snapshot", "cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr"]
 
 [[integration]]

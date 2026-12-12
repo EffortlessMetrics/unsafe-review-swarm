@@ -403,3 +403,38 @@ fn removing_attached_safety_docs_reselects_only_the_affected_api() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn closed_local_report_pipes_preserve_selection_exit_codes() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("local closed report pipe")?;
+    fs::write(root.join("src/lib.rs"), STAGED)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    let index = agent_index(&root, &["--staged"])?;
+    let id = index["tasks"][0]["card_id"].as_str().ok_or("absent card")?;
+    let pin = index["changeset_digest"].as_str().ok_or("missing digest")?;
+    for args in [
+        &["work", "--staged", "--json"][..],
+        &["work", "--staged"],
+        &["scope", "--staged", "--format", "json"],
+        &["agent", "tasks", "--staged"],
+        &["context", "--staged", "--changeset", pin, id],
+        &["explain", "--staged", "--changeset", pin, id],
+        &["work", "--help"],
+        &["explain", "--help"],
+        &["context", "--help"],
+        &["agent", "--help"],
+    ] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .args(args)
+            .current_dir(&root)
+            .stdout(writer)
+            .output()?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{args:?} {error}");
+        assert!(!error.contains("Broken pipe"), "{args:?} {error}");
+    }
+    Ok(())
+}

@@ -13,6 +13,40 @@ use unsafe_review_core::{
 };
 
 #[test]
+fn quickstart_filter_selects_the_related_fixture_test() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture_root("raw_pointer_alignment");
+    let temp = TempDir::new("unsafe-review-quickstart")?;
+    let result = run_success_in_dir(
+        ["check", "--diff", "change.diff", "--format", "json"].map(os),
+        &fixture,
+    )?;
+    let report = parse_json(&stdout_text(&result)?)?;
+    let card = &report["cards"][0];
+    let command = json_str(&card["verify_commands"][0], "verify command")?;
+    let filter = command
+        .strip_prefix("cargo +nightly miri test ")
+        .ok_or("expected a focused Miri suggestion")?;
+    let test = json_str(&card["related_tests"][0]["name"], "related test")?;
+
+    // List tests with the ordinary harness, without invoking a witness or
+    // executing the unsafe operation. A filter matching zero tests exits 0.
+    let listing = checked_output(
+        Command::new(env!("CARGO"))
+            .current_dir(&fixture)
+            .args(["test", "--frozen", "--lib", "--target-dir"])
+            .arg(temp.path())
+            .args([filter, "--", "--list"]),
+    )?;
+    let names = stdout_text(&listing)?;
+    let suffix = format!("::{test}: test");
+    assert!(
+        names.lines().any(|line| line.ends_with(&suffix)),
+        "filter {filter:?} missed {test:?} in {names:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
     let temp = TempDir::new("unsafe-review-e2e")?;
@@ -156,6 +190,7 @@ fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Bo
     assert_eq!(stdout_text(&summary)?.trim(), "");
     let summary_text = fs::read_to_string(&summary_path)?;
     assert!(summary_text.contains("# unsafe-review PR summary"));
+    assert!(summary_text.contains("from the reviewed repository root"));
     assert!(summary_text.contains("- Diff scope: 1 file changed (1 Rust, 0 non-Rust)"));
     assert!(summary_text.contains("## Card table"));
     assert!(summary_text.contains("- Operation: `unsafe { ptr.cast::<Header>().read() }`"));
@@ -183,6 +218,7 @@ fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Bo
     assert_eq!(stdout_text(&github_summary)?.trim(), "");
     let github_summary_text = fs::read_to_string(&github_summary_path)?;
     assert!(github_summary_text.contains("## unsafe-review advisory summary"));
+    assert!(github_summary_text.contains("from the reviewed repository root"));
     assert!(github_summary_text.contains("- Diff scope: 1 file changed (1 Rust, 0 non-Rust)"));
     assert!(github_summary_text.contains("## Top card"));
     assert!(github_summary_text.contains(&format!("- ID: `{card_id}`")));
@@ -2734,6 +2770,14 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
+    // Manual commands include --root while card commands rely on the cwd.
+    for report in [&summary, &github_summary] {
+        assert!(report.contains("unsafe-review context --root "));
+        assert!(report.contains("commands without `--root` from the reviewed repository root"));
+        assert!(
+            report.contains("relative `--root`, run it from the directory where you generated")
+        );
+    }
 
     let manual_candidates =
         parse_json(&fs::read_to_string(out_dir.join("manual-candidates.json"))?)?;
@@ -5549,6 +5593,71 @@ fn repo_list_files_renders_json_and_markdown_scope_artifacts() -> Result<(), Box
         "stderr should explain list-files format limits: {stderr}"
     );
 
+    Ok(())
+}
+
+#[test]
+fn closed_report_pipe_preserves_cli_exit_status() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture_root("raw_pointer_alignment");
+    for (args, expected) in [
+        (&["doctor"][..], 0),
+        (&["--help"], 0),
+        (&["check", "--help"], 0),
+        (&["repo", "--help"], 0),
+        (&["first-pr", "--help"], 0),
+        (&["--version"], 0),
+        (&["support"], 0),
+        (&["repo", "--policy", "no-new-debt", "--progress"], 1),
+        (&["repo", "--format", "json"], 0),
+        (&["check", "--diff", "change.diff", "--format", "json"], 0),
+        (
+            &["check", "--diff", "change.diff", "--policy", "no-new-debt"],
+            1,
+        ),
+    ] {
+        // Close the reader before spawning so this does not race the writer.
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args(args)
+            .current_dir(&fixture)
+            .stdout(writer)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {stderr}");
+        if expected == 1 {
+            assert!(stderr.contains("no-new-debt policy:"), "{stderr}");
+            // A pipeline may also redirect the diagnostic stream into stdout.
+            let (reader, writer) = std::io::pipe()?;
+            drop(reader);
+            let status = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+                .args(args)
+                .current_dir(&fixture)
+                .stdout(writer.try_clone()?)
+                .stderr(writer)
+                .status()?;
+            assert_eq!(
+                status.code(),
+                Some(expected),
+                "{args:?} with merged streams"
+            );
+        } else {
+            assert!(!stderr.contains("Broken pipe"), "{stderr}");
+        }
+    }
+    for command in ["pr", "first-pr"] {
+        let bundle = TempDir::new("unsafe-review-closed-pipe")?;
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args([command, "--diff", "change.diff", "--out-dir"])
+            .arg(bundle.path())
+            .current_dir(&fixture)
+            .stdout(writer)
+            .status()?;
+        assert!(status.success(), "{command}: {status}");
+        assert!(bundle.path().join("review-kit.json").is_file());
+    }
     Ok(())
 }
 

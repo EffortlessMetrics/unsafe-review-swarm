@@ -9,12 +9,14 @@ pub fn read_header(bytes: &[u8]) -> Header {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::read_header;
+mod read_header_tests {
+    use super::{Header, read_header};
 
     #[test]
     fn reads_header() {
-        let bytes = [0_u8; 8];
-        let _header = read_header(&bytes);
+        // Exercise a valid input without hiding the missing guard in read_header.
+        let bytes = [0_u8; size_of::<Header>() + align_of::<Header>() - 1];
+        let start = bytes.as_ptr().align_offset(align_of::<Header>());
+        assert_eq!(read_header(&bytes[start..]).0, 0);
     }
 }
