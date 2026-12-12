@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub(super) fn verify_modifications(
     root: &Path,
     base: &[&str],
+    overrides: &[String],
     rows: &mut Vec<NameStatusRow>,
 ) -> Result<(), String> {
     let mut args = vec![
@@ -25,18 +26,22 @@ pub(super) fn verify_modifications(
     ];
     args.extend(base);
     args.push("--");
-    let listing = git_output(root, &args, "verify working modifications")?;
+    let bytes = git_listing(
+        git_command(root).args(overrides).args(args),
+        "verify working modifications",
+    )?;
     let mut changed = BTreeSet::new();
-    for record in listing.split_terminator('\0') {
+    for record in bytes.split(|&byte| byte == 0).filter(|r| !r.is_empty()) {
         // With rename detection disabled every row has exactly two count
         // fields followed by a single path, which can itself contain tabs.
         let name = record
-            .splitn(3, '\t')
+            .splitn(3, |&byte| byte == b'\t')
             .nth(2)
             .filter(|name| !name.is_empty())
             .ok_or("malformed git diff --numstat record")?;
-        if !record.starts_with("-\t-\t") || binary_changed(root, base, name)? {
-            changed.insert(Path::new(name));
+        let name = super::git_path(name)?;
+        if !record.starts_with(b"-\t-\t") || binary_changed(root, base, overrides, name)? {
+            changed.insert(name);
         }
     }
     rows.retain(|row| row.status != 'M' || changed.remove(row.path.as_path()));
@@ -49,9 +54,15 @@ pub(super) fn verify_modifications(
 // Git prints -/- counts for binary paths even on a mere stat mismatch.
 // A normal patch emits nothing for equal bytes and modes. Check only for
 // output, never parse the patch or accept pathspec syntax from the path.
-fn binary_changed(root: &Path, base: &[&str], name: &str) -> Result<bool, String> {
+fn binary_changed(
+    root: &Path,
+    base: &[&str],
+    overrides: &[String],
+    name: &Path,
+) -> Result<bool, String> {
     let mut command = super::git_command(root);
     command
+        .args(overrides)
         .args([
             "--literal-pathspecs",
             "diff",
@@ -63,7 +74,8 @@ fn binary_changed(root: &Path, base: &[&str], name: &str) -> Result<bool, String
             "--no-color",
         ])
         .args(base)
-        .args(["--", name]);
+        .arg("--")
+        .arg(name);
     Ok(!super::bounded_output(&mut command, "verify binary change")?.is_empty())
 }
 

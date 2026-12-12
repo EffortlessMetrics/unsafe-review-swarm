@@ -272,7 +272,9 @@ fn site_in_scope(
                 .get(rel)
                 .and_then(|owners| owners.function_touched(line, end_line))
         {
-            return touched;
+            // An added declaration line is direct evidence even when a
+            // nested item shares the line and owns the rest of the edit.
+            return touched || d.contains_added_line(rel, line);
         }
         repo_mode
             || if syntax_site_uses_exact_range(kind) {
@@ -306,7 +308,7 @@ fn site_on_added_lines(
                     .get(rel)
                     .and_then(|owners| owners.function_added(line, end_line))
             {
-                return selected;
+                return selected || d.contains_added_line(rel, line);
             }
             if syntax_site_uses_exact_range(kind) {
                 d.contains_in_range(rel, line, end_line)

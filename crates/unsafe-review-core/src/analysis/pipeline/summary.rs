@@ -127,7 +127,9 @@ pub(super) fn summarize(
             .iter()
             .filter(|id| !current_ids.contains(id.as_str()));
         if let Some(scanned_files) = scanned_files {
-            if !diff_scoped && scanned_files.is_empty() {
+            if !diff_scoped {
+                // A complete repo selection also covers files since deleted,
+                // even when the repository still contains other Rust files.
                 (unmatched.count(), 0usize)
             } else {
                 // Diff-scoped: split unmatched IDs by whether their file was in the candidate set.

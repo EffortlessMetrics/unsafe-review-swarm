@@ -78,7 +78,11 @@ fn unrelated_non_utf8_name_does_not_block_the_index() -> Result<(), String> {
 
 #[test]
 fn restored_checkout_compares_clean_bytes_but_retains_real_text() -> Result<(), String> {
-    for (attr, changed) in [("text eol=crlf", false), ("-text", true)] {
+    for (attr, changed) in [
+        ("text eol=crlf", false),
+        ("text eol=crlf -filter", false),
+        ("-text", true),
+    ] {
         let dir = fresh_repo("snapshot-restored-lines")?;
         git(&dir, &["config", "core.autocrlf", "false"])?;
         write(&dir, ".gitattributes", &format!("*.rs {attr}\n"))?;
@@ -169,5 +173,121 @@ fn restoration_does_not_run_a_clean_driver_on_untracked_text() -> Result<(), Str
         selected.current_text(Path::new(SRC)),
         Some("pub fn base() {}\r\n")
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn working_queries_do_not_start_configured_filter_commands() -> Result<(), String> {
+    for driver in ["clean", "process"] {
+        let dir = fresh_repo("snapshot-tracked-filter")?;
+        write(&dir, ".gitattributes", "*.rs filter=Fixture.Probe\n")?;
+        git(&dir, &["add", ".gitattributes"])?;
+        git(&dir, &["commit", "-qm", "attribute"])?;
+        write(&dir, SRC, FIRST)?;
+        git(&dir, &["add", SRC])?;
+        write(&dir, SRC, "pub fn edited_again() {}\n")?;
+        let command = if driver == "clean" {
+            "touch driver-ran && cat"
+        } else {
+            "touch driver-ran && exit 1"
+        };
+        git(
+            &dir,
+            &["config", &format!("filter.Fixture.Probe.{driver}"), command],
+        )?;
+        git(&dir, &["config", "filter.Fixture.Probe.required", "true"])?;
+        let before = fs::read(dir.join(".git/index")).map_err(|err| err.to_string())?;
+        let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+        assert_eq!(staged.current_text(Path::new(SRC)), Some(FIRST));
+        assert!(
+            !dir.join("driver-ran").exists(),
+            "{driver} ran on a staged lookup"
+        );
+        for scope in [LocalScope::Unstaged, LocalScope::Worktree] {
+            let view = LocalSourceSnapshot::acquire(&dir, scope)?;
+            assert_eq!(
+                view.current_text(Path::new(SRC)),
+                Some("pub fn edited_again() {}\n")
+            );
+            assert!(
+                !dir.join("driver-ran").exists(),
+                "{driver} ran on a working lookup"
+            );
+        }
+        assert_eq!(unsafe_review_core::worktree_dirty(&dir), Some(true));
+        assert!(
+            !dir.join("driver-ran").exists(),
+            "{driver} ran on a status query"
+        );
+        assert_eq!(
+            fs::read(dir.join(".git/index")).map_err(|err| err.to_string())?,
+            before
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_only_or_untracked_non_rust_assets_need_no_display_name() -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = fresh_repo("stat-only-invalid-name")?;
+    let asset = dir.join(std::ffi::OsStr::from_bytes(b"odd-\xff.asset"));
+    fs::write(&asset, b"\0").map_err(|err| err.to_string())?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "asset"])?;
+    fs::File::open(&asset)
+        .and_then(|file| file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1234000000)))
+        .map_err(|err| err.to_string())?;
+    write(&dir, SRC, FIRST)?;
+    for extra in [false, true] {
+        if extra {
+            fs::write(
+                dir.join(std::ffi::OsStr::from_bytes(b"untracked-\xff.tmp")),
+                b"\0",
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        for scope in [LocalScope::Unstaged, LocalScope::Worktree] {
+            let selected = LocalSourceSnapshot::acquire(&dir, scope)?;
+            assert_eq!(selected.change_set().included_count(), 1);
+            assert_eq!(selected.current_text(Path::new(SRC)), Some(FIRST));
+        }
+    }
+    fs::write(&asset, b"\0edit").map_err(|err| err.to_string())?;
+    assert!(
+        LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)
+            .is_err_and(|e| e.contains("UTF-8"))
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_unsafe_declaration_edits_take_precedence_over_line_sharing() -> Result<(), String> {
+    for before in [
+        "pub fn outer() { fn inner() {}\n let _ = 1;\n}\n",
+        "pub fn outer() { fn inner() {} }\n",
+        "pub fn outer() {} pub fn inner() {}\n",
+        "pub fn outer() {\n    fn inner() {}\n}\n",
+    ] {
+        let dir = fresh_repo("direct-declaration")?;
+        write(&dir, SRC, before)?;
+        git(&dir, &["commit", "-qam", "safe"])?;
+        write(
+            &dir,
+            SRC,
+            &before.replace("pub fn outer", "pub unsafe fn outer"),
+        )?;
+        git(&dir, &["add", SRC])?;
+        let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?.analyze(None)?;
+        assert!(
+            output
+                .cards
+                .iter()
+                .any(|card| card.id.0.contains("-outer-") && card.site.changed),
+            "{before}"
+        );
+    }
     Ok(())
 }

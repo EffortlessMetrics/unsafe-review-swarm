@@ -45,8 +45,10 @@ pre-publish #2250); not in the published 0.5.0 crates.
   worktree review. Follow-up commands for individual cards verify the original
   change set before showing details. Policy reports use the selected ledgers.
   Rust callers constructing an `AnalyzeOutput` literal for a checkout should
-  set the new `local_source` field to `None`. Empty or capped diffs no
-  longer mark unseen baseline entries as resolved.
+  set the new `local_source` field to `None`. Working comparisons disable
+  configured Git clean and process drivers. Complete repository scans
+  count deleted files consistently. Empty diffs, restricted selections
+  and scans with parse errors inherit unseen baseline entries.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 
 ## 0.5.0 - 2026-09-17

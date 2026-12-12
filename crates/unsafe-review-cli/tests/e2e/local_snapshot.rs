@@ -145,6 +145,30 @@ fn deleting_a_guard_reselects_its_owner_without_calling_it_an_added_site()
 }
 
 #[test]
+fn unsafe_declaration_sharing_a_line_reaches_work_and_tasks() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-shared-line")?;
+    let file = root.join("src/lib.rs");
+    let before = "pub fn outer() { fn inner() {}\n let _ = 1;\n}\n";
+    fs::write(&file, before)?;
+    run_git(&root, &["commit", "-qam", "safe"])?;
+    fs::write(&file, before.replace("pub fn", "pub unsafe fn"))?;
+    for scope in ["--unstaged", "--worktree", "--staged"] {
+        if scope == "--staged" {
+            run_git(&root, &["add", "src/lib.rs"])?;
+        }
+        let tasks = agent_index(&root, &[scope])?;
+        let work = work_json(&root, scope)?;
+        assert_eq!(tasks["tasks"][0]["changed"], true, "{scope}");
+        assert_eq!(work["cards"][0]["site"]["owner"], "outer", "{scope}");
+        assert_eq!(
+            tasks["tasks"][0]["card_id"], work["cards"][0]["id"],
+            "{scope}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unstaged_does_not_inherit_the_adjacent_staged_function() -> Result<(), Box<dyn Error>> {
     let (_temp, root) = work_fixture_repo("snapshot-adjacent")?;
     fs::write(root.join("src/lib.rs"), STAGED)?;

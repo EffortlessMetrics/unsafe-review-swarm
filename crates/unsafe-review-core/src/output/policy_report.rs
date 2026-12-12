@@ -755,6 +755,72 @@ expires = "2026-01-01"
     }
 
     #[test]
+    fn repo_ledger_counts_deleted_files_when_other_sources_survive() -> Result<(), String> {
+        let root = unique_temp_dir("repo-deleted-ledger")?;
+        let source = root.join("src");
+        fs::create_dir_all(&source).map_err(|err| err.to_string())?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"ledger-demo\"\nversion=\"0.1.0\"\n",
+        )
+        .map_err(|err| err.to_string())?;
+        fs::write(source.join("alive.rs"), "pub fn alive() {}\n").map_err(|err| err.to_string())?;
+        fs::write(
+            source.join("removed.rs"),
+            "pub unsafe fn read(p: *const u8) -> u8 { unsafe { *p } }\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let input = AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Repo,
+            diff: DiffSource::NoneRepoScan,
+            mode: AnalysisMode::Repo,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        };
+        let original = analyze(input.clone())?;
+        assert!(!original.cards.is_empty());
+        let entries = original.cards.iter().map(|card| format!(
+            "[[entries]]\ncard_id = \"{}\"\nowner = \"fixture\"\nreason = \"known\"\nevidence = \"fixture\"\nreview_after = \"2030-01-01\"\n", card.id.0
+        )).collect::<String>();
+        fs::create_dir(root.join("policy")).map_err(|err| err.to_string())?;
+        fs::write(crate::baseline_ledger_path(&root), entries).map_err(|err| err.to_string())?;
+        fs::remove_file(source.join("removed.rs")).map_err(|err| err.to_string())?;
+        // A restricted scan cannot tell that this file was deleted.
+        let filtered = crate::analyze_with_discovery(
+            input.clone(),
+            crate::DiscoveryOptions {
+                include: vec!["src/alive.rs".to_string()],
+                ..crate::DiscoveryOptions::repo_defaults()
+            },
+        )?;
+        assert_eq!(filtered.summary.rust_files, 1);
+        assert_eq!(filtered.summary.resolved_gaps, 0);
+        assert_eq!(filtered.summary.inherited_gaps, original.cards.len());
+        assert!(
+            evaluate_with_date(&filtered, "2026-05-18")?
+                .resolved_baseline
+                .is_empty()
+        );
+
+        let current = analyze(input.clone())?;
+        fs::write(source.join("alive.rs"), "pub fn incomplete(").map_err(|err| err.to_string())?;
+        let incomplete = analyze(input)?;
+        assert_eq!(incomplete.summary.resolved_gaps, 0);
+        assert_eq!(incomplete.summary.inherited_gaps, original.cards.len());
+        let report = evaluate_with_date(&current, "2026-05-18")?;
+        fs::remove_dir_all(&root).map_err(|err| err.to_string())?;
+        assert_eq!(current.summary.rust_files, 1);
+        assert_eq!(current.summary.resolved_gaps, original.cards.len());
+        assert_eq!(current.summary.inherited_gaps, 0);
+        assert_eq!(report.summary.resolved_baseline, original.cards.len());
+        assert_eq!(report.resolved_baseline.len(), original.cards.len());
+        assert_eq!(report.resolved_baseline, report.unmatched_baseline);
+        Ok(())
+    }
+
+    #[test]
     fn policy_report_rejects_malformed_ledger_metadata() -> Result<(), String> {
         let source = fixture_path("raw_pointer_alignment");
         let root = unique_temp_dir("unsafe-review-policy-report-invalid")?;

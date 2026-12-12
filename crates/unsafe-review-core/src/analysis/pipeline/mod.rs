@@ -191,6 +191,7 @@ fn run(
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
     let mut files_scanned = 0usize;
+    let mut parse_limited = false;
     let mut last_scanned_path = None;
     let mut scan_capped = false;
     // Collect per-file timings only when the candidate set is small enough to
@@ -226,6 +227,7 @@ fn run(
             None,
         ))?;
         let file_result = source.scan(&input.root, rel, &diff_index, repo_mode)?;
+        parse_limited |= file_result.parse_limited;
         if collect_timings {
             file_timings.push(PerFileScanStats {
                 file: rel.clone(),
@@ -303,6 +305,16 @@ fn run(
     } else {
         BTreeSet::new()
     };
+    // Only a complete selection can establish the absence of a card.
+    // In particular, selected owners never cover every site in their file.
+    let can_establish_absence = !snapshot
+        && !scan_capped
+        && !parse_limited
+        && unresolved_diff_files_set.is_empty()
+        && rejected_diff_files_set.is_empty()
+        && discovery.include.is_empty()
+        && discovery.exclude.is_empty()
+        && discovery.max_files.is_none();
     let summary = summarize(
         all_rust_files.len(),
         changed_files,
@@ -313,7 +325,7 @@ fn run(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        (!snapshot && !scan_capped).then_some(candidate_files.as_slice()),
+        can_establish_absence.then_some(candidate_files.as_slice()),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.

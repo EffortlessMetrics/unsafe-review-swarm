@@ -82,15 +82,16 @@ fn clean_matches(root: &Path, name: &str, bytes: &[u8], id: &str) -> Result<bool
         "read restored path attributes",
     )?;
     // Each triple is path NUL attribute NUL value NUL.
-    if attrs
-        .split(|&byte| byte == 0)
-        .skip(1)
-        .step_by(3)
-        .any(|attr| attr == b"filter")
-    {
-        return Ok(false);
+    let mut fields = attrs.split(|&byte| byte == 0);
+    while fields.next().is_some_and(|path| !path.is_empty()) {
+        let attr = fields.next().ok_or("missing Git attribute")?;
+        let value = fields.next().ok_or("missing Git attribute value")?;
+        if attr == b"filter" && value != b"unset" {
+            return Ok(false);
+        }
     }
     let mut child = git_command(root)
+        .args(super::filters::driver_overrides(root)?)
         .args(["-c", "core.safecrlf=false", "hash-object", "--stdin"])
         .arg(format!("--path={name}"))
         .stdin(Stdio::piped())

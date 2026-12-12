@@ -146,6 +146,7 @@ impl Default for DiscoverOptions {
 }
 
 mod blobs;
+mod filters;
 mod index;
 mod restored;
 pub(super) use blobs::Blobs;
@@ -225,17 +226,47 @@ pub(crate) fn diff_name_status(
     }
     args.extend(extra);
     args.push("--");
+    let working = !cached && extra.len() < 2;
+    let overrides = if working {
+        filters::driver_overrides(toplevel)?
+    } else {
+        Vec::new()
+    };
     let bytes = git_listing(
         git_command(toplevel)
+            .args(&overrides)
             .args(["-c", "diff.renames=true"])
             .args(&args),
         "git diff --name-status",
     )?;
     let mut rows = parse_name_status_nul(&bytes)?;
-    if !cached && extra.len() < 2 && rows.iter().any(|row| row.status == 'M') {
-        index::verify_modifications(toplevel, extra, &mut rows)?;
+    if working && rows.iter().any(|row| row.status == 'M') {
+        index::verify_modifications(toplevel, extra, &overrides, &mut rows)?;
+    }
+    // Working diffs can report stat-only paths that never reach the
+    // change set. Validate display names after removing those rows.
+    if rows.iter().any(|row| {
+        row.path.to_str().is_none()
+            || row
+                .renamed_to
+                .as_ref()
+                .is_some_and(|path| path.to_str().is_none())
+    }) {
+        return Err("selected Git path is not valid UTF-8".into());
     }
     Ok(rows)
+}
+
+fn git_path(raw: &[u8]) -> Result<&Path, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(std::ffi::OsStr::from_bytes(raw)))
+    }
+    #[cfg(not(unix))]
+    std::str::from_utf8(raw)
+        .map(Path::new)
+        .map_err(|err| format!("Git path is not valid UTF-8: {err}"))
 }
 
 /// Parse NUL-delimited `--name-status` rows. Rename rows carry the source
@@ -245,14 +276,14 @@ pub(crate) fn diff_name_status(
 /// renames-only detection, consume both fields the same way so the parser
 /// can never desynchronize; the target is treated as added content.
 fn parse_name_status_nul(raw: &[u8]) -> Result<Vec<NameStatusRow>, String> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|err| format!("git diff output is not valid UTF-8: {err}"))?;
-    let mut fields = text.split('\0');
+    let mut fields = raw.split(|&byte| byte == 0);
     let mut rows = Vec::new();
     while let Some(status_field) = fields.next() {
         if status_field.is_empty() {
             continue;
         }
+        let status_field = std::str::from_utf8(status_field)
+            .map_err(|err| format!("git diff status is not valid UTF-8: {err}"))?;
         let status = status_field
             .chars()
             .next()
@@ -260,6 +291,7 @@ fn parse_name_status_nul(raw: &[u8]) -> Result<Vec<NameStatusRow>, String> {
         let path_field = fields.next().ok_or_else(|| {
             format!("git diff status `{status_field}` has no path field; output truncated?")
         })?;
+        let path_field = git_path(path_field)?;
         // NUL-delimited rename/copy layout is `<status>\0<from>\0<to>\0`:
         // the path field names the source and the next field names the target.
         if status == 'U' {
@@ -271,9 +303,12 @@ fn parse_name_status_nul(raw: &[u8]) -> Result<Vec<NameStatusRow>, String> {
             let to_field = fields.next().ok_or_else(|| {
                 "git diff rename/copy row has no target path field; output truncated?".to_string()
             })?;
-            (PathBuf::from(path_field), Some(PathBuf::from(to_field)))
+            (
+                path_field.to_path_buf(),
+                Some(git_path(to_field)?.to_path_buf()),
+            )
         } else {
-            (PathBuf::from(path_field), None)
+            (path_field.to_path_buf(), None)
         };
         rows.push(NameStatusRow {
             status,
@@ -318,18 +353,22 @@ pub(crate) fn file_kind_from_status(status: char) -> FileChangeKind {
     }
 }
 
-/// Untracked files under the toplevel, repo-relative, honoring excludes.
+/// Untracked Rust files under the toplevel, repo-relative, honoring excludes.
+/// No other untracked paths are included or reported by local review.
 pub(crate) fn untracked_files(toplevel: &Path) -> Result<Vec<PathBuf>, String> {
-    let text = git_output(
-        toplevel,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
+    let listing = git_listing(
+        git_command(toplevel).args(["ls-files", "--others", "--exclude-standard", "-z"]),
         "git ls-files",
     )?;
-    Ok(text
-        .split('\0')
-        .filter(|field| !field.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    listing
+        .split(|&byte| byte == 0)
+        .filter(|field| field.ends_with(b".rs"))
+        .map(|field| {
+            std::str::from_utf8(field)
+                .map(PathBuf::from)
+                .map_err(|err| format!("untracked Rust path is not valid UTF-8: {err}"))
+        })
+        .collect()
 }
 
 pub(crate) fn is_rust_path(path: &Path) -> bool {
@@ -518,6 +557,7 @@ pub(crate) fn apply_cap_note<T>(mut items: Vec<T>, cap: Option<usize>) -> (Vec<T
 /// consumer share this probe so both sides read the tree the same way.
 pub fn worktree_dirty(start: &Path) -> Option<bool> {
     let output = git_command(start)
+        .args(filters::driver_overrides(start).ok()?)
         .args([
             "status",
             "--porcelain=v1",

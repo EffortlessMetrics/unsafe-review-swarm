@@ -7,7 +7,7 @@ claim_boundary = "Static advisory review of bounded local text. No execution, re
 linked_specs = ["UNSAFE-REVIEW-SPEC-0003", "UNSAFE-REVIEW-SPEC-0006"]
 
 [scope]
-included = ["Basis dce9b5065469a4df6586eb3331f32afa663521e5", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Inherit unseen baseline entries for empty, capped or interrupted scans, including check --diff", "work, scope, agent tasks and exact local handoff queries"]
+included = ["Basis adc34e4be332fbacaff4ac14fd8250464a3e8f52", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Keep baseline counts consistent for deleted files and incomplete selections, including check --diff", "work, scope, agent tasks and exact local handoff queries"]
 excluded = ["Persistent cache", "Editor overlays or patch application", "Changing the check --diff input format or scanner selection", "Cross-scope receipt import or history"]
 
 [[invariant]]
@@ -20,8 +20,8 @@ text = "Scoped read queries leave index, refs, files and objects alone. The iden
 
 [[acceptance]]
 id = "AC-1"
-text = "Test mixed index and working files, same-size edits, deleted guards, new files, renames, staged-only hunks, commit endpoints, limits, symlinks, non-UTF-8 paths, shallow and sparse checkouts and mutation."
-proof = ["cargo test --locked -p unsafe-review-core --test changeset_scopes", "cargo test --locked -p unsafe-review-core local_snapshot"]
+text = "Test mixed index and working files, same-size edits, deleted guards, new files, renames, staged-only hunks, commit endpoints, limits, symlinks, non-UTF-8 paths, shallow and sparse checkouts, configured filters, shared-line declarations and mutation."
+proof = ["cargo test --locked -p unsafe-review-core --test changeset_scopes", "cargo test --locked -p unsafe-review-core local_snapshot", "cargo test --locked -p unsafe-review-core --lib output::policy_report"]
 
 [[acceptance]]
 id = "AC-2"

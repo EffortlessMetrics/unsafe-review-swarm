@@ -36,6 +36,10 @@ A staged scan can report that the count of unrelated unstaged changes
 could not be verified. Working selections still require a stable listing.
 Repository paths, object directories and alternate indexes exported by a
 calling Git hook do not override that selection.
+Working comparisons disable configured Git clean and process commands,
+including required drivers. Review sees the bytes present on disk.
+A timestamp-only difference or an untracked non-Rust asset does not
+require a display name. Selected paths must be valid UTF-8.
 
 An unborn HEAD supplies an empty base. A file marked with `git add -N` has
 working bytes and no staged content. Actually staging an empty file changes
@@ -49,14 +53,18 @@ deletion counts as a changed path and has no current text to scan.
 A restoration cancels its deletion when both content and tracked mode
 match. Git's built-in clean conversion handles line endings without storing
 objects. If a restored path names an external filter, only byte equality
-cancels the deletion. Review and identity retain the actual working bytes. Local review examines selected owners within each file, so it
+cancels the deletion. An explicitly unset filter still allows built-in
+conversion. Review and identity retain the actual working bytes.
+
+Local review examines selected owners within each file, so it
 inherits unmatched baseline entries even when another function in that
 file changed. Use a complete repository review to establish removal.
 Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
 An edit confined to a nested function belongs to that inner function.
 The declaration lookup uses both ends of the syntax range when an inner
-function shares the enclosing function's first line.
+function shares the enclosing function's first line. Changing the
+declaration itself on that line still counts as an added line.
 A removed guard belongs to its original function even if a nested item
 immediately follows it.
 Line comparisons normalize CRLF. The identity covers the original bytes.
@@ -64,8 +72,11 @@ Line comparisons normalize CRLF. The identity covers the original bytes.
 The analysis uses selected Rust sources and tests, the root manifest and
 tracked review policy. Local snapshots exclude imported checkout receipts.
 Policy reports derived from these outputs use the captured ledgers, including
-their absence. An empty diff, a capped scan or an interrupted scan inherits
-unseen baseline entries. The same rule applies to external `check --diff`.
+their absence. A complete repository scan can resolve entries for a
+deleted file even when other Rust files survive. An empty diff, an
+interrupted or capped scan, an explicit file limit or selection filter,
+a parse error or a missing diff input leaves unseen entries inherited.
+The same rule applies to external `check --diff`.
 The JSON `changeset` names the Git identities, source digest, selected and
 omitted files, renames, and scope limitations. In a `work` report the outer
 `scope` describes the detector mode (`diff`). Use `changeset.scope` for the
