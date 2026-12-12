@@ -1,25 +1,28 @@
+mod absence;
 mod action_summary;
 mod card_builder;
 mod card_identity;
 mod input_loading;
 mod observer;
+mod source;
 mod summary;
 
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
-use self::input_loading::{load_diff_index, package_name};
 use self::observer::Observer;
+use self::source::{Inputs, ScanSource};
 use self::summary::summarize;
-use super::{receipts, scanner};
+#[cfg(test)]
+use super::receipts;
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
     PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope,
 };
 use crate::domain::ReviewCard;
 use crate::freshness::AnalysisIdentity;
+#[cfg(test)]
 use crate::input::scope_git::{discover_repo, worktree_dirty};
-use crate::input::workspace;
 use crate::policy::PolicyState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -72,28 +75,50 @@ fn default_discovery_for(input: &AnalyzeInput) -> DiscoveryOptions {
     }
 }
 
-/// Read-only current-tree facts for receipt subject comparison.
-///
-/// Returns `(head_commit, repo_dirty)`, failing soft to `(None, None)` when
-/// `root` is not in a git work tree or a probe fails. `None` facts carry no
-/// evidence, so bound receipts compare Unknown rather than applicable.
-fn current_repo_facts(root: &Path) -> (Option<String>, Option<bool>) {
-    let Ok(facts) = discover_repo(root) else {
-        return (None, None);
+pub(crate) fn analyze_snapshot(
+    snapshot: &crate::LocalSourceSnapshot,
+    max_cards: Option<usize>,
+) -> Result<AnalyzeOutput, String> {
+    let input = AnalyzeInput {
+        root: snapshot.change_set().root.clone(),
+        scope: Scope::Diff,
+        diff: DiffSource::NoneRepoScan,
+        mode: AnalysisMode::Draft,
+        policy: crate::PolicyMode::Advisory,
+        include_unchanged_tests: true,
+        max_cards,
     };
-    let dirty = worktree_dirty(&facts.toplevel);
-    (facts.head_commit, dirty)
+    run(
+        input,
+        ScanSource::Snapshot(snapshot),
+        DiscoveryOptions::default(),
+        Observer::Silent,
+    )
 }
 
 fn analyze_with_receipts(
     input: AnalyzeInput,
     import_receipts: bool,
     discovery: DiscoveryOptions,
+    observer: Observer<'_>,
+) -> Result<AnalyzeOutput, String> {
+    run(
+        input,
+        ScanSource::Checkout { import_receipts },
+        discovery,
+        observer,
+    )
+}
+
+fn run(
+    input: AnalyzeInput,
+    source: ScanSource<'_>,
+    discovery: DiscoveryOptions,
     mut observer: Observer<'_>,
 ) -> Result<AnalyzeOutput, String> {
     let started = Instant::now();
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
-    let diff_index = load_diff_index(&input.diff)?;
+    let diff_index = source.diff(&input)?;
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
     observer.status(repo_status(
@@ -106,10 +131,17 @@ fn analyze_with_receipts(
         false,
         None,
     ))?;
-    let mut discovered_files = 0usize;
-    let all_rust_files = {
+    let Inputs {
+        files: all_rust_files,
+        package,
+        policy: policy_state,
+        local_source,
+        receipts: receipt_index,
+        facts: tree_facts,
+        reach: reach_sources,
+    } = {
         let mut discovery_progress = |count: usize, path: &Path| {
-            discovered_files = count;
+            let discovered_files = count;
             observer.status(repo_status(
                 RepoScanPhase::Discovering,
                 &started,
@@ -121,37 +153,12 @@ fn analyze_with_receipts(
                 None,
             ))
         };
-        workspace::discover_rust_files_with_progress(
-            &input.root,
-            &discovery,
-            Some(&mut discovery_progress),
-        )?
+        source.inputs(&input, &discovery, &mut discovery_progress)?
     };
-    discovered_files = all_rust_files.len();
-    let package = package_name(&input.root);
-    let policy_state = PolicyState::load(&input.root)?;
-    let receipt_index = if import_receipts {
-        receipts::ReceiptIndex::load(&input.root)?
-    } else {
-        receipts::ReceiptIndex::default()
-    };
-    // Current-tree facts for receipt subject comparison, probed once per
-    // analysis. Fail soft to `None` outside a git work tree or when a probe
-    // fails: missing facts carry no clean-tree or revision evidence, so
-    // bound receipts compare Unknown instead of inventing applicability.
-    let tree_facts = {
-        let (repo_head, repo_dirty) = current_repo_facts(&input.root);
-        receipts::CurrentTreeFacts {
-            scope: input.scope.as_str().to_string(),
-            head_commit: repo_head,
-            repo_dirty,
-        }
-    };
-    // A diff was *supplied* when the source is Text or File (even if the
-    // parsed index is empty — an empty `git diff` is a valid zero-change diff,
-    // not a repo-scan trigger).  Only NoneRepoScan means "no diff at all" and
-    // should fall back to scanning everything.
-    let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
+    let discovered_files = all_rust_files.len();
+    // A selected source pair with zero edits must never widen to a repo scan.
+    let snapshot = matches!(source, ScanSource::Snapshot(_));
+    let diff_supplied = snapshot || !matches!(input.diff, DiffSource::NoneRepoScan);
     let candidate_files = if repo_mode || !diff_supplied {
         all_rust_files.clone()
     } else {
@@ -174,17 +181,18 @@ fn analyze_with_receipts(
     // trigger the wrong-root fail-closed error. Computed before the scan loop
     // so partial status events carry both sets too.
     let discovered: BTreeSet<&PathBuf> = all_rust_files.iter().collect();
-    let (unresolved_diff_files_set, rejected_diff_files_set) = if !repo_mode && diff_supplied {
-        diff_index.partition_unresolved(&input.root, &discovered)
-    } else {
-        (BTreeSet::new(), BTreeSet::new())
-    };
+    let (unresolved_diff_files_set, rejected_diff_files_set) =
+        if !snapshot && !repo_mode && diff_supplied {
+            diff_index.partition_unresolved(&input.root, &discovered)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
 
     let mut cards = Vec::new();
-    let reach_sources = super::evidence::ReachSources::new(&input.root);
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
     let mut files_scanned = 0usize;
+    let mut parse_limited = false;
     let mut last_scanned_path = None;
     let mut scan_capped = false;
     // Collect per-file timings only when the candidate set is small enough to
@@ -208,6 +216,15 @@ fn analyze_with_receipts(
         false,
         None,
     ))?;
+    let mut external = absence::ExternalLedger::new(
+        &package,
+        policy_state.baseline_ids(),
+        if !snapshot && !repo_mode && diff_supplied && !candidate_files.is_empty() {
+            &all_rust_files
+        } else {
+            &[]
+        },
+    );
     for rel in &candidate_files {
         observer.status(repo_status(
             RepoScanPhase::Scanning,
@@ -219,16 +236,9 @@ fn analyze_with_receipts(
             false,
             None,
         ))?;
-        let file_result = scanner::scan_file(&input.root, rel, Some(&diff_index), repo_mode)?;
-        if collect_timings {
-            file_timings.push(PerFileScanStats {
-                file: rel.clone(),
-                scan_ms: file_result.scan_ms,
-                bytes: file_result.bytes,
-                lines: file_result.lines,
-                sites: file_result.sites.len() as u64,
-            });
-        }
+        let file_result = source.scan(&input.root, rel, &diff_index, repo_mode, &mut external)?;
+        parse_limited |= file_result.parse_limited;
+        let previous_cards = cards.len();
         files_scanned += 1;
         let mut build_ctx = card_builder::CardBuildContext {
             reach_sources: &reach_sources,
@@ -238,8 +248,20 @@ fn analyze_with_receipts(
             identity_counts: &mut identity_counts,
             tree_facts: &tree_facts,
         };
-        for scanned_site in file_result.sites {
-            cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
+        cards.extend(
+            file_result
+                .sites
+                .into_iter()
+                .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
+        );
+        if collect_timings {
+            file_timings.push(PerFileScanStats {
+                file: rel.clone(),
+                scan_ms: file_result.scan_ms,
+                bytes: file_result.bytes,
+                lines: file_result.lines,
+                sites: (cards.len() - previous_cards) as u64,
+            });
         }
         observer.emit(
             repo_status(
@@ -297,6 +319,16 @@ fn analyze_with_receipts(
     } else {
         BTreeSet::new()
     };
+    // Only a complete selection can establish the absence of a card.
+    // In particular, selected owners never cover every site in their file.
+    let can_establish_absence = !snapshot
+        && !scan_capped
+        && !parse_limited
+        && unresolved_diff_files_set.is_empty()
+        && rejected_diff_files_set.is_empty()
+        && discovery.include.is_empty()
+        && discovery.exclude.is_empty()
+        && discovery.max_files.is_none();
     let summary = summarize(
         all_rust_files.len(),
         changed_files,
@@ -307,14 +339,16 @@ fn analyze_with_receipts(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        &candidate_files,
+        can_establish_absence.then_some(match input.scope {
+            Scope::Repo => absence::Coverage::Repo(&input.root, &candidate_files),
+            Scope::Diff => absence::Coverage::External(external.verified),
+        }),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.
         scan_capped,
         input.max_cards,
     );
-    let coverage_snapshot = policy_state.coverage_snapshot.clone();
     let output = AnalyzeOutput {
         analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
         schema_version: "0.1".to_string(),
@@ -328,7 +362,8 @@ fn analyze_with_receipts(
         diff_scoped_files: diff_scoped_files_set,
         unresolved_diff_files: unresolved_diff_files_set,
         rejected_diff_files: rejected_diff_files_set,
-        coverage_snapshot,
+        coverage_snapshot: policy_state.coverage_snapshot,
+        local_source,
     };
     // Emit a final status event.  A capped scan emits a partial status that
     // carries stop_reason=max_cards and cap=N so consumers and the gate
@@ -549,7 +584,7 @@ fn partial_analyze_output(
         &input.scope,
         baseline_ids,
         policy_state,
-        candidate_files,
+        None,
         // A partial event is emitted mid-scan, before the cap is applied, so it is
         // never a capped result.
         false,
@@ -569,6 +604,8 @@ fn partial_analyze_output(
         unresolved_diff_files: unresolved_diff_files.clone(),
         rejected_diff_files: rejected_diff_files.clone(),
         coverage_snapshot: policy_state.coverage_snapshot.clone(),
+        // Partial events are emitted only for checkout scans.
+        local_source: None,
     }
 }
 

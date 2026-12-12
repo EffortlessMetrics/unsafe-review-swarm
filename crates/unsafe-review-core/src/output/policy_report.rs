@@ -4,10 +4,8 @@ use crate::output::{NO_CHANGED_GAPS_LIMITATION, NO_CHANGED_GAPS_MESSAGE};
 use crate::policy::{
     LedgerEntry as PolicyLedgerRecord, LedgerKind, is_expired, load_ledger_entries,
 };
-use crate::util::slug;
 use serde::Serialize;
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TRUST_BOUNDARY: &str = "Advisory no-new-debt policy report only; this is static unsafe contract review over existing ReviewCards and policy ledgers. It does not execute witnesses, is not a proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim unless a matching witness receipt says so, and does not enforce blocking policy.";
@@ -110,49 +108,54 @@ pub(crate) fn evaluate(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
 }
 
 fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<PolicyReport, String> {
-    let baseline_entries = ledger_entries(
-        &output
-            .root
-            .join("policy")
-            .join("unsafe-review-baseline.toml"),
-        LedgerKind::Baseline,
-    )?;
-    let suppression_entries = ledger_entries(
-        &output
-            .root
-            .join("policy")
-            .join("unsafe-review-suppressions.toml"),
-        LedgerKind::Suppression,
-    )?;
-    let current_ids = output
-        .cards
-        .iter()
-        .map(|card| card.id.0.clone())
-        .collect::<BTreeSet<_>>();
-    // On a diff-scoped run, only count a baseline entry as resolved if its file was
-    // in the scanned candidate set.  If the file was not scanned, the baseline card
-    // is absent because the PR didn't touch that file — not because the gap was fixed.
-    // (SPEC-0030 §diff-scope constraint; mirrors the summary.rs resolved_count logic.)
+    let (baseline_entries, suppression_entries) = match &output.local_source {
+        Some(selected) => (
+            Cow::Borrowed(selected.policy.baseline.as_slice()),
+            Cow::Borrowed(selected.policy.suppressions.as_slice()),
+        ),
+        None => {
+            let policy = output.root.join("policy");
+            (
+                Cow::Owned(load_ledger_entries(
+                    &crate::baseline_ledger_path(&output.root),
+                    LedgerKind::Baseline,
+                )?),
+                Cow::Owned(load_ledger_entries(
+                    &policy.join("unsafe-review-suppressions.toml"),
+                    LedgerKind::Suppression,
+                )?),
+            )
+        }
+    };
+    // Project the scanner's exact decision, including mixed ledgers where
+    // one file was deleted and another was excluded from discovery.
+    let mut projected = std::collections::BTreeSet::new();
+    let mut duplicate = false;
     let resolved_baseline = baseline_entries
-        .into_iter()
-        .filter(|entry| !current_ids.contains(&entry.card_id))
+        .iter()
         .filter(|entry| {
-            if output.diff_scoped_files.is_empty() {
-                // Full scan: all unmatched baseline entries are resolved.
-                true
-            } else {
-                // Diff-scoped: only count as resolved if the card's file was scanned.
-                output.diff_scoped_files.iter().any(|path| {
-                    let file_str = path.to_string_lossy().replace(['/', '\\'], "_");
-                    let file_slug = slug(&file_str);
-                    entry.card_id.contains(&format!("-{file_slug}-"))
-                })
-            }
+            output
+                .summary
+                .resolved_baseline_ids
+                .contains(&entry.card_id)
         })
+        .filter(|entry| {
+            let first = projected.insert(&entry.card_id);
+            duplicate |= !first;
+            first
+        })
+        .cloned()
+        .map(PolicyLedgerEntry::from)
         .collect::<Vec<_>>();
+    let mut limitations = policy_report_limitations();
+    if duplicate {
+        limitations.push("The ledger repeats a resolved card ID. Only its first entry is shown. Review duplicate entries before cleanup.".to_string());
+    }
     let expired_suppressions = suppression_entries
-        .into_iter()
+        .iter()
         .filter(|entry| is_expired(entry.expires.as_deref(), audit_date))
+        .cloned()
+        .map(PolicyLedgerEntry::from)
         .collect::<Vec<_>>();
     let cards = output
         .cards
@@ -221,7 +224,7 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
         policy: "advisory".to_string(),
         audit_date: audit_date.to_string(),
         trust_boundary: TRUST_BOUNDARY.to_string(),
-        limitations: policy_report_limitations(),
+        limitations,
         classification_explanations: PolicyReportClassificationExplanations::default(),
         summary,
         cards,
@@ -424,10 +427,6 @@ fn render_ledger_section(out: &mut String, title: &str, entries: &[PolicyLedgerE
     out.push('\n');
 }
 
-fn ledger_entries(path: &Path, kind: LedgerKind) -> Result<Vec<PolicyLedgerEntry>, String> {
-    load_ledger_entries(path, kind).map(|entries| entries.into_iter().map(From::from).collect())
-}
-
 impl From<PolicyLedgerRecord> for PolicyLedgerEntry {
     fn from(entry: PolicyLedgerRecord) -> Self {
         Self {
@@ -491,7 +490,8 @@ impl Default for PolicyReportClassificationExplanations {
             baseline_known: policy_reason(PolicyStatus::BaselineKnown).to_string(),
             suppressed: policy_reason(PolicyStatus::Suppressed).to_string(),
             resolved_baseline:
-                "Baseline ledger entry no longer appears in the current ReviewCard set.".to_string(),
+                "A complete comparison of the relevant source established that this baseline entry is absent."
+                    .to_string(),
             expired_suppression:
                 "Suppression ledger entry expiry date is before the report audit date.".to_string(),
             non_actionable: policy_reason(PolicyStatus::NonActionable).to_string(),
@@ -552,7 +552,7 @@ mod tests {
     use super::*;
     use crate::api::{AnalysisMode, AnalyzeInput, DiffSource, PolicyMode, Scope, analyze};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -747,6 +747,8 @@ expires = "2026-01-01"
         Ok(())
     }
 
+    mod absence;
+
     #[test]
     fn policy_report_rejects_malformed_ledger_metadata() -> Result<(), String> {
         let source = fixture_path("raw_pointer_alignment");
@@ -892,6 +894,22 @@ review_after = "2026-08-01"
             format!("schema_version = \"0.1\"\nstatus = \"active\"\n\n{entries}"),
         )
         .map_err(|err| format!("write baseline failed: {err}"))?;
+
+        // An empty candidate list is an empty selection on diff runs.
+        let empty = analyze(AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Diff,
+            diff: DiffSource::Text(String::new()),
+            mode: AnalysisMode::Draft,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        })?;
+        let empty_report = evaluate_with_date(&empty, "2026-05-18")?;
+        assert_eq!(empty.summary.inherited_gaps, full.cards.len());
+        assert_eq!(empty.summary.resolved_gaps, 0);
+        assert!(empty_report.resolved_baseline.is_empty());
+        assert_eq!(empty_report.summary.resolved_baseline, 0);
 
         // --- Diff-scoped run: diff touches only src/a.rs (innocuous comment) ---
         let diff_text = "\

@@ -1,0 +1,40 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308"
+kind = "correctness"
+objective = "Analyze the source selected by Git scope and reject mixed generations."
+user_outcome = "Review what is staged, unstaged, or present in the combined tree, including new files, with matching subject identities in work and agent tasks."
+claim_boundary = "Static advisory review of bounded local text. No execution, remote fetch, repository mutation, receipt applicability or overlay claim."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0003", "UNSAFE-REVIEW-SPEC-0006", "UNSAFE-REVIEW-SPEC-0030"]
+
+[scope]
+included = ["Basis 027a8eb0e190c4be37c08942a13f2f33df9803ce", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Distinguish deletions from ignored files, inherit unseen entries on local views, and verify missing IDs against selected external diff files", "work, scope, agent tasks and exact local handoff queries"]
+excluded = ["Persistent cache", "Editor overlays or patch application", "Changing the check --diff input format or scanner selection", "Cross-scope receipt import or history"]
+
+[[invariant]]
+id = "INV-1"
+text = "Only selected bytes can supply locations, owner, guard, package, static tests and policy. Absence remains absence. Stale inputs cannot produce a current report."
+
+[[invariant]]
+id = "INV-2"
+text = "Scoped read queries leave index, refs, files and objects alone. The identity and omissions in human and machine views agree."
+
+[[acceptance]]
+id = "AC-1"
+text = "Test mixed index and working files, same-size edits, deleted guards, new files, renames, staged-only hunks, commit endpoints, limits, symlinks, non-UTF-8 paths, shallow and sparse checkouts, configured filters, populated gitlinks, shared-line declarations, unequal replacements, nested shadowing, activated operations, same-line sibling operations, repeated method IDs under active policy and mutation."
+proof = ["cargo test --locked -p unsafe-review-core --test changeset_scopes", "cargo test --locked -p unsafe-review-core local_snapshot", "cargo test --locked -p unsafe-review-core --lib output::policy_report"]
+
+[[acceptance]]
+id = "AC-2"
+text = "Use real Git and CLI processes to cross-check cards and task identities, omissions, foreign roots, selected handoffs, pinned policy reports, closed output pipes and no writes."
+proof = ["cargo test --locked -p unsafe-review-cli --test e2e local_snapshot", "cargo test --locked -p unsafe-review --test e2e resolved_corpus_case", "cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr"]
+
+[[integration]]
+surface = "Core analysis and local CLI projections"
+expected = "Local review uses one source view from acquisition to rendering, with the same advisory scanner as check and repo."
+
+[[risk]]
+id = "RISK-1"
+mitigation = "Bound file, text and diff sizes, reject ambiguous input, verify selected state again before emitting and never fall back to a broader scope."
+
+[rollback]
+strategy = "Revert the snapshot and consumer changes together. There is no persisted state."

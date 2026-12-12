@@ -4,13 +4,12 @@ use std::fs;
 use std::path::Path;
 
 pub(super) fn package_name(root: &Path) -> String {
-    let Ok(text) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-    };
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).ok();
+    package_from_manifest(root, manifest.as_deref())
+}
+
+pub(super) fn package_from_manifest(root: &Path, manifest: Option<&str>) -> String {
+    let text = manifest.unwrap_or_default();
     let mut in_package = false;
     for line in text.lines() {
         let trimmed = line.trim();

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "e2e/local_snapshot.rs"]
+mod local_snapshot;
+
 #[test]
 fn cargo_subcommand_alias_runs_check_json() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -3166,11 +3169,12 @@ fn work_staged_names_mixed_unstaged_edits() -> Result<(), Box<dyn Error>> {
             .arg("--short"),
     )?;
     let stdout = String::from_utf8(output.stdout)?;
-    assert_contains(&stdout, "also has unstaged edits");
+    assert_contains(&stdout, "additional unstaged changes");
     assert_contains(
         &stdout,
-        "worktree bytes are analyzed, not staged-only content",
+        "Source: Git index. Later working edits are excluded.",
     );
+    assert!(!stdout.contains("worktree bytes are analyzed"));
     assert_contains(&stdout, "src/lib.rs");
     Ok(())
 }

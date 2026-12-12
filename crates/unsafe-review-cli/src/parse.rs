@@ -1612,13 +1612,84 @@ fn parse_badges(args: Vec<String>) -> Result<Command, String> {
     Ok(Command::Badges { root, out })
 }
 
+#[derive(Default)]
+struct LocalCardQuery {
+    scope: Option<ScopeSelect>,
+    digest: Option<String>,
+}
+
+impl LocalCardQuery {
+    fn select(&mut self, arg: &str) -> Result<(), String> {
+        if self.scope.is_some() {
+            return Err("choose one of --staged, --unstaged or --worktree".into());
+        }
+        self.scope = Some(match arg {
+            "--staged" => ScopeSelect::Staged,
+            "--unstaged" => ScopeSelect::Unstaged,
+            "--worktree" => ScopeSelect::Worktree,
+            _ => return Err("unsupported local scope".into()),
+        });
+        Ok(())
+    }
+
+    fn bind(&mut self, value: &str) -> Result<(), String> {
+        if self.digest.is_some()
+            || !value
+                .strip_prefix("changeset-sha256:")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("expected one --changeset changeset-sha256:<64 hex digits>".into());
+        }
+        self.digest = Some(value.to_string());
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        root: PathBuf,
+        id: String,
+        format: Format,
+        context: bool,
+    ) -> Result<Command, String> {
+        if let Some(scope) = self.scope {
+            return Ok(Command::LocalCard {
+                root,
+                id,
+                scope,
+                expected: self.digest,
+                format,
+            });
+        }
+        if self.digest.is_some() {
+            return Err("--changeset requires a local scope".into());
+        }
+        if context {
+            Ok(Command::Context {
+                root,
+                query: ContextQuery::CardId(id),
+            })
+        } else {
+            Ok(Command::Explain { root, id, format })
+        }
+    }
+}
+
 fn parse_explain(args: Vec<String>) -> Result<Command, String> {
+    let mut local = LocalCardQuery::default();
     let mut root = PathBuf::from(".");
     let mut format = Format::Markdown;
     let mut id: Option<String> = None;
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
+            arg @ ("--staged" | "--unstaged" | "--worktree") => local.select(arg)?,
+            "--changeset" => {
+                idx += 1;
+                local.bind(value(&args, idx, "--changeset")?)?;
+            }
+            arg if arg.starts_with("--changeset=") => {
+                local.bind(inline_value(arg, "--changeset")?)?
+            }
             "--root" => {
                 idx += 1;
                 root = parse_path_value(&args, idx, "--root")?;
@@ -1642,14 +1713,16 @@ fn parse_explain(args: Vec<String>) -> Result<Command, String> {
         }
         idx += 1;
     }
-    Ok(Command::Explain {
+    local.finish(
         root,
-        id: id.ok_or_else(|| "missing card id".to_string())?,
+        id.ok_or_else(|| "missing card id".to_string())?,
         format,
-    })
+        false,
+    )
 }
 
 fn parse_context(args: Vec<String>) -> Result<Command, String> {
+    let mut local = LocalCardQuery::default();
     let mut root = PathBuf::from(".");
     let mut card_id: Option<String> = None;
     let mut file: Option<PathBuf> = None;
@@ -1659,6 +1732,14 @@ fn parse_context(args: Vec<String>) -> Result<Command, String> {
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
+            arg @ ("--staged" | "--unstaged" | "--worktree") => local.select(arg)?,
+            "--changeset" => {
+                idx += 1;
+                local.bind(value(&args, idx, "--changeset")?)?;
+            }
+            arg if arg.starts_with("--changeset=") => {
+                local.bind(inline_value(arg, "--changeset")?)?
+            }
             "--root" => {
                 idx += 1;
                 root = parse_path_value(&args, idx, "--root")?;
@@ -1716,6 +1797,9 @@ fn parse_context(args: Vec<String>) -> Result<Command, String> {
     let has_lines = line_start.is_some();
     let has_id = card_id.is_some();
 
+    if has_file && (local.scope.is_some() || local.digest.is_some()) {
+        return Err("local context requires a card id".into());
+    }
     if has_file && has_id {
         return Err("context: use either a card-id or --file/--lines, not both".to_string());
     }
@@ -1742,10 +1826,7 @@ fn parse_context(args: Vec<String>) -> Result<Command, String> {
     }
 
     match card_id {
-        Some(id) => Ok(Command::Context {
-            root,
-            query: ContextQuery::CardId(id),
-        }),
+        Some(id) => local.finish(root, id, Format::Json, true),
         None => Err(
             "missing card id (or use --file <path> --lines Y-Z for a file-range scan)".to_string(),
         ),

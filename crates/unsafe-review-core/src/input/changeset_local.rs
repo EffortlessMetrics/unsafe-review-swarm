@@ -11,9 +11,9 @@ use super::changeset::{
     OmittedFile, ScopeCompleteness, ScopeIdentities, ScopeLimitation, ScopeLimitationKind,
 };
 use super::scope_git::{
-    DiscoverOptions, RepoFacts, apply_cap_note, diff_name_status, digest_worktree_state,
+    Capture, DiscoverOptions, RepoFacts, apply_cap_note, diff_name_status, digest_worktree_state,
     discover_index_state, effective_path, is_rejected_path, is_rust_path, rejected_omissions,
-    rename_mapping, untracked_files, verify_stable,
+    rename_mapping, unchanged_restorations, untracked_files, verify_stable,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,9 @@ pub fn discover_staged(
 ) -> Result<ChangeSet, String> {
     let index_state = discover_index_state(toplevel)?;
     let rows = diff_name_status(toplevel, true, &[])?;
-    let unstaged_rows = diff_name_status(toplevel, false, &[])?;
+    // Working bytes are not an input to staged analysis. The count is
+    // advisory even if those files move between the two diff queries.
+    let unstaged_rows = diff_name_status(toplevel, false, &[]);
     let untracked = untracked_files(toplevel)?;
 
     let mut included = Vec::new();
@@ -67,14 +69,19 @@ pub fn discover_staged(
     }
 
     let mut limitations = Vec::new();
-    if !unstaged_rows.is_empty() {
-        limitations.push(ScopeLimitation {
+    match unstaged_rows {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => limitations.push(ScopeLimitation {
             kind: ScopeLimitationKind::OtherLocalStatePresent,
             detail: format!(
                 "{} file(s) have additional unstaged changes not part of this staged result",
-                unstaged_rows.len()
+                rows.len()
             ),
-        });
+        }),
+        Err(_) => limitations.push(ScopeLimitation {
+            kind: ScopeLimitationKind::UnreadableInput,
+            detail: "The unstaged file count could not be verified. This review uses the staged index only.".into(),
+        }),
     }
     if repo.head_commit.is_none() {
         limitations.push(ScopeLimitation {
@@ -126,6 +133,15 @@ pub fn discover_unstaged(
     repo: &RepoFacts,
     options: &DiscoverOptions,
 ) -> Result<ChangeSet, String> {
+    capture_unstaged(toplevel, repo, options, &mut |_, _| Ok(()))
+}
+
+pub(crate) fn capture_unstaged(
+    toplevel: &Path,
+    repo: &RepoFacts,
+    options: &DiscoverOptions,
+    capture: &mut Capture<'_>,
+) -> Result<ChangeSet, String> {
     let index_state = discover_index_state(toplevel)?;
     let rows = diff_name_status(toplevel, false, &[])?;
     let staged_rows = diff_name_status(toplevel, true, &[])?;
@@ -155,8 +171,14 @@ pub fn discover_unstaged(
     let (included, dropped) = apply_cap_note(included, options.file_cap);
     let dropped_count = dropped.len();
     let mut non_regular = Vec::new();
-    let worktree_digest =
-        digest_worktree_state(toplevel, &paths, &[], &mut unreadable, &mut non_regular)?;
+    let worktree_digest = digest_worktree_state(
+        toplevel,
+        &paths,
+        &[],
+        &mut unreadable,
+        &mut non_regular,
+        capture,
+    )?;
 
     let mut omitted = rejected_omissions(&rows);
     for path in untracked.iter().filter(|path| is_rust_path(path)) {
@@ -237,17 +259,60 @@ pub fn discover_worktree(
     repo: &RepoFacts,
     options: &DiscoverOptions,
 ) -> Result<ChangeSet, String> {
+    capture_worktree(toplevel, repo, options, &mut |_, _| Ok(()))
+}
+
+pub(crate) fn capture_worktree(
+    toplevel: &Path,
+    repo: &RepoFacts,
+    options: &DiscoverOptions,
+    capture: &mut Capture<'_>,
+) -> Result<ChangeSet, String> {
     let index_state = discover_index_state(toplevel)?;
     let staged_rows = diff_name_status(toplevel, true, &[])?;
-    let unstaged_rows = diff_name_status(toplevel, false, &[])?;
+    // With an empty base we need separate D and A rows for a staged
+    // source moved to an intent-to-add destination. A rename row loses
+    // both endpoints when constructing the initial file list below.
+    let unstaged_rows = if repo.head_commit.is_none() {
+        diff_name_status(toplevel, false, &["--no-renames"])?
+    } else {
+        diff_name_status(toplevel, false, &[])?
+    };
     // Net change kinds come from a direct worktree-vs-HEAD comparison: a file
     // staged as modified and then deleted is finally deleted (not modified),
     // and a file staged as deleted and then recreated carries its recreated
     // content (not a silent deletion). Staged/unstaged membership only sets
     // provenance, never the kind.
-    let net_rows = diff_name_status(toplevel, false, &["HEAD"])?;
+    // With no commit, use the index as the file list for the initial
+    // tree and remove entries deleted from disk. No synthetic Git objects.
+    let net_rows = if let Some(head) = repo.head_commit.as_deref() {
+        diff_name_status(toplevel, false, &[head])?
+    } else {
+        let deleted: BTreeSet<_> = unstaged_rows
+            .iter()
+            .filter(|row| row.status == 'D')
+            .map(effective_path)
+            .collect();
+        staged_rows
+            .iter()
+            .filter(|row| !deleted.contains(effective_path(row)))
+            // Intent-to-add entries have no staged blob, but their current
+            // content belongs in the initial working tree.
+            .chain(unstaged_rows.iter().filter(|row| row.status == 'A'))
+            .cloned()
+            .collect()
+    };
     let untracked = untracked_files(toplevel)?;
 
+    // Git pairs a staged move before it sees untracked files. If its
+    // source is present again, the original path owns the preimage and
+    // the destination is a copy, just as after staging the source again.
+    let restored: BTreeSet<_> = untracked
+        .iter()
+        .filter(|path| options.include_untracked && is_rust_path(path))
+        .collect();
+    let unchanged =
+        unchanged_restorations(toplevel, repo.head_commit.as_deref(), &net_rows, &restored)?;
     let staged_paths: BTreeSet<PathBuf> = staged_rows
         .iter()
         .map(|row| effective_path(row).clone())
@@ -262,12 +327,25 @@ pub fn discover_worktree(
     let mut combined: BTreeMap<PathBuf, (FileChangeKind, FileProvenance)> = BTreeMap::new();
     let mut renames = Vec::new();
     for row in &net_rows {
-        let (path, kind, rename) = rename_mapping(row);
+        if row.status == 'D' && unchanged.contains(&row.path) {
+            continue;
+        }
+        let (path, mut kind, rename) = rename_mapping(row);
         if is_rejected_path(&path) {
             continue;
         }
         if let Some(rename) = rename {
-            renames.push(rename);
+            if restored.contains(&rename.from) {
+                if !unchanged.contains(&rename.from) {
+                    combined.insert(
+                        rename.from,
+                        (FileChangeKind::Modified, FileProvenance::StagedAndUnstaged),
+                    );
+                }
+                kind = FileChangeKind::Added;
+            } else {
+                renames.push(rename);
+            }
         }
         let provenance = match (staged_paths.contains(&path), unstaged_paths.contains(&path)) {
             (true, true) => FileProvenance::StagedAndUnstaged,
@@ -276,14 +354,6 @@ pub fn discover_worktree(
         };
         combined.insert(path, (kind, provenance));
     }
-    let mut included: Vec<ChangedFile> = combined
-        .into_iter()
-        .map(|(path, (kind, provenance))| ChangedFile {
-            path,
-            kind,
-            provenance,
-        })
-        .collect();
 
     let mut omitted: Vec<OmittedFile> = staged_rows
         .iter()
@@ -305,24 +375,27 @@ pub fn discover_worktree(
     let mut untracked_included: Vec<PathBuf> = Vec::new();
     for path in untracked.iter().filter(|path| is_rust_path(path)) {
         if options.include_untracked {
+            if unchanged.contains(path) {
+                continue;
+            }
             // A path the net diff already covers must not become a duplicate
             // entry, with one exception: delete+recreate. The net diff
             // reports Deleted for a path deleted from the index even when the
             // worktree holds new bytes there (the bytes surface as untracked).
             // The bytes win: upgrade to Modified so the digest covers the
             // actual final state instead of a silent deletion.
-            if let Some(existing) = included.iter_mut().find(|file| file.path == *path) {
-                if existing.kind == FileChangeKind::Deleted {
-                    existing.kind = FileChangeKind::Modified;
+            if let Some((kind, provenance)) = combined.get_mut(path) {
+                if *kind == FileChangeKind::Deleted {
+                    *kind = FileChangeKind::Modified;
+                    *provenance = FileProvenance::StagedAndUnstaged;
                 }
                 continue;
             }
             untracked_included.push(path.clone());
-            included.push(ChangedFile {
-                path: path.clone(),
-                kind: FileChangeKind::Added,
-                provenance: FileProvenance::UnstagedOnly,
-            });
+            combined.insert(
+                path.clone(),
+                (FileChangeKind::Added, FileProvenance::UnstagedOnly),
+            );
         } else {
             omitted.push(OmittedFile {
                 path: path.clone(),
@@ -330,7 +403,14 @@ pub fn discover_worktree(
             });
         }
     }
-    included.sort_by(|left, right| left.path.cmp(&right.path));
+    let included = combined
+        .into_iter()
+        .map(|(path, (kind, provenance))| ChangedFile {
+            path,
+            kind,
+            provenance,
+        })
+        .collect();
     let (included, dropped) = apply_cap_note(included, options.file_cap);
     let dropped_count = dropped.len();
 
@@ -349,6 +429,7 @@ pub fn discover_worktree(
         &untracked_included,
         &mut unreadable,
         &mut non_regular,
+        capture,
     )?;
     for path in unreadable {
         omitted.push(OmittedFile {

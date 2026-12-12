@@ -121,11 +121,16 @@ struct AgentTargetFeatureGroup {
 #[derive(Serialize)]
 struct AgentGroupedCard {
     card_id: String,
-    context_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_command: Option<String>,
 }
 
-impl From<TargetFeatureGroup> for AgentTargetFeatureGroup {
-    fn from(group: TargetFeatureGroup) -> Self {
+impl AgentTargetFeatureGroup {
+    fn for_output(group: TargetFeatureGroup, output: &AnalyzeOutput) -> Self {
+        let prefix = match &output.local_source {
+            Some(local) => local.context_command_prefix.as_deref(),
+            None => Some("unsafe-review context"),
+        };
         Self {
             group_kind: group.group_kind,
             group_id: group.group_id,
@@ -136,7 +141,7 @@ impl From<TargetFeatureGroup> for AgentTargetFeatureGroup {
                 .underlying_card_ids
                 .into_iter()
                 .map(|card_id| AgentGroupedCard {
-                    context_command: format!("unsafe-review context {card_id} --json"),
+                    context_command: prefix.map(|lookup| format!("{lookup} {card_id} --json")),
                     card_id,
                 })
                 .collect(),
@@ -207,7 +212,7 @@ impl<'a> AgentPacket<'a> {
                         .iter()
                         .any(|card_id| card_id == &card.id.0)
             })
-            .map(AgentTargetFeatureGroup::from);
+            .map(|group| AgentTargetFeatureGroup::for_output(group, output));
         packet
     }
 

@@ -178,6 +178,13 @@ fn is_cfg_line(line: &str) -> bool {
 
 struct OwnerRange {
     name: String,
+    /// Exact syntax byte range, used to distinguish functions sharing a line.
+    syntax_start: usize,
+    syntax_end: usize,
+    /// Declaration anchor, independent of any attached docs or attributes.
+    name_start: usize,
+    /// Exclusive end of the signature, before the opening body brace.
+    signature_end: usize,
     /// First line including attached doc and attribute lines.
     start_line: usize,
     /// First line of the function body block. Lines above it are the doc
@@ -217,7 +224,9 @@ fn unsafe_block_lines(text: &str) -> Vec<usize> {
 /// cannot leak into the next owner's range. Used to extend an owner range
 /// upward over its contract docs however the parser places them.
 fn is_attached_line(line: &str) -> bool {
-    is_doc_line(line) || line.trim_start().starts_with("#[")
+    // An attribute followed by a declaration on the same line belongs
+    // to that declaration, never to the next (possibly nested) function.
+    is_doc_line(line) || (line.trim_start().starts_with("#[") && line.trim_end().ends_with(']'))
 }
 
 /// Enclosing `fn` items in one file with 1-based line ranges, via parsed
@@ -251,17 +260,16 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
         // The body block start splits the doc prefix from the body. Without
         // a body (declarations), every line counts as prefix.
         let end_line = offset_to_line(text_size_to_usize(range.end()), &starts);
-        let body_line = func
+        let body_start = func
             .body()
-            .map(|body| {
-                offset_to_line(
-                    text_size_to_usize(body.syntax().text_range().start()),
-                    &starts,
-                )
-            })
-            .unwrap_or(end_line + 1);
+            .map(|body| text_size_to_usize(body.syntax().text_range().start()));
+        let body_line = body_start.map_or(end_line + 1, |pos| offset_to_line(pos, &starts));
         owners.push(OwnerRange {
             name: name.text().to_string(),
+            syntax_start: text_size_to_usize(range.start()),
+            syntax_end: text_size_to_usize(range.end()),
+            name_start: text_size_to_usize(name.syntax().text_range().start()),
+            signature_end: body_start.unwrap_or_else(|| text_size_to_usize(range.end())),
             start_line,
             body_line,
             end_line,
@@ -275,6 +283,9 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
     });
     owners
 }
+
+mod local;
+pub(crate) use local::{LocalOwners, changed_owner_ranges};
 
 /// Relate changed new-file lines to unsafe subjects through enclosing `fn`
 /// ranges. Deterministic: items and edges sort by file, line, and card.

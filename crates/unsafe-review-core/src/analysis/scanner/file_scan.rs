@@ -16,6 +16,7 @@ use std::time::Instant;
 #[derive(Debug)]
 pub(crate) struct FileScanResult {
     pub(crate) sites: Vec<ScannedSite>,
+    pub(crate) parse_limited: bool,
     /// Wall-clock milliseconds for parse + all detection passes on this file.
     /// Diagnostic only — not a proof, coverage claim, or performance guarantee.
     pub(crate) scan_ms: u64,
@@ -41,8 +42,18 @@ pub(crate) fn scan_file(
     let abs = root.join(rel);
     let text =
         fs::read_to_string(&abs).map_err(|err| format!("read {} failed: {err}", abs.display()))?;
+    Ok(scan_text(&text, rel, diff, repo_mode, file_start))
+}
+
+pub(crate) fn scan_text(
+    text: &str,
+    rel: &PathBuf,
+    diff: Option<&DiffIndex>,
+    repo_mode: bool,
+    file_start: Instant,
+) -> FileScanResult {
     let lines: Vec<&str> = text.lines().collect();
-    let parsed = super::super::syntax::parse_source(text.as_str());
+    let parsed = super::super::syntax::parse_source(text);
     let extern_names = extern_fn_names(&lines);
     let extern_statics = extern_static_names(&lines);
     let local_static_muts = static_mut_names(&lines);
@@ -74,7 +85,7 @@ pub(crate) fn scan_file(
         &lines,
         syntax_sites,
         &syntax_index,
-        &mut seen,
+        &seen,
     ));
     out.extend(js_buffer_reentry::detect_js_buffer_reentry_sites(
         rel, diff, repo_mode, &lines,
@@ -109,11 +120,12 @@ pub(crate) fn scan_file(
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX);
-    Ok(FileScanResult {
+    FileScanResult {
         sites: out,
+        parse_limited: !parsed.parse_errors.is_empty(),
         scan_ms,
         bytes: text.len() as u64,
         lines: lines.len() as u64,
         fallback_entries,
-    })
+    }
 }

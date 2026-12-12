@@ -307,7 +307,7 @@ pub fn assemble_task_index(
     let mut index = TaskIndex {
         schema_version: AGENT_TASK_INDEX_SCHEMA.to_string(),
         analysis_id: output.analysis_identity.analysis_id.clone(),
-        scope: output.scope.as_str().to_string(),
+        scope: output.analysis_identity.scope.clone(),
         changeset_digest: changeset_digest.to_string(),
         tasks: selected,
         truncation: TaskIndexTruncation {
@@ -455,6 +455,7 @@ mod tests {
             unresolved_diff_files: BTreeSet::new(),
             rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         }
     }
 

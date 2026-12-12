@@ -95,6 +95,14 @@ impl From<&CoverageBlock> for SnapshotCoverage {
     }
 }
 
+/// Ledgers parsed from the exact same input as a local analysis. Even an
+/// empty selection is authoritative. Reports must never fall back to disk.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedPolicy {
+    pub(crate) baseline: Vec<LedgerEntry>,
+    pub(crate) suppressions: Vec<LedgerEntry>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PolicyState {
     baseline_ids: BTreeSet<String>,
@@ -127,6 +135,47 @@ impl PolicyState {
                 &policy_dir.join("unsafe-review-baseline-snapshot.toml"),
             )?,
         })
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: &crate::LocalSourceSnapshot,
+    ) -> Result<(Self, SelectedPolicy), String> {
+        let entries = |name: &str, kind| {
+            let path = Path::new(name);
+            snapshot.current_text(path).map_or_else(
+                || Ok(Vec::new()),
+                |text| parse_ledger_entries(path, kind, text),
+            )
+        };
+        let selected = SelectedPolicy {
+            baseline: entries("policy/unsafe-review-baseline.toml", LedgerKind::Baseline)?,
+            suppressions: entries(
+                "policy/unsafe-review-suppressions.toml",
+                LedgerKind::Suppression,
+            )?,
+        };
+        let path = Path::new("policy/unsafe-review-baseline-snapshot.toml");
+        let coverage_snapshot = snapshot
+            .current_text(path)
+            .map(|text| parse_coverage_snapshot(path, text))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((
+            Self {
+                baseline_ids: selected
+                    .baseline
+                    .iter()
+                    .map(|entry| entry.card_id.clone())
+                    .collect(),
+                suppression_ids: selected
+                    .suppressions
+                    .iter()
+                    .map(|entry| entry.card_id.clone())
+                    .collect(),
+                coverage_snapshot,
+            },
+            selected,
+        ))
     }
 
     pub(crate) fn is_baseline_known(&self, id: &CardId) -> bool {
@@ -197,6 +246,14 @@ pub(crate) fn load_ledger_entries(
     }
     let text =
         fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    parse_ledger_entries(path, kind, &text)
+}
+
+fn parse_ledger_entries(
+    path: &Path,
+    kind: LedgerKind,
+    text: &str,
+) -> Result<Vec<LedgerEntry>, String> {
     let value = text
         .parse::<toml::Table>()
         .map(toml::Value::Table)
@@ -446,6 +503,13 @@ pub(crate) fn load_coverage_snapshot(
     }
     let text =
         fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    parse_coverage_snapshot(path, &text)
+}
+
+fn parse_coverage_snapshot(
+    path: &Path,
+    text: &str,
+) -> Result<BTreeMap<String, SnapshotCoverage>, String> {
     let value = text
         .parse::<toml::Table>()
         .map(toml::Value::Table)
