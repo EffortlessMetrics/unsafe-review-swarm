@@ -161,7 +161,6 @@ pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> ScannedSite {
     } else {
         None
     };
-    let role = source_role::classify_source_role(input.rel, input.lines, line_no);
     ScannedSite {
         in_scope,
         site: UnsafeSite {
@@ -176,7 +175,7 @@ pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> ScannedSite {
             public_api_surface,
             changed,
             snippet: input.trimmed.to_string(),
-            role,
+            role: crate::domain::SourceRole::Unknown,
         },
         operation: UnsafeOperation {
             family: input.family,
@@ -225,7 +224,6 @@ pub(super) fn syntax_site(
         None
     };
     let context_after = context_after_for(lines, idx, is_ffi_call);
-    let role = source_role::classify_source_role(rel, lines, detected.line);
 
     ScannedSite {
         in_scope,
@@ -237,7 +235,7 @@ pub(super) fn syntax_site(
             public_api_surface,
             changed,
             snippet: detected.card_snippet.clone(),
-            role,
+            role: crate::domain::SourceRole::Unknown,
         },
         operation: UnsafeOperation {
             family: detected.family,

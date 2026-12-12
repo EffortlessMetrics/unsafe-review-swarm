@@ -93,6 +93,7 @@ pub(crate) fn scan_file(
         &syntax_index,
         &mut seen,
     ));
+    super::source_role::assign(rel, &lines, &mut out);
     out.extend(js_context::sites(rel, diff, repo_mode, &lines, &masked));
     let callees = target_feature_callees(&lines);
     if !callees.is_empty() {

@@ -25,76 +25,77 @@ const CFG_TEST_SCAN_BACK_LINES: usize = 40;
 /// Maximum lines to walk forward when balancing a `#[cfg(test)]` region.
 const CFG_TEST_REGION_LIMIT_LINES: usize = 2000;
 
-pub(super) fn classify_source_role(rel: &Path, lines: &[&str], site_line: usize) -> SourceRole {
-    if is_generated_path(rel) || has_generated_marker(lines) {
+/// Share the path and file-wide signals across all syntax and text sites.
+/// A test attribute remains local to its item, even in a production file.
+pub(super) fn assign(rel: &Path, lines: &[&str], sites: &mut [super::ScannedSite]) {
+    if sites.is_empty() {
+        return;
+    }
+    let roles = FileRoles::new(rel, lines);
+    for site in sites {
+        site.site.role = roles.at(site.site.location.line);
+    }
+}
+
+struct FileRoles<'a> {
+    default: SourceRole,
+    mixed_source: Option<&'a [&'a str]>,
+}
+
+impl<'a> FileRoles<'a> {
+    fn new(rel: &Path, lines: &'a [&'a str]) -> Self {
+        let default = file_role(rel, lines);
+        let mixed_source = (matches!(default, SourceRole::Production | SourceRole::Unknown)
+            && lines.iter().any(|line| line.contains("cfg(test)")))
+        .then_some(lines);
+        Self {
+            default,
+            mixed_source,
+        }
+    }
+
+    fn at(&self, site_line: usize) -> SourceRole {
+        if self
+            .mixed_source
+            .is_some_and(|lines| site_in_cfg_test_region(lines, site_line))
+        {
+            SourceRole::Test
+        } else {
+            self.default
+        }
+    }
+}
+
+fn file_role(rel: &Path, lines: &[&str]) -> SourceRole {
+    let components: Vec<_> = rel
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .filter(|text| !ROLE_NEUTRAL_COMPONENTS.contains(text))
+        .collect();
+    if components.iter().any(|name| name.contains("generated"))
+        || lines
+            .iter()
+            .any(|line| line.contains('@') && line.to_ascii_lowercase().contains("@generated"))
+    {
         return SourceRole::Generated;
     }
-    if is_test_path(rel) || site_in_cfg_test_region(lines, site_line) {
+    let stem = rel
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    if components
+        .iter()
+        .any(|name| TEST_DIR_COMPONENTS.contains(name))
+        || matches!(stem, "test" | "tests")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+    {
         return SourceRole::Test;
     }
-    if has_source_component(rel) {
+    if components.contains(&"src") {
         return SourceRole::Production;
     }
     SourceRole::Unknown
-}
-
-/// Path components with neutral names removed. The neutral list is load
-/// bearing: without it a `fixtures`-named production crate or an
-/// `examples/` demo could be misread by future signal rules; stripping
-/// keeps every downstream rule honest.
-fn signal_components(rel: &Path) -> Vec<String> {
-    rel.components()
-        .filter_map(|component| {
-            let text = component.as_os_str().to_str()?;
-            if ROLE_NEUTRAL_COMPONENTS.contains(&text) {
-                return None;
-            }
-            Some(text.to_string())
-        })
-        .collect()
-}
-
-fn file_stem(rel: &Path) -> Option<String> {
-    rel.file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(str::to_string)
-}
-
-fn is_generated_path(rel: &Path) -> bool {
-    if signal_components(rel)
-        .iter()
-        .any(|component| component.contains("generated"))
-    {
-        return true;
-    }
-    file_stem(rel).is_some_and(|stem| stem.contains("generated"))
-}
-
-fn has_generated_marker(lines: &[&str]) -> bool {
-    lines
-        .iter()
-        .any(|line| line.to_ascii_lowercase().contains("@generated"))
-}
-
-fn is_test_path(rel: &Path) -> bool {
-    if signal_components(rel)
-        .iter()
-        .any(|component| TEST_DIR_COMPONENTS.contains(&component.as_str()))
-    {
-        return true;
-    }
-    match file_stem(rel) {
-        Some(stem) => {
-            stem == "test" || stem == "tests" || stem.ends_with("_test") || stem.ends_with("_tests")
-        }
-        None => false,
-    }
-}
-
-fn has_source_component(rel: &Path) -> bool {
-    signal_components(rel)
-        .iter()
-        .any(|component| component == "src")
 }
 
 /// Reports whether the 1-based `site_line` falls inside a `#[cfg(test)]`
@@ -103,9 +104,6 @@ fn has_source_component(rel: &Path) -> bool {
 /// per file.
 fn site_in_cfg_test_region(lines: &[&str], site_line: usize) -> bool {
     if site_line == 0 || site_line > lines.len() {
-        return false;
-    }
-    if !lines.iter().any(|line| line.contains("cfg(test)")) {
         return false;
     }
     let site_idx = site_line - 1;
@@ -126,6 +124,9 @@ fn site_in_cfg_test_region(lines: &[&str], site_line: usize) -> bool {
 }
 
 fn is_cfg_test_attribute(line: &str) -> bool {
+    if !line.contains('#') {
+        return false;
+    }
     let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
     compact.contains("#[cfg(test)]")
 }
@@ -166,7 +167,7 @@ mod tests {
 
     fn classify(rel: &str, body: &str, site_line: usize) -> SourceRole {
         let lines: Vec<&str> = body.lines().collect();
-        classify_source_role(Path::new(rel), &lines, site_line)
+        FileRoles::new(Path::new(rel), &lines).at(site_line)
     }
 
     const PRODUCTION_BODY: &str =
@@ -176,6 +177,30 @@ mod tests {
     fn cfg_test_module_in_src_is_test() {
         let body = "#[cfg(test)]\npub mod checks {\n    pub fn helper(ptr: *const u8) -> u8 {\n        unsafe { *ptr }\n    }\n}\n";
         assert_eq!(classify("src/tested.rs", body, 4), SourceRole::Test);
+    }
+
+    #[test]
+    fn shared_role_signals_do_not_leak_between_items() {
+        let lines = [
+            "fn before() {}",
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn helper() {}",
+            "}",
+            "fn after() {}",
+        ];
+        let roles = FileRoles::new(Path::new("src/mixed.rs"), &lines);
+        assert_eq!(roles.at(1), SourceRole::Production);
+        assert_eq!(roles.at(4), SourceRole::Test);
+        assert_eq!(roles.at(6), SourceRole::Production);
+    }
+
+    #[test]
+    fn marker_takes_precedence_over_the_test_path_for_the_whole_file() {
+        let lines = ["fn before() {}", "// @GENERATED", "fn after() {}"];
+        let roles = FileRoles::new(Path::new("tests/auto.rs"), &lines);
+        assert_eq!(roles.at(1), SourceRole::Generated);
+        assert_eq!(roles.at(3), SourceRole::Generated);
     }
 
     #[test]
