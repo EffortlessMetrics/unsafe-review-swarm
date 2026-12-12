@@ -3,40 +3,31 @@ use crate::command::{
     BaselineStatusOptions, CandidateCommand, CandidateImportOptions, CandidateLintOptions,
     CandidateListOptions, CandidateNewOptions, CandidateWitnessPlanOptions, CheckOptions, Command,
     ContextQuery, DiffInput, EnvFeatureSelect, ExternalPrSetupOptions, FirstPrOptions, Format,
-    OutcomeOptions, ReceiptTemplateOptions, RepoOptions, SavedOutputReceiptOptions,
-    SubcommandHelpTarget,
+    OutcomeOptions, ReceiptTemplateOptions, SavedOutputReceiptOptions, SubcommandHelpTarget,
 };
+use crate::output_file;
 use serde_json::json;
-#[cfg(unix)]
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
-#[cfg(unix)]
-use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::fs;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::sync::{Arc, Mutex};
-#[cfg(unix)]
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use unsafe_review_core::{
     AnalysisAperture, AnalysisMode, AnalyzeInput, AnalyzeOutput, ApertureConfigurationInput,
     CardConfiguration, CardId, CargoCarefulReceiptInput, CfgInputs, ConcurrencyReceiptInput,
     ConfigurationArgs, DiffSource, DiscoveryOptions, EnvDiscoverOptions, EnvironmentSource,
     ImpactInventory, ImpactSubject, MiriReceiptInput, PolicyMode, ProofReceiptInput, Provenance,
-    RepoScanPhase, RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost, Scope,
-    StageConfigurationInput, StageInventory, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
-    analyze, analyze_with_discovery, analyze_with_discovery_and_progress,
-    analyze_with_discovery_and_repo_events, assemble_aperture, assemble_stage_inventory,
-    audit_witness_receipts, baseline_add, baseline_init, baseline_init_preview,
-    baseline_refresh_preview, baseline_status, changed_lines_in_diff, collect_context_range,
-    compare_outcome_json, discover_environment, discover_repo_files, evaluate_configurations,
-    evaluate_policy_report, evaluate_policy_report_from_output, lint_manual_candidate_text,
-    load_manual_candidates, manual_candidate_implementer_handoff, new_manual_candidate_skeleton,
-    read_manual_candidate, relate_same_owner, render_aperture_human, render_badge_jsons,
-    render_baseline_refresh_human, render_baseline_refresh_json, render_baseline_status_human,
-    render_baseline_status_json, render_comment_plan, render_configuration_human,
-    render_gate_manifest, render_gate_manifest_repo, render_github_summary, render_human,
+    SanitizerReceiptInput, ScanCost, Scope, StageConfigurationInput, StageInventory,
+    WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt, analyze, analyze_with_discovery,
+    assemble_aperture, assemble_stage_inventory, audit_witness_receipts, baseline_add,
+    baseline_init, baseline_init_preview, baseline_refresh_preview, baseline_status,
+    changed_lines_in_diff, collect_context_range, compare_outcome_json, discover_environment,
+    evaluate_configurations, evaluate_policy_report, evaluate_policy_report_from_output,
+    lint_manual_candidate_text, load_manual_candidates, manual_candidate_implementer_handoff,
+    new_manual_candidate_skeleton, read_manual_candidate, relate_same_owner, render_aperture_human,
+    render_badge_jsons, render_baseline_refresh_human, render_baseline_refresh_json,
+    render_baseline_status_human, render_baseline_status_json, render_comment_plan,
+    render_configuration_human, render_gate_manifest, render_github_summary, render_human,
     render_human_short, render_impact_human, render_json, render_json_with_provenance,
     render_json_with_sections, render_lsp, render_manual_candidate_witness_plan, render_markdown,
     render_outcome_json, render_outcome_markdown, render_policy_report_json,
@@ -54,6 +45,8 @@ mod environment;
 mod first_pr;
 mod init;
 mod movement_section;
+mod repo;
+pub(crate) use repo::repo_protected_outputs;
 mod scope;
 mod work;
 
@@ -212,7 +205,7 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
     }
     match command {
         Command::Help => print_help().map_err(crate::RunFailure::Tool),
-        Command::RepoHelp => print_repo_help().map_err(crate::RunFailure::Tool),
+        Command::RepoHelp => repo::print_help().map_err(crate::RunFailure::Tool),
         Command::CandidateHelp => print_candidate_help().map_err(crate::RunFailure::Tool),
         Command::BaselineHelp => print_baseline_help().map_err(crate::RunFailure::Tool),
         Command::SubcommandHelp(target) => {
@@ -231,7 +224,7 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
             AnalysisMode::Draft,
             DiscoveryOptions::default(),
         ),
-        Command::Repo(options) => repo(options),
+        Command::Repo(options) => repo::run(options),
         Command::Scope(options) => scope::run(&options).map_err(crate::RunFailure::Tool),
         Command::Work(options) => work::run(&options),
         Command::Agent(command) => agent::run(&command),
@@ -563,10 +556,7 @@ fn run_check_with_diff(
     };
     let output_bytes = framed.len() as u64;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path).map_err(crate::RunFailure::Tool)?;
-        fs::write(&path, &framed).map_err(|err| {
-            crate::RunFailure::Tool(format!("write {} failed: {err}", path.display()))
-        })?;
+        output_file::replace(&path, &framed)?;
     } else {
         write_report(|out| writeln!(out, "{framed}"))?;
     }
@@ -579,17 +569,14 @@ fn run_check_with_diff(
         &format!("{:?}", options.format),
         options.short,
     );
-    let outcome = crate::latency::LatencyOutcome {
-        policy: if policy_result.is_ok() {
+    let outcome = crate::latency::LatencyOutcome::from_output(
+        &output,
+        if policy_result.is_ok() {
             crate::latency::PolicyOutcome::Pass
         } else {
             crate::latency::PolicyOutcome::Fail
         },
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
+    );
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: options.latency_out.as_deref(),
         command: frame.command_name,
@@ -606,1210 +593,9 @@ fn run_check_with_diff(
     Ok(())
 }
 
-fn repo(options: RepoOptions) -> Result<(), crate::RunFailure> {
-    if options.list_files {
-        return repo_list_files(options).map_err(crate::RunFailure::Tool);
-    }
-    run_repo_check(options)
-}
-
-fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
-    let mut clock = crate::latency::PhaseClock::start();
-    let options_digest = crate::latency::digest_repo_options(
-        options.check.policy.as_str(),
-        options.check.max_cards,
-        &format!("{:?}", options.check.format),
-        options.check.short,
-        &options.discovery,
-        options.timeout_seconds,
-    );
-    let check = options.check;
-    let provenance = build_provenance(&check);
-    let diff = diff_source(&check).map_err(crate::RunFailure::Tool)?;
-    clock.tick(crate::latency::PHASE_INPUT);
-    let policy = check.policy.clone();
-    let report_path = check.out.clone();
-    let partial_path = report_path.as_deref().map(repo_partial_path);
-    let status_path = report_path.as_deref().map(repo_status_path);
-    let scan_scope = RepoScanScopeMetadata::new(&check.root, &options.discovery);
-    let mut reporter = RepoStatusReporter::new(
-        status_path,
-        partial_path.clone(),
-        options.progress,
-        check.format.clone(),
-        check.short,
-        options.timeout_seconds,
-        scan_scope,
-    )
-    .map_err(crate::RunFailure::Tool)?;
-    if let Some(path) = reporter.status_path.as_deref() {
-        write_scan_start_stub(path, &reporter.scan_scope).map_err(crate::RunFailure::Tool)?;
-    }
-    maybe_pause_for_repo_interrupt_test();
-    maybe_exit_for_repo_stub_test();
-    let input = AnalyzeInput {
-        root: check.root,
-        scope: Scope::Repo,
-        diff,
-        mode: AnalysisMode::Repo,
-        policy,
-        include_unchanged_tests: true,
-        max_cards: check.max_cards,
-    };
-    let result = if partial_path.is_some() {
-        analyze_with_discovery_and_repo_events(input, options.discovery, |event| {
-            reporter.record_event(&event.status, event.partial_output.as_ref())
-        })
-    } else {
-        analyze_with_discovery_and_progress(input, options.discovery, |status| {
-            reporter.record_event(status, None)
-        })
-    };
-    let output = match result {
-        Ok(output) => output,
-        Err(err) => {
-            return Err(crate::RunFailure::Tool(repo_incomplete_error(
-                &mut reporter,
-                &err,
-                partial_path.as_deref(),
-            )));
-        }
-    };
-    if reporter.files_discovered() == 0 {
-        let _ = writeln!(
-            io::stderr(),
-            "unsafe-review repo: no Rust files selected after include/exclude/ignores; check --root, --include, --exclude, --[no-]large-repo-ignores, and --[no-]respect-gitignore"
-        );
-    }
-    clock.tick(crate::latency::PHASE_ANALYZE);
-    let rendered =
-        render_with_format_and_provenance(&output, &check.format, check.short, Some(&provenance));
-    clock.tick(crate::latency::PHASE_PROJECTIONS);
-    let rendered_bytes = rendered.len() as u64;
-    if let Some(path) = report_path {
-        let partial = repo_partial_path(&path);
-        let output_bytes = match write_repo_report(&path, &partial, rendered) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Err(crate::RunFailure::Tool(repo_incomplete_error(
-                    &mut reporter,
-                    &err,
-                    Some(&partial),
-                )));
-            }
-        };
-        // Stamp the output byte count into the status sidecar now that the final
-        // report has been written.  Errors here are non-fatal — the report is
-        // already safely written; we surface the warning but do not fail the run.
-        if let Err(err) = reporter.record_final_output_bytes(output_bytes) {
-            let _ = writeln!(
-                io::stderr(),
-                "unsafe-review repo: warning: failed to update output_bytes in status sidecar: {err}"
-            );
-        }
-        // Emit the gate manifest (SPEC-0034 parity with first-pr).
-        // The manifest goes in the same directory as the main report, named
-        // `unsafe-review-gate.json`.  The `cards` artifact pointer is the
-        // basename of the report file so consumers can locate the ReviewCard
-        // dataset relative to the manifest.  Errors are non-fatal: the report
-        // is already written; we surface the warning but do not fail the run.
-        // The manifest is advisory posture only — not a merge verdict, not
-        // proof, not UB-free/Miri-clean/site-execution.
-        let report_filename = path
-            .file_name()
-            .map(|n| n.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-        let gate_manifest_path = path
-            .parent()
-            .map(|dir| dir.join(GATE_MANIFEST_ARTIFACT))
-            .unwrap_or_else(|| std::path::PathBuf::from(GATE_MANIFEST_ARTIFACT));
-        if let Err(err) = write_artifact(
-            &gate_manifest_path,
-            render_gate_manifest_repo(&output, &report_filename),
-        ) {
-            let _ = writeln!(
-                io::stderr(),
-                "unsafe-review repo: warning: failed to write {}: {err}",
-                gate_manifest_path.display()
-            );
-        }
-    } else {
-        write_report(|out| writeln!(out, "{rendered}"))?;
-    }
-    clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
-    let policy_result = enforce_policy(&output);
-    clock.tick(crate::latency::PHASE_POLICY_EVAL);
-    let outcome = crate::latency::LatencyOutcome {
-        policy: if policy_result.is_ok() {
-            crate::latency::PolicyOutcome::Pass
-        } else {
-            crate::latency::PolicyOutcome::Fail
-        },
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
-    crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
-        path: check.latency_out.as_deref(),
-        command: "repo",
-        scope: "repo",
-        provenance: &provenance,
-        options_digest: &options_digest,
-        outcome: &outcome,
-        clock: &clock,
-        cards: output.cards.len(),
-        output_bytes_total: rendered_bytes,
-    })
-    .map_err(crate::RunFailure::Tool)?;
-    policy_result?;
-    Ok(())
-}
-
-fn repo_list_files(options: RepoOptions) -> Result<(), String> {
-    let root = options.check.root.clone();
-    let scan_scope = RepoScanScopeMetadata::new(&root, &options.discovery);
-    let files = discover_repo_files(root.clone(), options.discovery)?;
-    let rendered = render_repo_file_list(&root, &files, &options.check.format, &scan_scope)?;
-    if let Some(path) = options.check.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
-    } else {
-        write_report(|out| write!(out, "{rendered}"))?;
-    }
-    Ok(())
-}
-
-fn render_repo_file_list(
-    root: &Path,
-    files: &[PathBuf],
-    format: &Format,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    match format {
-        Format::Human => Ok(render_repo_file_list_human(root, files)),
-        Format::Json => render_repo_file_list_json(root, files, scan_scope),
-        Format::Markdown => Ok(render_repo_file_list_markdown(root, files, scan_scope)),
-        _ => Err("repo --list-files only supports human, json, or markdown output".to_string()),
-    }
-}
-
-fn render_repo_file_list_human(root: &Path, files: &[PathBuf]) -> String {
-    let mut rendered = format!(
-        "unsafe-review repo file list\nroot: {}\nfiles: {}\n",
-        root.display(),
-        files.len()
-    );
-    for file in files {
-        rendered.push_str(&repo_path_display(file));
-        rendered.push('\n');
-    }
-    rendered
-}
-
-fn render_repo_file_list_json(
-    root: &Path,
-    files: &[PathBuf],
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    let file_paths = files
-        .iter()
-        .map(|file| repo_path_display(file))
-        .collect::<Vec<_>>();
-    let value = serde_json::json!({
-        "schema_version": "repo-file-list/v1",
-        "tool": "unsafe-review",
-        "tool_version": env!("CARGO_PKG_VERSION"),
-        "mode": "repo_list_files",
-        "root": root.display().to_string(),
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "summary": {
-            "selected_rust_files": file_paths.len(),
-            "analysis_run": false,
-            "reviewcards_created": 0,
-            "witnesses_run": false,
-        },
-        "files": file_paths,
-        "trust_boundary": repo_file_list_trust_boundary(),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo file list JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-fn render_repo_file_list_markdown(
-    root: &Path,
-    files: &[PathBuf],
-    scan_scope: &RepoScanScopeMetadata,
-) -> String {
-    let mut out = String::new();
-    out.push_str("# unsafe-review repo file list\n\n");
-    out.push_str("Selected Rust files from the repo discovery pipeline.\n\n");
-    out.push_str("## Summary\n\n");
-    out.push_str(&format!("- Root: `{}`\n", root.display()));
-    out.push_str(&format!("- Selected Rust files: `{}`\n", files.len()));
-    out.push_str("- Analysis run: `false`\n");
-    out.push_str("- ReviewCards created: `0`\n");
-    out.push_str("- Witnesses run: `false`\n\n");
-    out.push_str("## Scan Scope\n\n");
-    out.push_str(&format!(
-        "- Include: `{}`\n",
-        repo_scope_patterns_display(&scan_scope.include)
-    ));
-    out.push_str(&format!(
-        "- Exclude: `{}`\n",
-        repo_scope_patterns_display(&scan_scope.exclude)
-    ));
-    out.push_str(&format!(
-        "- Respect gitignore: `{}`\n",
-        scan_scope.respect_gitignore
-    ));
-    out.push_str(&format!(
-        "- Large-repo ignores: `{}`\n",
-        scan_scope.large_repo_ignores
-    ));
-    out.push_str(&format!(
-        "- Max files: `{}`\n\n",
-        scan_scope
-            .max_files
-            .map(|max_files| max_files.to_string())
-            .unwrap_or_else(|| "none".to_string())
-    ));
-    out.push_str("## Files\n\n");
-    if files.is_empty() {
-        out.push_str("No Rust files selected.\n\n");
-    } else {
-        for file in files {
-            out.push_str(&format!("- `{}`\n", repo_path_display(file)));
-        }
-        out.push('\n');
-    }
-    out.push_str("## Trust Boundary\n\n");
-    out.push_str(repo_file_list_trust_boundary());
-    out.push('\n');
-    out
-}
-
-fn repo_scope_patterns_display(patterns: &[String]) -> String {
-    if patterns.is_empty() {
-        "all".to_string()
-    } else {
-        patterns.join(", ")
-    }
-}
-
-fn repo_file_list_trust_boundary() -> &'static str {
-    "File selection dry run only; this does not analyze files, create ReviewCards, execute witnesses, prove site reach, prove repository safety, or make UB-free/Miri-clean claims."
-}
-
 fn repo_path_display(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-
-struct RepoStatusReporter {
-    status_path: Option<PathBuf>,
-    partial_path: Option<PathBuf>,
-    progress: bool,
-    timeout_seconds: Option<u64>,
-    timeout: Option<Duration>,
-    started: Instant,
-    last_status: Arc<Mutex<Option<RepoScanStatus>>>,
-    partial_output: Arc<Mutex<Option<AnalyzeOutput>>>,
-    format: Format,
-    short: bool,
-    scan_scope: RepoScanScopeMetadata,
-    last_phase: Option<String>,
-    last_discovery_heartbeat: usize,
-    last_scan_heartbeat: usize,
-    /// Set true the moment `record_event` detects a `--timeout-seconds` timeout
-    /// and returns the timeout error.  This is the single source of truth that
-    /// distinguishes a timeout incomplete-scan from an analysis/write error on
-    /// the shared `record_incomplete` path.
-    hit_timeout: bool,
-    _signal_guard: Option<RepoSignalGuard>,
-}
-
-#[derive(Clone, Debug)]
-struct RepoScanScopeMetadata {
-    root: PathBuf,
-    include: Vec<String>,
-    exclude: Vec<String>,
-    respect_gitignore: bool,
-    large_repo_ignores: bool,
-    max_files: Option<usize>,
-}
-
-impl RepoScanScopeMetadata {
-    fn new(root: &Path, discovery: &DiscoveryOptions) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            include: discovery.include.clone(),
-            exclude: discovery.exclude.clone(),
-            respect_gitignore: discovery.respect_gitignore,
-            large_repo_ignores: discovery.large_repo_ignores,
-            max_files: discovery.max_files,
-        }
-    }
-}
-
-impl RepoStatusReporter {
-    fn new(
-        status_path: Option<PathBuf>,
-        partial_path: Option<PathBuf>,
-        progress: bool,
-        format: Format,
-        short: bool,
-        timeout_seconds: Option<u64>,
-        scan_scope: RepoScanScopeMetadata,
-    ) -> Result<Self, String> {
-        let last_status = Arc::new(Mutex::new(None));
-        let partial_output = Arc::new(Mutex::new(None));
-        let signal_guard = install_repo_signal_guard(
-            status_path.clone(),
-            partial_path.clone(),
-            last_status.clone(),
-            partial_output.clone(),
-            format.clone(),
-            scan_scope.clone(),
-        )?;
-        Ok(Self {
-            status_path,
-            partial_path,
-            progress,
-            timeout_seconds,
-            timeout: timeout_seconds.map(Duration::from_secs),
-            started: Instant::now(),
-            last_status,
-            partial_output,
-            format,
-            short,
-            scan_scope,
-            last_phase: None,
-            last_discovery_heartbeat: 0,
-            last_scan_heartbeat: 0,
-            hit_timeout: false,
-            _signal_guard: signal_guard,
-        })
-    }
-
-    fn record_event(
-        &mut self,
-        status: &RepoScanStatus,
-        partial_output: Option<&AnalyzeOutput>,
-    ) -> Result<(), String> {
-        let mut status = status.clone();
-        self.refresh_elapsed(&mut status);
-        *self
-            .last_status
-            .lock()
-            .map_err(|err| format!("repo status lock poisoned: {err}"))? = Some(status.clone());
-        if let Some(output) = partial_output {
-            *self
-                .partial_output
-                .lock()
-                .map_err(|err| format!("repo partial output lock poisoned: {err}"))? =
-                Some(output.clone());
-        }
-        maybe_pause_for_repo_interrupt_after_scan(&status);
-        self.refresh_elapsed(&mut status);
-        *self
-            .last_status
-            .lock()
-            .map_err(|err| format!("repo status lock poisoned: {err}"))? = Some(status.clone());
-        if let Some(path) = &self.status_path {
-            ensure_parent_dir(path)?;
-            fs::write(path, render_repo_scan_status(&status, &self.scan_scope)?)
-                .map_err(|err| format!("write {} failed: {err}", path.display()))?;
-        }
-        // Progress is best-effort, even when stderr and stdout share a pipe.
-        if self.progress && self.should_print(&status) {
-            let _ = writeln!(io::stderr(), "{}", format_repo_progress(&status));
-        }
-        if self.timed_out(&status) {
-            self.hit_timeout = true;
-            return Err(self.timeout_error());
-        }
-        Ok(())
-    }
-
-    fn record_incomplete(
-        &mut self,
-        error: &str,
-        partial_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, String> {
-        let Some(path) = self.status_path.clone() else {
-            return Ok(None);
-        };
-        ensure_parent_dir(&path)?;
-        let last_status = self
-            .last_status
-            .lock()
-            .map_err(|err| format!("repo status lock poisoned: {err}"))?
-            .clone();
-        // A timeout is only ever surfaced when `record_event` detects it and
-        // returns the timeout error (setting `hit_timeout`).  Every other
-        // incomplete stop on this shared path — analysis error mid-scan or a
-        // report-write failure — is an `Error`, not a timeout.
-        let stop_reason = if self.hit_timeout {
-            RepoStopReason::Timeout
-        } else {
-            RepoStopReason::Error
-        };
-        fs::write(
-            &path,
-            render_repo_scan_incomplete_status(
-                last_status.as_ref(),
-                error,
-                partial_path.filter(|path| path.exists()),
-                &self.scan_scope,
-                stop_reason,
-            )?,
-        )
-        .map_err(|err| format!("write {} failed: {err}", path.display()))?;
-        Ok(Some(path))
-    }
-
-    fn should_print(&mut self, status: &RepoScanStatus) -> bool {
-        let phase = status.phase.as_str();
-        let phase_changed = self.last_phase.as_deref() != Some(phase);
-        if phase_changed {
-            self.last_phase = Some(phase.to_string());
-            return true;
-        }
-        if status.completed {
-            return true;
-        }
-        if status.files_scanned >= self.last_scan_heartbeat + 100 {
-            self.last_scan_heartbeat = status.files_scanned;
-            return true;
-        }
-        if status.files_discovered >= self.last_discovery_heartbeat + 100 {
-            self.last_discovery_heartbeat = status.files_discovered;
-            return true;
-        }
-        false
-    }
-
-    fn write_partial_report(&self) -> Result<Option<PathBuf>, String> {
-        let Some(path) = self.partial_path.as_ref() else {
-            return Ok(None);
-        };
-        let partial_output = self
-            .partial_output
-            .lock()
-            .map_err(|err| format!("repo partial output lock poisoned: {err}"))?
-            .clone();
-        let Some(output) = partial_output else {
-            return Ok(None);
-        };
-        ensure_parent_dir(path)?;
-        fs::write(path, render_with_format(&output, &self.format, self.short))
-            .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
-        Ok(Some(path.clone()))
-    }
-
-    fn refresh_elapsed(&self, status: &mut RepoScanStatus) {
-        status.elapsed_ms = status.elapsed_ms.max(self.elapsed_ms());
-    }
-
-    fn elapsed_ms(&self) -> u64 {
-        self.started
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX)
-    }
-
-    fn timed_out(&self, status: &RepoScanStatus) -> bool {
-        // A capped scan (stop_reason == MaxCards) is a terminal success, not a
-        // timeout, even if the timeout clock has elapsed by the time the final
-        // capped event arrives.  Only treat a non-terminal, non-capped status as
-        // timed-out to avoid misreporting a successful max-cards run as timeout.
-        if status.stop_reason == RepoStopReason::MaxCards {
-            return false;
-        }
-        !status.completed
-            && self
-                .timeout
-                .is_some_and(|timeout| self.started.elapsed() >= timeout)
-    }
-
-    fn timeout_error(&self) -> String {
-        let seconds = self.timeout_seconds.unwrap_or_default();
-        format!(
-            "repo scan timed out after {seconds}s; use --include/--exclude/--max-files or a scoped --root to reduce scan scope"
-        )
-    }
-
-    fn files_discovered(&self) -> usize {
-        self.last_status
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|s| s.files_discovered))
-            .unwrap_or(0)
-    }
-
-    /// Stamp the output byte count into the last-known status and re-write the
-    /// status sidecar.  Called once, after the final report file is successfully
-    /// written.  No-op when no `--out` path was given (stdout-only runs).
-    ///
-    /// The byte count is the disk footprint of this run's output artifact —
-    /// diagnostic only, not a coverage claim, proof, UB-free, Miri-clean,
-    /// site-execution, or performance guarantee.
-    fn record_final_output_bytes(&mut self, output_bytes: u64) -> Result<(), String> {
-        let Some(path) = self.status_path.clone() else {
-            return Ok(());
-        };
-        let mut last_status = self
-            .last_status
-            .lock()
-            .map_err(|err| format!("repo status lock poisoned: {err}"))?;
-        let Some(ref mut status) = *last_status else {
-            return Ok(());
-        };
-        status.output_bytes = Some(output_bytes);
-        ensure_parent_dir(&path)?;
-        fs::write(&path, render_repo_scan_status(status, &self.scan_scope)?)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))
-    }
-}
-
-#[cfg(unix)]
-struct RepoSignalState {
-    status_path: Option<PathBuf>,
-    partial_path: Option<PathBuf>,
-    last_status: Arc<Mutex<Option<RepoScanStatus>>>,
-    partial_output: Arc<Mutex<Option<AnalyzeOutput>>>,
-    format: Format,
-    scan_scope: RepoScanScopeMetadata,
-}
-
-#[cfg(unix)]
-struct RepoInterruptedArtifacts {
-    status_path: PathBuf,
-    partial_path: Option<PathBuf>,
-}
-
-#[cfg(unix)]
-impl RepoSignalState {
-    fn record_interrupted(
-        &self,
-        signal_name: &str,
-    ) -> Result<Option<RepoInterruptedArtifacts>, String> {
-        let Some(path) = self.status_path.as_ref() else {
-            return Ok(None);
-        };
-        let last_status = self
-            .last_status
-            .lock()
-            .map_err(|err| format!("repo status lock poisoned: {err}"))?
-            .clone();
-        let partial_path = self.write_interrupted_partial()?;
-        ensure_parent_dir(path)?;
-        fs::write(
-            path,
-            render_repo_scan_interrupted_status(
-                last_status.as_ref(),
-                signal_name,
-                partial_path.as_deref(),
-                &self.scan_scope,
-            )?,
-        )
-        .map_err(|err| format!("write {} failed: {err}", path.display()))?;
-        Ok(Some(RepoInterruptedArtifacts {
-            status_path: path.clone(),
-            partial_path,
-        }))
-    }
-
-    fn write_interrupted_partial(&self) -> Result<Option<PathBuf>, String> {
-        let Some(path) = self.partial_path.as_ref() else {
-            return Ok(None);
-        };
-        let partial_output = self
-            .partial_output
-            .lock()
-            .map_err(|err| format!("repo partial output lock poisoned: {err}"))?
-            .clone();
-        let Some(output) = partial_output else {
-            return Ok(None);
-        };
-        ensure_parent_dir(path)?;
-        // Signal-interrupt partials keep the full rendering: an interrupted
-        // scan needs complete detail for diagnosis, not the short summary.
-        fs::write(path, render_with_format(&output, &self.format, false))
-            .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
-        Ok(Some(path.clone()))
-    }
-}
-
-#[cfg(unix)]
-struct RepoSignalGuard {
-    handle: SignalHandle,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(not(unix))]
-struct RepoSignalGuard;
-
-#[cfg(unix)]
-impl Drop for RepoSignalGuard {
-    fn drop(&mut self) {
-        self.handle.close();
-        if let Some(thread) = self.thread.take() {
-            let _joined = thread.join();
-        }
-    }
-}
-
-fn install_repo_signal_guard(
-    status_path: Option<PathBuf>,
-    partial_path: Option<PathBuf>,
-    last_status: Arc<Mutex<Option<RepoScanStatus>>>,
-    partial_output: Arc<Mutex<Option<AnalyzeOutput>>>,
-    format: Format,
-    scan_scope: RepoScanScopeMetadata,
-) -> Result<Option<RepoSignalGuard>, String> {
-    install_repo_signal_guard_impl(
-        status_path,
-        partial_path,
-        last_status,
-        partial_output,
-        format,
-        scan_scope,
-    )
-}
-
-#[cfg(unix)]
-fn install_repo_signal_guard_impl(
-    status_path: Option<PathBuf>,
-    partial_path: Option<PathBuf>,
-    last_status: Arc<Mutex<Option<RepoScanStatus>>>,
-    partial_output: Arc<Mutex<Option<AnalyzeOutput>>>,
-    format: Format,
-    scan_scope: RepoScanScopeMetadata,
-) -> Result<Option<RepoSignalGuard>, String> {
-    let state = RepoSignalState {
-        status_path,
-        partial_path,
-        last_status,
-        partial_output,
-        format,
-        scan_scope,
-    };
-    let mut signals = Signals::new([SIGTERM, SIGINT])
-        .map_err(|err| format!("install repo signal handler failed: {err}"))?;
-    let handle = signals.handle();
-    let thread = thread::spawn(move || {
-        if let Some(signal) = signals.forever().next() {
-            let signal_name = repo_signal_name(signal);
-            match state.record_interrupted(signal_name) {
-                Ok(Some(artifacts)) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "unsafe-review repo: interrupted by {signal_name}; incomplete repo status written to {}",
-                        artifacts.status_path.display()
-                    );
-                    if let Some(partial_path) = artifacts.partial_path {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "unsafe-review repo: partial repo report kept at {}",
-                            partial_path.display()
-                        );
-                    }
-                }
-                Ok(None) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "unsafe-review repo: interrupted by {signal_name}; rerun with --out to keep <out>.status.json"
-                    );
-                }
-                Err(err) => {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "unsafe-review repo: interrupted by {signal_name}; failed to write incomplete repo status: {err}"
-                    );
-                }
-            }
-            std::process::exit(128 + signal);
-        }
-    });
-    Ok(Some(RepoSignalGuard {
-        handle,
-        thread: Some(thread),
-    }))
-}
-
-#[cfg(not(unix))]
-fn install_repo_signal_guard_impl(
-    _status_path: Option<PathBuf>,
-    _partial_path: Option<PathBuf>,
-    _last_status: Arc<Mutex<Option<RepoScanStatus>>>,
-    _partial_output: Arc<Mutex<Option<AnalyzeOutput>>>,
-    _format: Format,
-    _scan_scope: RepoScanScopeMetadata,
-) -> Result<Option<RepoSignalGuard>, String> {
-    Ok(None)
-}
-
-#[cfg(unix)]
-fn repo_signal_name(signal: i32) -> &'static str {
-    match signal {
-        SIGTERM => "SIGTERM",
-        SIGINT => "SIGINT",
-        _ => "signal",
-    }
-}
-
-fn render_repo_scan_status(
-    status: &RepoScanStatus,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    let (operator_state, partial, stop_reason) = if status.partial {
-        // max-cards cap: successful but bounded — not failure, not signal.
-        ("capped", true, status.stop_reason.as_str())
-    } else {
-        ("complete", false, status.stop_reason.as_str())
-    };
-    // Render per-file timings when present.  The field is absent (null) for
-    // large scans (>= FILE_TIMINGS_CAP files) — truncation honesty: we do not
-    // silently emit a partial list.  Diagnostic only; not a proof, coverage
-    // claim, UB-free, Miri-clean, site-execution, or performance guarantee.
-    let file_timings_json = status.file_timings.as_ref().map(|timings| {
-        timings
-            .iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "file": repo_path_display(&entry.file),
-                    "scan_ms": entry.scan_ms,
-                    "bytes": entry.bytes,
-                    "lines": entry.lines,
-                    "sites": entry.sites,
-                })
-            })
-            .collect::<Vec<_>>()
-    });
-    let value = serde_json::json!({
-        "schema_version": status.schema_version.as_str(),
-        "phase": status.phase.as_str(),
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.elapsed_ms,
-        "files_discovered": status.files_discovered,
-        "files_scanned": status.files_scanned,
-        "files_remaining": files_remaining(status),
-        "cards_found": status.cards_found,
-        "last_path": status.last_path.as_ref().map(|path| repo_path_display(path)),
-        "completed": status.completed,
-        "partial": partial,
-        "stop_reason": stop_reason,
-        "cap": status.cap,
-        "file_timings": file_timings_json,
-        // Total bytes written to the output artifact for this run.  Present only
-        // when the final report was successfully written; null otherwise.
-        // Diagnostic aperture only — not a coverage claim, proof, UB-free,
-        // Miri-clean, site-execution, or performance guarantee.
-        "output_bytes": status.output_bytes,
-        "error": null,
-        "signal": null,
-        "partial_path": null,
-        "operator": repo_status_operator_json(operator_state, None, status.cap),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-fn render_repo_scan_incomplete_status(
-    status: Option<&RepoScanStatus>,
-    error: &str,
-    partial_path: Option<&Path>,
-    scan_scope: &RepoScanScopeMetadata,
-    stop_reason: RepoStopReason,
-) -> Result<String, String> {
-    let value = serde_json::json!({
-        "schema_version": status
-            .map(|status| status.schema_version.as_str())
-            .unwrap_or("repo-scan-status/v1"),
-        "phase": "failed",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.map_or(0, |status| status.elapsed_ms),
-        "files_discovered": status.map_or(0, |status| status.files_discovered),
-        "files_scanned": status.map_or(0, |status| status.files_scanned),
-        "files_remaining": status.map_or(0, files_remaining),
-        "cards_found": status.map_or(0, |status| status.cards_found),
-        "last_path": status
-            .and_then(|status| status.last_path.as_ref())
-            .map(|path| repo_path_display(path)),
-        "completed": false,
-        "partial": true,
-        "stop_reason": stop_reason.as_str(),
-        "cap": null,
-        // Per-file timings are not available in incomplete/error states; the field
-        // is null rather than a partial list (truncation honesty).
-        "file_timings": serde_json::Value::Null,
-        // No output artifact was produced for an incomplete scan.
-        "output_bytes": serde_json::Value::Null,
-        "error": error,
-        "signal": null,
-        "partial_path": partial_path.map(|path| path.display().to_string()),
-        "operator": repo_status_operator_json("failed", partial_path, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-#[cfg(unix)]
-fn render_repo_scan_interrupted_status(
-    status: Option<&RepoScanStatus>,
-    signal_name: &str,
-    partial_path: Option<&Path>,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    let value = serde_json::json!({
-        "schema_version": status
-            .map(|status| status.schema_version.as_str())
-            .unwrap_or("repo-scan-status/v1"),
-        "phase": "terminated",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.map_or(0, |status| status.elapsed_ms),
-        "files_discovered": status.map_or(0, |status| status.files_discovered),
-        "files_scanned": status.map_or(0, |status| status.files_scanned),
-        "files_remaining": status.map_or(0, files_remaining),
-        "cards_found": status.map_or(0, |status| status.cards_found),
-        "last_path": status
-            .and_then(|status| status.last_path.as_ref())
-            .map(|path| repo_path_display(path)),
-        "completed": false,
-        "partial": true,
-        "stop_reason": RepoStopReason::Terminated.as_str(),
-        "cap": null,
-        // Per-file timings are not available in signal-interrupted states; the field
-        // is null rather than a partial list (truncation honesty).
-        "file_timings": serde_json::Value::Null,
-        // No output artifact was produced for a signal-interrupted scan.
-        "output_bytes": serde_json::Value::Null,
-        "error": format!("repo scan interrupted by {signal_name}"),
-        "signal": signal_name,
-        "partial_path": partial_path.map(|path| path.display().to_string()),
-        "operator": repo_status_operator_json("terminated", partial_path, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-fn write_scan_start_stub(
-    status_path: &Path,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<(), String> {
-    ensure_parent_dir(status_path)?;
-    let value = serde_json::json!({
-        "schema_version": "repo-scan-status/v1",
-        "phase": "discovering",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": 0u64,
-        "files_discovered": 0u64,
-        "files_scanned": 0u64,
-        "files_remaining": 0u64,
-        "cards_found": 0u64,
-        "last_path": serde_json::Value::Null,
-        "completed": false,
-        "partial": false,
-        "stop_reason": "none",
-        "cap": serde_json::Value::Null,
-        // Per-file timings are not available in the pre-discovery start stub.
-        "file_timings": serde_json::Value::Null,
-        // No output artifact has been produced yet at start-stub time.
-        "output_bytes": serde_json::Value::Null,
-        "error": serde_json::Value::Null,
-        "signal": serde_json::Value::Null,
-        "partial_path": serde_json::Value::Null,
-        "operator": repo_status_operator_json("in_progress", None, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status stub JSON failed: {err}"))?;
-    rendered.push('\n');
-    fs::write(status_path, rendered)
-        .map_err(|err| format!("write {} failed: {err}", status_path.display()))?;
-    Ok(())
-}
-
-fn repo_status_operator_json(
-    state: &'static str,
-    partial_path: Option<&Path>,
-    cap: Option<usize>,
-) -> serde_json::Value {
-    let partial_report_available = partial_path.is_some();
-    // Operational routing flag: true when a consumer (ub-review / agent / CI) can
-    // safely ingest the scan output without further disambiguation.  A complete scan
-    // and a max-cards capped scan both produce a usable report; in-progress, failed,
-    // and terminated states do not.  This is routing metadata only — it is not a
-    // memory-safety, UB-free, Miri-clean, site-execution, calibrated, or proof claim.
-    let downstream_consumable = matches!(state, "complete" | "capped");
-    // `partial_report_limitation` uses card-level wording for the capped arm
-    // (all files were scanned; only the card list is truncated to `--max-cards`)
-    // and file-level wording only for genuinely file-truncated paths.
-    let partial_report_limitation: String = match (state, partial_report_available) {
-        ("complete", _) => {
-            "No partial report is retained after a successful scan; use the final report for the recorded scan scope.".to_string()
-        }
-        ("capped", _) => {
-            // All files were scanned; the card list was truncated at the cap.
-            // This is not file-level truncation — no files were skipped.
-            match cap {
-                Some(n) => format!(
-                    "All files scanned; card list truncated to --max-cards (cap={n})."
-                ),
-                None => "All files scanned; card list truncated to --max-cards cap.".to_string(),
-            }
-        }
-        ("in_progress", _) => {
-            "No partial report is retained; the scan has not yet produced output.".to_string()
-        }
-        (_, true) => "Completed-file snapshot only; not complete repo posture.".to_string(),
-        _ => {
-            "No completed-file partial report was retained; the status sidecar is the durable incomplete-scan artifact.".to_string()
-        }
-    };
-    let next_action = match (state, partial_report_available) {
-        ("complete", _) => {
-            "Use the promoted final report for the recorded scan_scope; rerun with adjusted include/exclude filters if the scope is not the intended review lane."
-        }
-        ("capped", _) => {
-            "Inspect the capped report for completed-file findings, then narrow include/exclude filters or raise --max-cards to scan the remaining files; rerun with the same scan_scope to reproduce."
-        }
-        ("in_progress", _) => {
-            "Scan has not yet produced output; if this sidecar persists the process was likely killed before the scan started. Rerun with the same scan_scope to reproduce."
-        }
-        ("failed", true) => {
-            "Inspect partial_path for completed-file findings, then rerun repo with the recorded scan_scope after fixing the error, narrowing scope, or increasing timeout."
-        }
-        ("failed", false) => {
-            "Inspect error and scan_scope, then rerun repo after fixing the error, narrowing scope, or increasing timeout."
-        }
-        ("terminated", true) => {
-            "Inspect partial_path for completed-file findings, then rerun repo with the recorded scan_scope after restarting or narrowing the scan."
-        }
-        ("terminated", false) => {
-            "Inspect signal and scan_scope, then rerun repo with --out after restarting or narrowing the scan."
-        }
-        _ => "Inspect scan_scope and status fields, then rerun repo with the intended scope.",
-    };
-    let mut obj = serde_json::json!({
-        "state": state,
-        "downstream_consumable": downstream_consumable,
-        "partial_report_available": partial_report_available,
-        "partial_report_limitation": partial_report_limitation,
-        "next_action": next_action,
-        "claim_boundary": "Operational scan status only; partial reports are completed-file snapshots and are not complete repo posture, witness execution, proof, UB-free status, Miri-clean status, site-execution proof, or policy gating.",
-    });
-    if let Some(cap_value) = cap {
-        obj["cap"] = serde_json::json!(cap_value);
-    }
-    obj
-}
-
-fn repo_scan_scope_json(scan_scope: &RepoScanScopeMetadata) -> serde_json::Value {
-    serde_json::json!({
-        "root": scan_scope.root.display().to_string(),
-        "include": &scan_scope.include,
-        "exclude": &scan_scope.exclude,
-        "respect_gitignore": scan_scope.respect_gitignore,
-        "large_repo_ignores": scan_scope.large_repo_ignores,
-        "max_files": scan_scope.max_files,
-    })
-}
-
-fn files_remaining(status: &RepoScanStatus) -> usize {
-    status.files_discovered.saturating_sub(status.files_scanned)
-}
-
-fn format_repo_progress(status: &RepoScanStatus) -> String {
-    let last_path = status
-        .last_path
-        .as_ref()
-        .map(|path| repo_path_display(path))
-        .unwrap_or_else(|| "-".to_string());
-    format!(
-        "unsafe-review repo: phase={} elapsed_ms={} files_discovered={} files_scanned={} files_remaining={} cards_found={} last_path={} completed={}",
-        status.phase.as_str(),
-        status.elapsed_ms,
-        status.files_discovered,
-        status.files_scanned,
-        files_remaining(status),
-        status.cards_found,
-        last_path,
-        status.completed,
-    )
-}
-
-fn repo_status_path(out: &Path) -> PathBuf {
-    out_with_suffix(out, ".status.json")
-}
-
-fn repo_partial_path(out: &Path) -> PathBuf {
-    out_with_suffix(out, ".partial")
-}
-
-/// Every filesystem output a `repo --out <report>` run owns, so argument
-/// parsing can reject a `--latency-out` destination that would overwrite
-/// one of them: the report itself, its status sidecar and partial file,
-/// and the gate manifest written beside the report.
-pub(crate) fn repo_protected_outputs(report: &Path) -> Vec<(&'static str, PathBuf)> {
-    let gate_manifest = report
-        .parent()
-        .map(|dir| dir.join(GATE_MANIFEST_ARTIFACT))
-        .unwrap_or_else(|| PathBuf::from(GATE_MANIFEST_ARTIFACT));
-    vec![
-        ("--out", report.to_path_buf()),
-        ("status sidecar", repo_status_path(report)),
-        ("partial report", repo_partial_path(report)),
-        ("gate manifest", gate_manifest),
-    ]
-}
-
-fn out_with_suffix(out: &Path, suffix: &str) -> PathBuf {
-    if let Some(file_name) = out.file_name() {
-        let mut suffixed_file_name = file_name.to_os_string();
-        suffixed_file_name.push(suffix);
-        out.with_file_name(suffixed_file_name)
-    } else {
-        PathBuf::from(format!("{}{}", out.display(), suffix))
-    }
-}
-
-/// Write the final repo report via write-then-rename, returning the number of
-/// bytes written.  The byte count is the disk footprint of this run's output
-/// artifact — diagnostic only, not a coverage or safety claim.
-fn write_repo_report(path: &Path, partial_path: &Path, rendered: String) -> Result<u64, String> {
-    ensure_parent_dir(partial_path)?;
-    let byte_count = rendered.len() as u64;
-    fs::write(partial_path, rendered).map_err(|err| {
-        format!(
-            "write partial repo report {} failed: {err}",
-            partial_path.display()
-        )
-    })?;
-    fs::rename(partial_path, path).map_err(|err| {
-        format!(
-            "rename partial repo report {} to {} failed: {err}",
-            partial_path.display(),
-            path.display()
-        )
-    })?;
-    Ok(byte_count)
-}
-
-fn repo_incomplete_error(
-    reporter: &mut RepoStatusReporter,
-    error: &str,
-    partial_path: Option<&Path>,
-) -> String {
-    let mut message = error.to_string();
-    let mut retained_partial = partial_path
-        .filter(|path| path.exists())
-        .map(Path::to_path_buf);
-    if retained_partial.is_none() {
-        match reporter.write_partial_report() {
-            Ok(partial) => retained_partial = partial,
-            Err(partial_err) => {
-                message.push_str(&format!(
-                    "; failed to write partial repo report: {partial_err}"
-                ));
-            }
-        }
-    }
-    match reporter.record_incomplete(error, retained_partial.as_deref()) {
-        Ok(Some(status_path)) => {
-            message.push_str(&format!(
-                "; incomplete repo status written to {}",
-                status_path.display()
-            ));
-        }
-        Ok(None) => {}
-        Err(status_err) => {
-            message.push_str(&format!(
-                "; failed to update incomplete repo status: {status_err}"
-            ));
-        }
-    }
-    if let Some(partial_path) = retained_partial {
-        message.push_str(&format!(
-            "; partial repo report kept at {}",
-            partial_path.display()
-        ));
-    }
-    message
-}
-
-#[cfg(debug_assertions)]
-fn touch_repo_interrupt_ready_file() {
-    // Lets kill-based e2e tests wait for the pause instead of guessing with a
-    // fixed sleep: the test polls for this file, then delivers the signal
-    // while the child is deterministically parked.
-    if let Ok(path) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE") {
-        let _ = std::fs::write(path, "paused\n");
-    }
-}
-
-#[cfg(debug_assertions)]
-fn maybe_pause_for_repo_interrupt_test() {
-    let Ok(raw) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS") else {
-        return;
-    };
-    let Ok(ms) = raw.parse::<u64>() else {
-        return;
-    };
-    touch_repo_interrupt_ready_file();
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-#[cfg(not(debug_assertions))]
-fn maybe_pause_for_repo_interrupt_test() {}
-
-#[cfg(debug_assertions)]
-fn maybe_pause_for_repo_interrupt_after_scan(status: &RepoScanStatus) {
-    let Ok(raw_threshold) =
-        std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED")
-    else {
-        return;
-    };
-    let Ok(threshold) = raw_threshold.parse::<usize>() else {
-        return;
-    };
-    if status.phase != RepoScanPhase::Scanning
-        || status.completed
-        || status.files_scanned < threshold
-    {
-        return;
-    }
-    let ms = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCAN_MS")
-        .or_else(|_| std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS"))
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .unwrap_or(5_000);
-    touch_repo_interrupt_ready_file();
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-#[cfg(not(debug_assertions))]
-fn maybe_pause_for_repo_interrupt_after_scan(_status: &RepoScanStatus) {}
-
-#[cfg(debug_assertions)]
-fn maybe_exit_for_repo_stub_test() {
-    if std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_STUB_TEST_EXIT").is_ok() {
-        std::process::exit(3);
-    }
-}
-
-#[cfg(not(debug_assertions))]
-fn maybe_exit_for_repo_stub_test() {}
 
 /// Detect the git repository root that contains `start_dir`.
 ///
@@ -2054,7 +840,7 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
     // performance guarantee.
     let mut output_bytes: u64 = 0;
     for (name, rendered) in &rendered_artifacts {
-        output_bytes += write_artifact(&options.out_dir.join(name), rendered.clone())?;
+        output_bytes += write_artifact(&options.out_dir.join(name), rendered)?;
     }
     // Build scan_cost for the telemetry injection.  elapsed_ms is measured here
     // (after all other artifacts are written); output_bytes at this point is the
@@ -2073,13 +859,10 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
     clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
     let options_digest =
         crate::latency::digest_check_options("advisory", check.max_cards, "bundle", false);
-    let outcome = crate::latency::LatencyOutcome {
-        policy: crate::latency::PolicyOutcome::NotEvaluated,
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
+    let outcome = crate::latency::LatencyOutcome::from_output(
+        &output,
+        crate::latency::PolicyOutcome::NotEvaluated,
+    );
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: latency_out.as_deref(),
         command: "first-pr",
@@ -2170,18 +953,19 @@ fn enforce_policy(output: &unsafe_review_core::AnalyzeOutput) -> Result<(), crat
 /// The byte count contributes to the run's total output footprint telemetry —
 /// diagnostic only, not a coverage claim, proof, UB-free, Miri-clean,
 /// site-execution, or performance guarantee.
-fn write_artifact(path: &Path, rendered: String) -> Result<u64, String> {
-    ensure_parent_dir(path)
-        .map_err(|err| artifact_write_failure("prepare", path, std::io::Error::other(err)))?;
-    let byte_count = rendered.len() as u64;
-    fs::write(path, rendered).map_err(|err| artifact_write_failure("write", path, err))?;
-    Ok(byte_count)
+fn write_artifact(path: &Path, rendered: impl AsRef<str>) -> Result<u64, String> {
+    let text = rendered.as_ref();
+    output_file::replace(path, text).map_err(|message| artifact_recovery(path, message))?;
+    Ok(text.len() as u64)
 }
 
 fn artifact_write_failure(action: &str, path: &Path, err: impl std::fmt::Display) -> String {
+    artifact_recovery(path, format!("{action} {} failed: {err}", path.display()))
+}
+
+fn artifact_recovery(path: &Path, message: String) -> String {
     format!(
-        "{action} {} failed: {err}\nRecovery:\n  unsafe-review doctor --root .\n  choose a writable output directory or parent for {}",
-        path.display(),
+        "{message}\nRecovery:\n  unsafe-review doctor --root .\n  choose a writable output directory or parent for {}",
         path.display()
     )
 }
@@ -2444,16 +1228,6 @@ fn resolve_diff_path(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {} failed: {err}", parent.display()))?;
-    }
-    Ok(())
-}
-
 fn render_with_format(
     output: &unsafe_review_core::AnalyzeOutput,
     format: &Format,
@@ -2592,10 +1366,7 @@ fn artifact_dir_writable(root: &Path) -> bool {
     if fs::create_dir_all(&artifact_dir).is_err() {
         return false;
     }
-    let probe = artifact_dir.join(format!(".doctor-write-check-{}", std::process::id()));
-    let wrote = fs::write(&probe, b"ok")
-        .and_then(|_| fs::remove_file(&probe))
-        .is_ok();
+    let wrote = output_file::probe_directory(&artifact_dir).is_ok();
     if !artifact_existed {
         let _ = fs::remove_dir(&artifact_dir);
     }
@@ -2660,9 +1431,9 @@ fn badges(root: &Path, out: &Path) -> Result<(), String> {
         max_cards: None,
     })?;
     let (main, plus) = render_badge_jsons(&output);
-    fs::write(out.join("unsafe-review.json"), main)
+    output_file::replace(&out.join("unsafe-review.json"), &main)
         .map_err(|err| format!("write badge failed: {err}"))?;
-    fs::write(out.join("unsafe-review-plus.json"), plus)
+    output_file::replace(&out.join("unsafe-review-plus.json"), &plus)
         .map_err(|err| format!("write badge failed: {err}"))?;
     println!("wrote:");
     println!("  {}", out.join("unsafe-review.json").display());
@@ -2743,8 +1514,7 @@ fn candidate_new(options: CandidateNewOptions) -> Result<(), String> {
     let candidate = new_manual_candidate_skeleton(&options.class, &options.id)?;
     let rendered = candidate.to_pretty_json()?;
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered).map_err(|err| {
+        output_file::replace(&out, &rendered).map_err(|err| {
             format!(
                 "write manual candidate skeleton {} failed: {err}",
                 out.display()
@@ -2805,8 +1575,7 @@ fn candidate_import(options: CandidateImportOptions) -> Result<(), String> {
     let candidate = read_manual_candidate(&options.input)?;
     let rendered = candidate.to_pretty_json()?;
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered)
+        output_file::replace(&out, &rendered)
             .map_err(|err| format!("write manual candidate {} failed: {err}", out.display()))?;
         println!("wrote manual candidate: {}", out.display());
         println!("id: {}", candidate.id);
@@ -3178,8 +1947,7 @@ fn candidate_witness_plan(options: CandidateWitnessPlanOptions) -> Result<(), St
         .ok_or_else(|| format!("manual candidate `{}` not found", options.id))?;
     let rendered = render_manual_candidate_witness_plan(&candidate);
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered).map_err(|err| {
+        output_file::replace(&out, &rendered).map_err(|err| {
             format!(
                 "write manual candidate witness plan {} failed: {err}",
                 out.display()
@@ -3222,9 +1990,7 @@ fn receipt_template(options: ReceiptTemplateOptions) -> Result<(), String> {
     receipt.validate()?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3266,9 +2032,7 @@ fn receipt_audit(options: CheckOptions) -> Result<(), String> {
         _ => return Err("receipt audit only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| writeln!(out, "{rendered}"))?;
     }
@@ -3287,9 +2051,7 @@ fn outcome(options: OutcomeOptions) -> Result<(), String> {
         _ => return Err("outcome only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| writeln!(out, "{rendered}"))?;
     }
@@ -3322,9 +2084,7 @@ fn policy_report(options: CheckOptions) -> Result<(), String> {
         _ => return Err("policy report only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| writeln!(out, "{rendered}"))?;
     }
@@ -3347,9 +2107,7 @@ fn receipt_import_miri(options: SavedOutputReceiptOptions) -> Result<(), String>
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3372,9 +2130,7 @@ fn receipt_import_careful(options: SavedOutputReceiptOptions) -> Result<(), Stri
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3401,9 +2157,7 @@ fn receipt_import_sanitizer(options: SavedOutputReceiptOptions) -> Result<(), St
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3429,9 +2183,7 @@ fn receipt_import_concurrency(options: SavedOutputReceiptOptions) -> Result<(), 
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3457,9 +2209,7 @@ fn receipt_import_proof(options: SavedOutputReceiptOptions) -> Result<(), String
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         write_report(|out| write!(out, "{rendered}"))?;
     }
@@ -3799,7 +2549,7 @@ Options:
 - --short          human output only: one risk-ranked line per card (highest risk first)
 - --policy <name>  advisory (default, exit 0) or no-new-debt (exit 1 for new/worsened gaps)
 - --out <file>     write rendered output to a file instead of stdout
-- --max-cards <N>  stop collecting after N cards
+- --max-cards <N>  select at most N cards after scanning
 - --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)
 - --aperture       append the per-analysis aperture manifest (human/json only)
 - --impact         append the same-owner impact inventory (human/json only)
@@ -3841,7 +2591,7 @@ Options:
 - --head-sha <sha> exact 40-hex expected HEAD SHA; validates the checkout before analysis
 - --diff <file|-> read diff from a file or stdin instead of --base
 - --out-dir <dir> directory for all artifacts (default: target/unsafe-review)
-- --max-cards <N> stop collecting after N cards
+- --max-cards <N> select at most N cards after scanning
 - --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)
 
 Examples:
@@ -4105,7 +2855,7 @@ Options:
 - --diff <file>   read diff from a file
 - --format <name> json (default) or markdown
 - --out <file>    write rendered output to a file instead of stdout
-- --max-cards <N> stop collecting after N cards
+- --max-cards <N> select at most N cards after scanning
 
 Examples:
   unsafe-review policy report --base origin/main
@@ -4277,57 +3027,6 @@ unsafe-review does not run witnesses, post comments, edit source, or block by de
     })
 }
 
-fn print_repo_help() -> Result<(), String> {
-    write_report(|out| {
-        writeln!(out, "unsafe-review repo: advisory unsafe contract review for a whole Rust repo
-
-Usage:
-  unsafe-review repo [--root .] [--include glob] [--exclude glob] [--list-files|--dry-run] [--progress] [--timeout-seconds N] [--respect-gitignore|--no-respect-gitignore] [--large-repo-ignores|--no-large-repo-ignores] [--max-files N] [--format human|json|markdown|pr-summary|github-summary|sarif|comment-plan|lsp|witness-plan] [--short] [--policy advisory|no-new-debt] [--out file] [--max-cards N] [--latency-out file]
-
-What repo scans today:
-- Discovers *.rs files under --root, defaulting to the current directory.
-- Discovery respects gitignore files by default and skips .git, .github, .unsafe-review*, target, node_modules, vendor, build, dist, and generated directories.
-- Discovery also skips large-repo directories (node_modules, vendor, build, dist, generated) by default; use --no-large-repo-ignores to include them.
-- Repo mode scans the selected Rust files; --base and --diff are accepted by the shared parser but do not make repo a diff-only scan.
-- Use check or first-pr when you want changed-file review from --base or --diff.
-
-Options:
-- --root <dir> chooses the repository or subdirectory to scan.
-- --include <glob> adds a root-relative Rust file include filter.
-- --exclude <glob> removes root-relative Rust files from the selection.
-- --respect-gitignore is the default; --no-respect-gitignore includes ignored Rust files.
-- --large-repo-ignores is the default; --no-large-repo-ignores disables the large-repo directory skip set.
-- --list-files prints selected Rust files and exits without analysis; --dry-run is an alias.
-- With --list-files, --format supports human, json, or markdown output.
-- --progress prints scan-status heartbeats to stderr during analysis.
-- --timeout-seconds <N> stops analysis after roughly N seconds at repo event boundaries.
-- --max-files <N> truncates the selected file list before analysis.
-- --format <name> chooses human, json, markdown, pr-summary, github-summary, sarif, comment-plan, lsp, or witness-plan output.
-- --short renders one risk-ranked line per card (highest risk first); human output only.
-- --policy advisory is the default; --policy no-new-debt exits 1 for new or worsened coverage gaps.
-- --out <file> writes the rendered report to a file instead of stdout.
-- --max-cards <N> stops after N cards are collected; it does not limit discovery.
-- --latency-out <file> writes a machine-readable phase-latency receipt (diagnostic only).
-
-Large-repo guidance:
-- Prefer scoped roots or include/exclude filters such as --include 'src/**/*.rs' and --exclude '**/generated/**'.
-- Use --list-files or --dry-run before a large scan to confirm the selected Rust files.
-- Use --timeout-seconds with --out on long scans to keep an incomplete status sidecar and any completed-file partial report.
-
-Output and cancellation:
-- --out renders to <out>.partial, then renames it to <out> only after a successful render.
-- <out>.status.json records scan scope, phase, elapsed time, discovered/scanned/remaining files, cards found, last path, completion, normal errors, Unix interruption signals, and operator next-step diagnostics.
-- On normal errors, incomplete status is kept; if a rendered partial report exists, it is left at <out>.partial.
-- On Unix SIGTERM/SIGINT, repo records phase=terminated and the signal in <out>.status.json when --out is set; after completed files it also keeps the latest partial report at <out>.partial.
-- Without --out, Unix SIGTERM/SIGINT prints an interruption diagnostic to stderr.
-
-{EXIT_CODE_FOOTER}
-Trust boundary:
-- ReviewCards are advisory static findings: {FIRST_RUN_TRUST_BOUNDARY}
-- unsafe-review does not execute witnesses, post comments, edit source, or enforce blocking policy by default.")
-    })
-}
-
 fn print_candidate_help() -> Result<(), String> {
     write_report(|out| {
         writeln!(out, "unsafe-review candidate: import and project manual advisory candidates
@@ -4374,22 +3073,15 @@ Trust boundary:
 #[cfg(test)]
 mod tests {
     use super::{
-        RepoScanScopeMetadata, check_unresolved_diff_scope, ensure_readable_diff,
-        ensure_review_root, git_ref_error, render_repo_scan_incomplete_status,
-        render_repo_scan_status, repo_status_operator_json, resolve_diff_path, review_root_error,
-        shell_path_arg, writable_status, yes_no,
+        check_unresolved_diff_scope, ensure_readable_diff, ensure_review_root, git_ref_error,
+        resolve_diff_path, review_root_error, shell_path_arg, writable_status, yes_no,
     };
     use std::collections::BTreeMap;
     use std::io;
     use std::path::{Path, PathBuf};
     use unsafe_review_core::{
-        AnalysisIdentity, AnalysisMode, AnalyzeOutput, DiscoveryOptions, PerFileScanStats,
-        PolicyMode, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope, api::Summary,
+        AnalysisIdentity, AnalysisMode, AnalyzeOutput, PolicyMode, Scope, api::Summary,
     };
-
-    fn test_scan_scope() -> RepoScanScopeMetadata {
-        RepoScanScopeMetadata::new(Path::new("/tmp/repo"), &DiscoveryOptions::repo_defaults())
-    }
 
     #[test]
     fn ensure_review_root_accepts_a_directory() -> Result<(), String> {
@@ -4653,52 +3345,6 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_status_labels_timeout_distinctly_from_error() -> Result<(), String> {
-        let scope = test_scan_scope();
-
-        // The shared record_incomplete path serves timeout AND non-timeout
-        // (analysis/write) errors. The stop_reason must be accurate for each.
-        let timeout_json = render_repo_scan_incomplete_status(
-            None,
-            "repo scan timed out after 1s",
-            None,
-            &scope,
-            RepoStopReason::Timeout,
-        )?;
-        let timeout: serde_json::Value = serde_json::from_str(&timeout_json)
-            .map_err(|err| format!("parse timeout status failed: {err}"))?;
-        assert_eq!(timeout["phase"], "failed");
-        assert_eq!(timeout["partial"], true);
-        assert_eq!(timeout["stop_reason"], "timeout");
-        assert_eq!(
-            timeout["operator"]["downstream_consumable"], false,
-            "a timed-out scan is not downstream-consumable"
-        );
-
-        let error_json = render_repo_scan_incomplete_status(
-            None,
-            "rename partial repo report failed: is a directory",
-            None,
-            &scope,
-            RepoStopReason::Error,
-        )?;
-        let error: serde_json::Value = serde_json::from_str(&error_json)
-            .map_err(|err| format!("parse error status failed: {err}"))?;
-        assert_eq!(error["phase"], "failed");
-        assert_eq!(error["partial"], true);
-        assert_eq!(
-            error["stop_reason"], "error",
-            "a non-timeout incomplete scan must not be mislabeled as a timeout"
-        );
-        assert_eq!(
-            error["operator"]["downstream_consumable"], false,
-            "a failed scan is not downstream-consumable"
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn resolve_diff_path_joins_relative_path_to_root() {
         let root = Path::new("/workspace/project");
         let diff = Path::new("fixtures/example.diff");
@@ -4722,122 +3368,30 @@ mod tests {
     }
 
     #[test]
+    fn doctor_probe_preserves_existing_files() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("unsafe-review-doctor-{pid}"));
+        fs::create_dir(&root)?;
+        let dir = root.join("target/unsafe-review");
+        fs::create_dir_all(&dir)?;
+        let stale = dir.join(format!(".doctor-write-check-{pid}"));
+        let reserved = dir.join(format!(".unsafe-review-{pid}-0.tmp"));
+        fs::write(&stale, "existing")?;
+        fs::write(&reserved, "reserved")?;
+        assert!(super::artifact_dir_writable(&root));
+        assert_eq!(fs::read_to_string(stale)?, "existing");
+        assert_eq!(fs::read_to_string(reserved)?, "reserved");
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn yes_no_and_writable_status_report_expected_labels() {
         assert_eq!(yes_no(true), "yes");
         assert_eq!(yes_no(false), "no");
         assert_eq!(writable_status(true), "writable");
         assert_eq!(writable_status(false), "not writable");
-    }
-
-    /// Bug A regression: `repo_status_operator_json` for the "capped" state must
-    /// use card-level wording (all files scanned, card list truncated) rather than
-    /// file-level truncation wording.  The cap value must appear in the limitation.
-    #[test]
-    fn capped_operator_json_uses_card_level_wording() {
-        let op = repo_status_operator_json("capped", None, Some(3));
-        let limitation = op["partial_report_limitation"].as_str().unwrap_or("");
-        assert!(
-            limitation.contains("All files scanned"),
-            "capped limitation must say all files were scanned (not file-level truncation): {limitation}"
-        );
-        assert!(
-            limitation.contains("card list truncated"),
-            "capped limitation must say card list was truncated: {limitation}"
-        );
-        assert!(
-            limitation.contains("cap=3") || limitation.contains("3"),
-            "capped limitation must include the cap value: {limitation}"
-        );
-        assert!(
-            !limitation.contains("Completed-file snapshot only"),
-            "capped limitation must not use file-level snapshot wording: {limitation}"
-        );
-        // downstream_consumable must remain true for capped scans.
-        assert_eq!(
-            op["downstream_consumable"], true,
-            "capped scan must remain downstream-consumable"
-        );
-    }
-
-    /// Bug A regression: a capped-success status (stop_reason=MaxCards) must not be
-    /// treated as a timeout by `render_repo_scan_status`, even if the timeout clock
-    /// has elapsed.  This covers the `timed_out()` guard on the MaxCards terminal state.
-    ///
-    /// We verify via the rendered JSON that a MaxCards status produces
-    /// state="capped" (not "failed") and stop_reason="max_cards" (not "timeout").
-    #[test]
-    fn capped_status_json_is_not_labelled_as_timeout() -> Result<(), String> {
-        let scope = test_scan_scope();
-        let status = RepoScanStatus {
-            schema_version: "repo-scan-status/v1".to_string(),
-            phase: RepoScanPhase::Complete,
-            elapsed_ms: 5000,
-            files_discovered: 10,
-            files_scanned: 5,
-            cards_found: 1,
-            last_path: None,
-            completed: false,
-            partial: true,
-            stop_reason: RepoStopReason::MaxCards,
-            cap: Some(1),
-            file_timings: None,
-            output_bytes: None,
-        };
-        let rendered = render_repo_scan_status(&status, &scope)?;
-        let value: serde_json::Value = serde_json::from_str(&rendered)
-            .map_err(|err| format!("parse capped status failed: {err}"))?;
-        assert_eq!(
-            value["stop_reason"], "max_cards",
-            "capped status must carry stop_reason=max_cards, not timeout"
-        );
-        assert_eq!(
-            value["operator"]["state"], "capped",
-            "capped status operator state must be 'capped', not 'failed'"
-        );
-        assert_eq!(
-            value["operator"]["downstream_consumable"], true,
-            "capped scan must be downstream-consumable"
-        );
-        let limitation = value["operator"]["partial_report_limitation"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            limitation.contains("All files scanned"),
-            "capped limitation must use card-level wording: {limitation}"
-        );
-        Ok(())
-    }
-
-    /// Verify that `render_repo_scan_status` on a capped status with cap=N embeds
-    /// the actual cap value in the operator limitation string.
-    #[test]
-    fn capped_operator_limitation_embeds_cap_value() -> Result<(), String> {
-        let scope = test_scan_scope();
-        let status = RepoScanStatus {
-            schema_version: "repo-scan-status/v1".to_string(),
-            phase: RepoScanPhase::Complete,
-            elapsed_ms: 100,
-            files_discovered: 4,
-            files_scanned: 4,
-            cards_found: 7,
-            last_path: None,
-            completed: false,
-            partial: true,
-            stop_reason: RepoStopReason::MaxCards,
-            cap: Some(7),
-            file_timings: Some(Vec::<PerFileScanStats>::new()),
-            output_bytes: None,
-        };
-        let rendered = render_repo_scan_status(&status, &scope)?;
-        let value: serde_json::Value = serde_json::from_str(&rendered)
-            .map_err(|err| format!("parse capped status failed: {err}"))?;
-        let limitation = value["operator"]["partial_report_limitation"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            limitation.contains("cap=7") || limitation.contains("7"),
-            "limitation must embed the cap value 7: {limitation}"
-        );
-        Ok(())
     }
 }

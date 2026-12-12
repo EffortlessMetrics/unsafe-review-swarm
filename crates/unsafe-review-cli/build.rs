@@ -12,80 +12,67 @@
 //! rather than assumed at `<workspace>/.git`, so linked worktrees (whose
 //! git dir lives under the main checkout) rebuild when their HEAD moves.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn watch(path: &Path) {
+    println!("cargo:rerun-if-changed={}", path.display());
+}
+
+fn watch_head(git_dir: &Path, common_dir: &Path) {
+    let head_path = git_dir.join("HEAD");
+    watch(&head_path);
+    let Ok(head) = std::fs::read_to_string(head_path) else {
+        return;
+    };
+    let Some(branch) = head.trim().strip_prefix("ref: refs/heads/") else {
+        return; // Detached HEAD stores the commit directly.
+    };
+    let loose = common_dir.join("refs/heads").join(branch);
+    if loose.is_file() {
+        watch(&loose);
+    } else {
+        // A commit on a packed branch creates a new loose ref without
+        // changing either HEAD or packed-refs. Watch for its creation too.
+        let packed = common_dir.join("packed-refs");
+        if packed.is_file() {
+            watch(&packed);
+        }
+        if let Some(parent) = loose.ancestors().find(|path| path.is_dir()) {
+            watch(parent);
+        }
+    }
+}
+
+fn checkout_commit(manifest_dir: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args([
+            "rev-parse",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "HEAD",
+        ])
+        .current_dir(manifest_dir)
+        .output()
+        .ok()?;
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    let mut lines = stdout.lines();
+    let git_dir = PathBuf::from(lines.next()?);
+    // Git can return a relative common directory in a regular checkout
+    // and an absolute one in a linked worktree.
+    let common_dir = manifest_dir.join(lines.next()?).canonicalize().ok()?;
+    watch_head(&git_dir, &common_dir);
+    let sha = lines.next()?;
+    (output.status.success()
+        && matches!(sha.len(), 40 | 64)
+        && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| sha.to_owned())
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let git_dir = Command::new("git")
-        .arg("rev-parse")
-        .arg("--absolute-git-dir")
-        .current_dir(&manifest_dir)
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir());
-    let git_common = Command::new("git")
-        .arg("rev-parse")
-        .arg("--absolute-git-common-dir")
-        .current_dir(&manifest_dir)
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .or_else(|| {
-            // Older git has no --absolute-git-common-dir: a linked worktree
-            // git dir ends in worktrees/<name>, two levels below the
-            // common .git.
-            git_dir.as_ref().and_then(|dir| {
-                let worktrees = dir.parent()?;
-                if worktrees.file_name()?.to_string_lossy() != "worktrees" {
-                    return None;
-                }
-                let common = worktrees.parent()?.to_path_buf();
-                common.is_dir().then_some(common)
-            })
-        });
-    // Rebuild when the commit identity can move. The worktree HEAD file only
-    // names the branch (its mtime survives commits), so track the branch ref
-    // itself: the loose ref file, or packed-refs when refs are packed. A
-    // detached HEAD names the commit directly, so its file suffices.
-    if let Some(dir) = &git_dir {
-        let head_path = dir.join("HEAD");
-        println!("cargo:rerun-if-changed={}", head_path.display());
-        let head_content = std::fs::read_to_string(&head_path).unwrap_or_default();
-        if let Some(branch) = head_content.trim().strip_prefix("ref: refs/heads/")
-            && let Some(common) = &git_common
-        {
-            let loose = common.join("refs/heads").join(branch);
-            if loose.is_file() {
-                println!("cargo:rerun-if-changed={}", loose.display());
-            }
-            let packed = common.join("packed-refs");
-            if packed.is_file() {
-                println!("cargo:rerun-if-changed={}", packed.display());
-            }
-        }
-    }
-    let commit = git_dir
-        .as_ref()
-        .and_then(|dir| {
-            Command::new("git")
-                .arg("--git-dir")
-                .arg(dir)
-                .arg("rev-parse")
-                .arg("HEAD")
-                .output()
-                .ok()
-        })
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|sha| sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or_else(|| "unknown".to_string());
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let commit = checkout_commit(Path::new(&manifest_dir)).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=UNSAFE_REVIEW_BUILD_COMMIT={commit}");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let version = Command::new(&rustc)

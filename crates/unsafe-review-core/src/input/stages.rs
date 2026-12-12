@@ -268,6 +268,14 @@ pub fn assemble_stage_inventory(
         ));
     }
 
+    if summary.scan_limitations.partial() {
+        changed_facts.push(required(
+            "complete_subject_scan",
+            FactState::Unknown,
+            summary.scan_limitations.notice(),
+        ));
+    }
+
     // AffectedSubjectsAnalyzed: supported #2319 relations, or the exact
     // reason they are absent on this run.
     let affected_facts = match impact {
@@ -319,7 +327,7 @@ pub fn assemble_stage_inventory(
 
     // CompleteForDeclaredScope: the run is complete for its declared scope
     // only when nothing required was capped, unresolved, or rejected.
-    let scope_complete = !summary.scan_capped && unresolved == 0 && rejected == 0;
+    let scope_complete = output.complete_for_declared_scope();
     let completion_facts = vec![required(
         "declared_scope_completion",
         if scope_complete {
@@ -330,8 +338,7 @@ pub fn assemble_stage_inventory(
         Some(if scope_complete {
             "required changed/affected analysis completed for the declared scope".to_string()
         } else {
-            "capped, unresolved, or rejected scope keeps this run partial; see stage details"
-                .to_string()
+            "Some requested subjects could not be fully analyzed. See stage details.".to_string()
         }),
     )];
 

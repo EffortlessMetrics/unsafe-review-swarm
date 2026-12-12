@@ -1,18 +1,132 @@
 use crate::analysis::scanner;
 use crate::domain::{CardId, HazardKind, OperationFamily, UnsafeSiteKind};
+use crate::policy::PolicyState;
 use crate::util::{slug, stable_hash_hex};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 
-pub(super) fn card_id(
+/// A counted identity can be shared by distinct paths (src/lib.rs and
+/// src-lib.rs). A previously recorded counter belongs to the exact source
+/// that created it, even if discovery order changes or a file is filtered.
+#[derive(Default)]
+pub(super) struct IdentityCounts {
+    next: BTreeMap<String, usize>,
+    deferred: BTreeMap<PathBuf, BTreeMap<String, VecDeque<CardId>>>,
+    ambiguous: BTreeSet<String>,
+}
+
+impl IdentityCounts {
+    pub(super) fn new(ambiguous: BTreeSet<String>) -> Self {
+        Self {
+            ambiguous,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn card_id(
+        &mut self,
+        package: &str,
+        scanned: &scanner::ScannedSite,
+        hazards: &[HazardKind],
+        policy: &PolicyState,
+    ) -> CardId {
+        let base = card_identity_base(package, scanned, hazards);
+        let file = &scanned.site.location.file;
+        if let Some(id) = self
+            .deferred
+            .get_mut(file)
+            .and_then(|by_base| by_base.get_mut(&base))
+            .and_then(VecDeque::pop_front)
+        {
+            return id;
+        }
+
+        let next = self.next.entry(base.clone()).or_default();
+        loop {
+            *next += 1;
+            let id = CardId(format!("{base}-c{}", *next));
+            match policy.binding_for(&id.0) {
+                Some(binding) if binding.package != package => continue,
+                Some(binding) if binding.file != *file => {
+                    self.deferred
+                        .entry(binding.file.clone())
+                        .or_default()
+                        .entry(base.clone())
+                        .or_default()
+                        .push_back(id);
+                }
+                None if !self.ambiguous.is_empty()
+                    && (policy.is_baseline_known(&id) || policy.is_suppressed(&id))
+                    && self.ambiguous.contains(&file_slug(file)) =>
+                {
+                    continue;
+                }
+                _ => return id,
+            }
+        }
+    }
+}
+
+/// A legacy entry has no original filename. Discover ambiguous slugs before
+/// filters and limits, only when a ledger actually needs this fallback.
+#[derive(Default)]
+pub(super) struct PathSlugs {
+    seen: BTreeSet<String>,
+    duplicates: BTreeSet<String>,
+}
+
+impl PathSlugs {
+    pub(super) fn observe(&mut self, path: &Path) {
+        let key = file_slug(path);
+        if !self.seen.insert(key.clone()) {
+            self.duplicates.insert(key);
+        }
+    }
+
+    pub(super) fn ambiguous(self, policy: &PolicyState, package: &str) -> BTreeSet<String> {
+        let prefix = format!("UR-{}-", slug(package));
+        self.duplicates
+            .into_iter()
+            .filter(|file| policy.has_unbound_prefix(&format!("{prefix}{file}-")))
+            .collect()
+    }
+}
+
+/// Keep legacy line identities separate from counted card IDs. Disjoint
+/// operations cannot inherit an ambiguous baseline or witness, and the
+/// disappearance of their old grouping is not evidence of a fix.
+pub(super) fn record_splits(
     package: &str,
-    scanned: &scanner::ScannedSite,
-    hazards: &[HazardKind],
-    identity_counts: &mut BTreeMap<String, usize>,
-) -> CardId {
-    let base = card_identity_base(package, scanned, hazards);
-    let next = identity_counts.entry(base.clone()).or_insert(0);
-    *next += 1;
-    CardId(format!("{base}-c{}", *next))
+    fallbacks: &[scanner::ScannedSite],
+    sites: &[scanner::ScannedSite],
+    groups: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if fallbacks.is_empty() {
+        return;
+    }
+    let subject = |site: &scanner::ScannedSite| {
+        let hazards = crate::analysis::obligations::hazards_for(&site.operation.family);
+        card_identity_base(package, site, &hazards)
+    };
+    let key = |site: &scanner::ScannedSite| {
+        (
+            site.site.location.line,
+            site.site.kind.as_str(),
+            site.operation.family.as_str(),
+        )
+    };
+    let by_line = fallbacks
+        .iter()
+        .map(|site| (key(site), subject(site)))
+        .collect::<BTreeMap<_, _>>();
+    for site in sites {
+        if let Some(legacy) = by_line.get(&key(site)) {
+            let precise = subject(site);
+            if precise != *legacy {
+                groups.entry(legacy.clone()).or_default().insert(precise);
+            }
+        }
+    }
 }
 
 fn card_identity_base(
@@ -20,12 +134,7 @@ fn card_identity_base(
     scanned: &scanner::ScannedSite,
     hazards: &[HazardKind],
 ) -> String {
-    let file = scanned
-        .site
-        .location
-        .file
-        .to_string_lossy()
-        .replace(['/', '\\'], "_");
+    let file = file_slug(&scanned.site.location.file);
     let owner = scanned
         .site
         .owner
@@ -37,7 +146,7 @@ fn card_identity_base(
     format!(
         "UR-{}-{}-{}-{}-{}-{}-{}-{}",
         slug(package),
-        slug(&file),
+        file,
         slug(&owner),
         scanned.site.kind.as_str(),
         scanned.operation.family.as_str(),
@@ -45,6 +154,49 @@ fn card_identity_base(
         &snippet_hash[..12],
         hazard
     )
+}
+
+fn file_slug(file: &Path) -> String {
+    slug(&file.to_string_lossy())
+}
+
+/// Legacy baseline entries only carry the ID. Its package, file and owner
+/// components share a separator. Matching a substring would also resolve
+/// debt in a sibling crate or an unrelated owner with a similar name.
+pub(super) struct DiffFileScope {
+    prefix: String,
+    files: BTreeMap<String, bool>,
+}
+
+impl DiffFileScope {
+    pub(super) fn new(package: &str, discovered: &[PathBuf], scanned: &BTreeSet<PathBuf>) -> Self {
+        let mut files = BTreeMap::new();
+        for path in discovered {
+            // Distinct paths can collapse to one slug, e.g. src-lib.rs
+            // and src/lib.rs. Preserve debt when attribution is ambiguous.
+            files
+                .entry(file_slug(path))
+                .and_modify(|unique| *unique = false)
+                .or_insert_with(|| scanned.contains(path));
+        }
+        Self {
+            prefix: format!("UR-{}-", slug(package)),
+            files,
+        }
+    }
+
+    pub(super) fn covers(&self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        // Check complete components only. A second possible file prefix
+        // (src/lib.rs and src/lib.rs.rs) is also ambiguous.
+        let mut candidates = rest.match_indices('-').filter_map(|(end, _)| {
+            let prefix = &rest[..end];
+            self.files.get(prefix)
+        });
+        candidates.next() == Some(&true) && candidates.next().is_none()
+    }
 }
 
 fn normalize_snippet(value: &str) -> String {

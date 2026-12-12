@@ -1,3 +1,4 @@
+use crate::api::ScanLimitations;
 use crate::candidate::{
     MANUAL_CANDIDATE_INDEX_SCHEMA_VERSION, MANUAL_CANDIDATE_SCHEMA_VERSION, ManualCandidate,
     ManualCandidateEvidence, ManualCandidateOracleMap, ManualCandidateProofMode,
@@ -211,6 +212,10 @@ struct SnapshotSummary {
     /// Absent on legacy snapshots, which keep today's verdicts unchanged.
     #[serde(default)]
     scan_capped: Option<bool>,
+    #[serde(default)]
+    scan_limitations: ScanLimitations,
+    #[serde(default)]
+    split_operation_subjects: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -226,7 +231,7 @@ struct SnapshotCard {
     analyzer_discovered: Option<bool>,
     #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "site")]
     location: Option<SnapshotLocation>,
     #[serde(default)]
     operation: Option<String>,
@@ -362,6 +367,8 @@ fn snapshot_from_manual_candidate(candidate: ManualCandidate) -> Snapshot {
             cards: 1,
             open_actionable_gaps: 1,
             scan_capped: None,
+            scan_limitations: ScanLimitations::default(),
+            split_operation_subjects: BTreeMap::new(),
         },
         cards: vec![snapshot_card_from_manual_candidate(candidate)],
         scope: None,
@@ -416,6 +423,8 @@ fn snapshot_from_manual_candidate_index(
             cards: count,
             open_actionable_gaps: count,
             scan_capped: None,
+            scan_limitations: ScanLimitations::default(),
+            split_operation_subjects: BTreeMap::new(),
         },
         cards,
         scope: None,
@@ -476,6 +485,23 @@ fn compare_snapshots(before: Snapshot, after: Snapshot) -> Result<OutcomeReport,
     let after_summary = OutcomeSnapshotSummary::from(&after);
     let before_side = side_comparability(&before);
     let after_side = side_comparability(&after);
+    use crate::analysis::movement::{regrouped_subjects, subject_base};
+    let mut regrouped = regrouped_subjects(
+        &before.summary.split_operation_subjects,
+        after
+            .cards
+            .iter()
+            .filter(|card| !is_manual_card(card))
+            .map(|c| c.id.as_str()),
+    );
+    regrouped.extend(regrouped_subjects(
+        &after.summary.split_operation_subjects,
+        before
+            .cards
+            .iter()
+            .filter(|card| !is_manual_card(card))
+            .map(|c| c.id.as_str()),
+    ));
     let before_cards = cards_by_identity(before.cards, "before")?;
     let after_cards = cards_by_identity(after.cards, "after")?;
     let ids = before_cards
@@ -488,8 +514,19 @@ fn compare_snapshots(before: Snapshot, after: Snapshot) -> Result<OutcomeReport,
     for identity in ids {
         let before = before_cards.get(&identity);
         let after = after_cards.get(&identity);
-        let status = outcome_status(before, after, &before_side, &after_side);
-        let reason = outcome_reason(status, before, after, &before_side, &after_side);
+        let split = (before.is_none() || after.is_none())
+            && before
+                .or(after)
+                .is_some_and(|c| !is_manual_card(c) && regrouped.contains(subject_base(&c.id)));
+        let (status, reason) = if split {
+            ("unknown", "A whole-line card corresponds to separate operations. The change in grouping cannot establish movement.".to_string())
+        } else {
+            let status = outcome_status(before, after, &before_side, &after_side);
+            (
+                status,
+                outcome_reason(status, before, after, &before_side, &after_side),
+            )
+        };
         let card = OutcomeCard {
             card_id: before
                 .or(after)
@@ -575,26 +612,35 @@ fn card_identity_key(card: &SnapshotCard) -> String {
 /// closed vocabulary: only an absent scope (legacy snapshots, which keep
 /// today's behavior) or the literal `"repo"` counts as repo-scoped; any
 /// other value (including `"diff"`, typos, and future scopes) is not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SideComparability {
-    complete: bool,
+    incomplete: Option<String>,
     repo_scoped: bool,
+    evidence_limited: bool,
 }
 
 fn side_comparability(snapshot: &Snapshot) -> SideComparability {
-    let complete = !snapshot.summary.scan_capped.unwrap_or(false)
-        && snapshot
-            .unresolved_diff_files
-            .as_deref()
-            .unwrap_or(&[])
-            .is_empty()
-        && snapshot
-            .rejected_diff_files
-            .as_deref()
-            .unwrap_or(&[])
-            .is_empty();
+    let mut reasons = Vec::new();
+    reasons.extend(snapshot.summary.scan_limitations.description());
+    if snapshot.summary.scan_capped == Some(true) {
+        reasons.push("card cap".to_string());
+    }
+    if snapshot
+        .unresolved_diff_files
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        reasons.push("unresolved diff files".to_string());
+    }
+    if snapshot
+        .rejected_diff_files
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        reasons.push("rejected diff paths".to_string());
+    }
     SideComparability {
-        complete,
+        incomplete: (!reasons.is_empty()).then(|| reasons.join(", ")),
+        evidence_limited: !snapshot.summary.scan_limitations.is_empty(),
         repo_scoped: matches!(snapshot.scope.as_deref(), None | Some("repo")),
     }
 }
@@ -619,6 +665,12 @@ fn obligation_keys(card: &SnapshotCard) -> Option<BTreeSet<&str>> {
     })
 }
 
+fn different_files(before: &SnapshotCard, after: &SnapshotCard) -> bool {
+    !is_manual_card(before)
+        && !is_manual_card(after)
+        && matches!((&before.location, &after.location), (Some(a), Some(b)) if a.file != b.file)
+}
+
 fn outcome_status(
     before: Option<&SnapshotCard>,
     after: Option<&SnapshotCard>,
@@ -629,12 +681,12 @@ fn outcome_status(
         // Appearance counts as new only when the base snapshot is a
         // complete repo-scope (or legacy unscoped) census: a narrowed base
         // may simply never have scanned the subject.
-        (None, Some(_)) if before_side.complete && before_side.repo_scoped => "new",
+        (None, Some(_)) if before_side.incomplete.is_none() && before_side.repo_scoped => "new",
         (None, Some(_)) => "unknown",
         // Disappearance counts as resolved only when the after snapshot is
         // a complete repo-scope census: a narrowed, capped, or failed after
         // snapshot cannot confirm removal.
-        (Some(_), None) if after_side.complete && after_side.repo_scoped => "resolved",
+        (Some(_), None) if after_side.incomplete.is_none() && after_side.repo_scoped => "resolved",
         (Some(_), None) => "unknown",
         (Some(before), Some(after)) => {
             if !is_known_class(&before.class_name) || !is_known_class(&after.class_name) {
@@ -646,7 +698,18 @@ fn outcome_status(
             {
                 return "unknown";
             }
-            changed_status(before, after)
+            if different_files(before, after) {
+                return "unknown";
+            }
+            let status = changed_status(before, after);
+            // A file filter can remove a test while retaining the site.
+            // A post-analysis card cap does not change evidence collection.
+            if status != "unchanged"
+                && (before_side.evidence_limited || after_side.evidence_limited)
+            {
+                return "unknown";
+            }
+            status
         }
         (None, None) => "unchanged",
     }
@@ -669,7 +732,9 @@ fn outcome_reason(
             after.class_name,
             after.missing.len()
         ),
-        ("unknown", None, Some(_)) if !before_side.complete => "unknown: the before snapshot is incomplete (capped scan or unresolved/rejected diff input), so a head-only card cannot be reported as new".to_string(),
+        ("unknown", None, Some(_)) if let Some(reason) = &before_side.incomplete => format!(
+            "The before snapshot is incomplete ({reason}), so a head-only card cannot be reported as new."
+        ),
         ("unknown", None, Some(_)) => "unknown: the before snapshot did not scan at repo scope, so a head-only card cannot be reported as new".to_string(),
         ("resolved", Some(before), None) if is_manual_card(before) => format!(
             "resolved manual candidate: source `{}` manual_candidate=true was present in the before snapshot and is absent from the after snapshot",
@@ -679,7 +744,9 @@ fn outcome_reason(
             "resolved card: was present in the before snapshot as `{}` and is absent from the after snapshot",
             before.class_name
         ),
-        ("unknown", Some(_), None) if !after_side.complete => "unknown: the after snapshot is incomplete (capped scan or unresolved/rejected diff input), so an absent card cannot be reported as resolved".to_string(),
+        ("unknown", Some(_), None) if let Some(reason) = &after_side.incomplete => format!(
+            "The after snapshot is incomplete ({reason}), so an absent card cannot be reported as resolved."
+        ),
         ("unknown", Some(_), None) => "unknown: the after snapshot did not scan at repo scope, so an absent card cannot be reported as resolved".to_string(),
         ("unknown", Some(before), Some(after)) => {
             if !is_known_class(&before.class_name) || !is_known_class(&after.class_name) {
@@ -687,6 +754,10 @@ fn outcome_reason(
                     "unknown: unrecognized class string `{}` vs `{}`; no verdict without a known class vocabulary",
                     before.class_name, after.class_name
                 )
+            } else if different_files(before, after) {
+                "The counted ID refers to different source files, so movement is unknown.".to_string()
+            } else if before_side.evidence_limited || after_side.evidence_limited {
+                "A limited scan may have changed which evidence was collected, so movement is unknown.".to_string()
             } else {
                 "unknown: obligation sets differ between before and after; equal missing counts do not establish evidence identity".to_string()
             }
@@ -874,6 +945,25 @@ fn snapshot_id(snapshot: &Snapshot) -> String {
     }
     if snapshot.summary.scan_capped == Some(true) {
         feed_hash(&mut hash, "scan_capped");
+    }
+    for (group, subjects) in &snapshot.summary.split_operation_subjects {
+        feed_hash(&mut hash, "split_operation");
+        feed_hash(&mut hash, group);
+        for member in subjects {
+            feed_hash(&mut hash, member);
+        }
+    }
+    let limits = snapshot.summary.scan_limitations;
+    if !limits.is_empty() {
+        feed_hash(&mut hash, "scan_limitations");
+        feed_hash(&mut hash, &limits.filtered.to_string());
+        feed_hash(&mut hash, &limits.omitted_files.to_string());
+        feed_hash(&mut hash, &limits.parse_error_files.to_string());
+        if limits.unverified_baseline_files > 0 {
+            feed_hash(&mut hash, "unverified_baseline_files");
+            feed_hash(&mut hash, &limits.unverified_baseline_files.to_string());
+        }
+        feed_hash(&mut hash, &limits.incomplete.to_string());
     }
     if let Some(files) = &snapshot.unresolved_diff_files {
         feed_hash(&mut hash, "unresolved_diff_files");

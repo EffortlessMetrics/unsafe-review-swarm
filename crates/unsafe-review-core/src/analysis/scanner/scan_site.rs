@@ -128,19 +128,16 @@ pub(super) struct FallbackSiteInput<'a> {
     pub(super) family: OperationFamily,
 }
 
-pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> Option<ScannedSite> {
+pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> ScannedSite {
     let line_no = input.idx + 1;
-    if !site_in_scope(
+    let in_scope = site_in_scope(
         input.diff,
         input.repo_mode,
         input.rel,
         line_no,
         line_no,
         &input.kind,
-    ) && !input.repo_mode
-    {
-        return None;
-    }
+    );
     let changed = site_on_added_lines(
         input.diff,
         input.repo_mode,
@@ -164,8 +161,8 @@ pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> Option<ScannedSite>
     } else {
         None
     };
-    let role = source_role::classify_source_role(input.rel, input.lines, line_no);
-    Some(ScannedSite {
+    ScannedSite {
+        in_scope,
         site: UnsafeSite {
             location: SourceLocation::new(
                 input.rel.clone(),
@@ -178,7 +175,7 @@ pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> Option<ScannedSite>
             public_api_surface,
             changed,
             snippet: input.trimmed.to_string(),
-            role,
+            role: crate::domain::SourceRole::Unknown,
         },
         operation: UnsafeOperation {
             family: input.family,
@@ -188,7 +185,7 @@ pub(super) fn fallback_site(input: FallbackSiteInput<'_>) -> Option<ScannedSite>
         context_before: context_before_site(input.lines, input.idx),
         context_after: context_after_for(input.lines, input.idx, is_ffi_call),
         callee_target_feature: None,
-    })
+    }
 }
 
 pub(super) fn syntax_site(
@@ -196,19 +193,16 @@ pub(super) fn syntax_site(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
-    detected: DetectedSyntaxSite,
-) -> Option<ScannedSite> {
-    if !site_in_scope(
+    detected: DetectedSyntaxSite<'_>,
+) -> ScannedSite {
+    let in_scope = site_in_scope(
         diff,
         repo_mode,
         rel,
         detected.line,
         detected.end_line,
         &detected.kind,
-    ) && !repo_mode
-    {
-        return None;
-    }
+    );
     let changed = site_on_added_lines(
         diff,
         repo_mode,
@@ -220,8 +214,8 @@ pub(super) fn syntax_site(
 
     let idx = detected.line.saturating_sub(1);
     let owner = syntax_owner(&detected, lines, idx);
-    let visibility = visibility_for_snippet(&detected.source_snippet).to_string();
-    let public_api_surface = is_public_api_surface(&detected.kind, &detected.source_snippet);
+    let visibility = visibility_for_snippet(detected.source_snippet).to_string();
+    let public_api_surface = is_public_api_surface(&detected.kind, detected.source_snippet);
     let context_before = context_before_site(lines, idx);
     let is_ffi_call = detected.kind == UnsafeSiteKind::FfiCall;
     let bound_name = if is_ffi_call {
@@ -230,9 +224,9 @@ pub(super) fn syntax_site(
         None
     };
     let context_after = context_after_for(lines, idx, is_ffi_call);
-    let role = source_role::classify_source_role(rel, lines, detected.line);
 
-    Some(ScannedSite {
+    ScannedSite {
+        in_scope,
         site: UnsafeSite {
             location: SourceLocation::new(rel.clone(), detected.line, detected.column),
             kind: detected.kind,
@@ -241,7 +235,7 @@ pub(super) fn syntax_site(
             public_api_surface,
             changed,
             snippet: detected.card_snippet.clone(),
-            role,
+            role: crate::domain::SourceRole::Unknown,
         },
         operation: UnsafeOperation {
             family: detected.family,
@@ -251,7 +245,7 @@ pub(super) fn syntax_site(
         context_before,
         context_after,
         callee_target_feature: None,
-    })
+    }
 }
 
 /// Scan-inclusion gate. The six-line proximity window is preserved so nearby

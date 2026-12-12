@@ -3,27 +3,29 @@ mod card_builder;
 mod card_identity;
 mod input_loading;
 mod observer;
+mod progress;
+mod selection;
 mod summary;
 
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
-use self::input_loading::{load_diff_index, package_name};
+use self::input_loading::load_diff_index;
+pub(crate) use self::input_loading::package_name;
 use self::observer::Observer;
+use self::progress::Progress;
 use self::summary::summarize;
-use super::{receipts, scanner};
+use super::{evidence, receipts, scanner};
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
-    PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope,
+    PerFileScanStats, RepoScanEvent, RepoScanStatus, ScanLimitations, Scope, Summary,
 };
-use crate::domain::ReviewCard;
-use crate::freshness::AnalysisIdentity;
+use crate::freshness::{AnalysisIdentity, AnalysisState};
 use crate::input::scope_git::{discover_repo, worktree_dirty};
 use crate::input::workspace;
 use crate::policy::PolicyState;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 pub(crate) fn analyze(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
@@ -89,47 +91,47 @@ fn analyze_with_receipts(
     input: AnalyzeInput,
     import_receipts: bool,
     discovery: DiscoveryOptions,
-    mut observer: Observer<'_>,
+    observer: Observer<'_>,
 ) -> Result<AnalyzeOutput, String> {
-    let started = Instant::now();
+    let mut progress = Progress::new(observer);
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
     let diff_index = load_diff_index(&input.diff)?;
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
-    observer.status(repo_status(
-        RepoScanPhase::Discovering,
-        &started,
-        0,
-        0,
-        0,
-        None,
-        false,
-        None,
-    ))?;
-    let mut discovered_files = 0usize;
-    let all_rust_files = {
-        let mut discovery_progress = |count: usize, path: &Path| {
-            discovered_files = count;
-            observer.status(repo_status(
-                RepoScanPhase::Discovering,
-                &started,
-                discovered_files,
-                0,
-                0,
-                Some(path.to_path_buf()),
-                false,
-                None,
-            ))
-        };
+    progress.discovering(0, None)?;
+    let package = package_name(&input.root);
+    let policy_state = PolicyState::load(&input.root)?;
+    let mut slugs = card_identity::PathSlugs::default();
+    let mut observe = |path: &Path| slugs.observe(path);
+    let observe_path = policy_state
+        .has_unbound_ids()
+        .then_some(&mut observe as &mut dyn FnMut(&Path));
+    let discovered = if progress.observed() {
         workspace::discover_rust_files_with_progress(
             &input.root,
             &discovery,
-            Some(&mut discovery_progress),
+            observe_path,
+            Some(&mut |count, path| progress.discovering(count, Some(path))),
         )?
+    } else {
+        workspace::discover_rust_files_with_progress(&input.root, &discovery, observe_path, None)?
     };
-    discovered_files = all_rust_files.len();
-    let package = package_name(&input.root);
-    let policy_state = PolicyState::load(&input.root)?;
+    let ambiguous = slugs.ambiguous(&policy_state, &package);
+    let all_rust_files = discovered.files;
+    let discovered_files = all_rust_files.len();
+    let filtered = !discovery.include.is_empty() || !discovery.exclude.is_empty();
+    let unverified = if filtered || discovered.omitted_by_limit != 0 {
+        0 // Explicit limits already prevent confirming absence.
+    } else {
+        policy_state.unverified_sources(&input.root, &package, &all_rust_files)
+    };
+    let scan_limitations = ScanLimitations {
+        filtered,
+        omitted_files: discovered.omitted_by_limit,
+        unverified_baseline_files: unverified + ambiguous.len(),
+        incomplete: true,
+        ..ScanLimitations::default()
+    };
     let receipt_index = if import_receipts {
         receipts::ReceiptIndex::load(&input.root)?
     } else {
@@ -140,7 +142,11 @@ fn analyze_with_receipts(
     // fails: missing facts carry no clean-tree or revision evidence, so
     // bound receipts compare Unknown instead of inventing applicability.
     let tree_facts = {
-        let (repo_head, repo_dirty) = current_repo_facts(&input.root);
+        let (repo_head, repo_dirty) = if receipt_index.needs_tree_facts() {
+            current_repo_facts(&input.root)
+        } else {
+            (None, None)
+        };
         receipts::CurrentTreeFacts {
             scope: input.scope.as_str().to_string(),
             head_commit: repo_head,
@@ -152,16 +158,19 @@ fn analyze_with_receipts(
     // not a repo-scan trigger).  Only NoneRepoScan means "no diff at all" and
     // should fall back to scanning everything.
     let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
-    let candidate_files = if repo_mode || !diff_supplied {
-        all_rust_files.clone()
-    } else {
-        all_rust_files
+    let diff_scoped = !repo_mode && diff_supplied;
+    let changed;
+    let candidate_files = if diff_scoped {
+        changed = all_rust_files
             .iter()
             .filter(|path| diff_index.contains_file(path))
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        &changed
+    } else {
+        &all_rust_files
     };
-    let changed_rust_files = if repo_mode || !diff_supplied {
+    let changed_rust_files = if !diff_scoped {
         candidate_files.len()
     } else {
         diff_index.changed_rust_file_count()
@@ -173,466 +182,126 @@ fn analyze_with_receipts(
     // recorded separately: they keep the #1883 exit-0 contract and never
     // trigger the wrong-root fail-closed error. Computed before the scan loop
     // so partial status events carry both sets too.
-    let discovered: BTreeSet<&PathBuf> = all_rust_files.iter().collect();
-    let (unresolved_diff_files_set, rejected_diff_files_set) = if !repo_mode && diff_supplied {
-        diff_index.partition_unresolved(&input.root, &discovered)
+    let (unresolved_diff_files, rejected_diff_files) = if diff_scoped {
+        diff_index.partition_unresolved(&input.root, &all_rust_files.iter().collect())
     } else {
         (BTreeSet::new(), BTreeSet::new())
     };
 
-    let mut cards = Vec::new();
-    let reach_sources = super::evidence::ReachSources::new(&input.root);
-    let mut identity_counts = BTreeMap::new();
-    let max_cards = input.max_cards.unwrap_or(usize::MAX);
-    let mut files_scanned = 0usize;
-    let mut last_scanned_path = None;
-    let mut scan_capped = false;
-    // Collect per-file timings only when the candidate set is small enough to
-    // keep the status sidecar bounded.  Scans over FILE_TIMINGS_CAP files omit
-    // the field entirely rather than silently emitting a partial list (truncation
-    // honesty).  The timings are diagnostic only — not a proof, coverage claim,
-    // UB-free, Miri-clean, site-execution, or performance guarantee.
-    let collect_timings = candidate_files.len() < FILE_TIMINGS_CAP;
-    let mut file_timings: Vec<PerFileScanStats> = if collect_timings {
-        Vec::with_capacity(candidate_files.len())
-    } else {
-        Vec::new()
+    let mut output = AnalyzeOutput {
+        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
+        schema_version: "0.1".to_string(),
+        tool: "unsafe-review".to_string(),
+        root: input.root.clone(),
+        scope: input.scope.clone(),
+        mode: input.mode.clone(),
+        policy: input.policy.clone(),
+        summary: Summary {
+            rust_files: discovered_files,
+            changed_files,
+            changed_rust_files,
+            changed_non_rust_files,
+            scan_limitations,
+            ..Summary::default()
+        },
+        cards: Vec::new(),
+        diff_scoped_files: if diff_scoped {
+            candidate_files.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        },
+        unresolved_diff_files,
+        rejected_diff_files,
+        coverage_snapshot: policy_state.coverage_snapshot.clone(),
     };
-    observer.status(repo_status(
-        RepoScanPhase::Scanning,
-        &started,
-        discovered_files,
-        files_scanned,
-        cards.len(),
-        None,
-        false,
-        None,
-    ))?;
-    for rel in &candidate_files {
-        observer.status(repo_status(
-            RepoScanPhase::Scanning,
-            &started,
-            discovered_files,
-            files_scanned,
-            cards.len(),
-            Some(rel.clone()),
-            false,
-            None,
-        ))?;
-        let file_result = scanner::scan_file(&input.root, rel, Some(&diff_index), repo_mode)?;
-        if collect_timings {
+    output.analysis_identity.state = AnalysisState::Partial;
+
+    let test_files = if input.include_unchanged_tests {
+        &all_rust_files
+    } else {
+        candidate_files
+    };
+    let reach_sources = evidence::ReachSources::new(&input.root, test_files);
+    let mut cards = Vec::new();
+    let mut identity_counts = card_identity::IdentityCounts::new(ambiguous);
+    let max_cards = input.max_cards.unwrap_or(usize::MAX);
+    // Timing diagnostics are for observers and stay bounded.
+    let mut timings = (progress.observed() && candidate_files.len() < FILE_TIMINGS_CAP)
+        .then(|| Vec::with_capacity(candidate_files.len()));
+    progress.scanning(discovered_files)?;
+    for rel in candidate_files {
+        progress.before_file(rel)?;
+        let file_result = scanner::scan_file(
+            &input.root,
+            rel,
+            diff_scoped.then_some(&diff_index),
+            repo_mode,
+        )?;
+        output.summary.scan_limitations.parse_error_files += usize::from(file_result.parse_errors);
+        if let Some(file_timings) = &mut timings {
             file_timings.push(PerFileScanStats {
                 file: rel.clone(),
                 scan_ms: file_result.scan_ms,
                 bytes: file_result.bytes,
                 lines: file_result.lines,
-                sites: file_result.sites.len() as u64,
+                sites: file_result.in_scope().count() as u64,
             });
         }
-        files_scanned += 1;
+        card_identity::record_splits(
+            &package,
+            &file_result.split_fallbacks,
+            &file_result.sites,
+            &mut output.summary.split_operation_subjects,
+        );
+        let first_card = cards.len();
         let mut build_ctx = card_builder::CardBuildContext {
             reach_sources: &reach_sources,
             package: &package,
             receipt_index: &receipt_index,
             policy_state: &policy_state,
             identity_counts: &mut identity_counts,
+            outside_diff_ids: &mut output.summary.outside_diff_ids,
             tree_facts: &tree_facts,
         };
-        for scanned_site in file_result.sites {
-            cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
-        }
-        observer.emit(
-            repo_status(
-                RepoScanPhase::Scanning,
-                &started,
-                discovered_files,
-                files_scanned,
-                cards.len(),
-                Some(rel.clone()),
-                false,
-                None,
-            ),
-            || {
-                Some(partial_analyze_output(
-                    &input,
-                    all_rust_files.len(),
-                    changed_files,
-                    changed_rust_files,
-                    changed_non_rust_files,
-                    &cards,
-                    policy_state.baseline_ids(),
-                    &policy_state,
-                    &candidate_files,
-                    &unresolved_diff_files_set,
-                    &rejected_diff_files_set,
-                ))
-            },
-        )?;
-        last_scanned_path = Some(rel.clone());
+        cards.extend(
+            file_result
+                .sites
+                .into_iter()
+                .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
+        );
+        progress.after_file(&output, &cards[first_card..], &policy_state)?;
     }
-    // Record the total number of unsafe seams discovered before any cap is applied.
-    // This is the value projected as summary.unsafe_sites so that field is distinct
-    // from summary.cards when spread_select_cards reduces the card set below the
-    // full scan count.  On uncapped runs unsafe_sites == cards.
+    // Record the uncapped inventory before selecting representatives.
     let scanned_sites = cards.len();
-    // Apply spread-aware card selection when the cap is set and exceeded.
-    // After scanning all files we know the full card set, so we can guarantee
-    // every source file with cards gets at least one representative card before
-    // the remaining budget is filled by rank.  This prevents the old
-    // alphabetical-prefix truncation from fully blinding late-sorted subsystems
-    // (e.g. bytes_mut.rs, crossbeam-epoch) when an early file exhausts the cap.
-    if cards.len() > max_cards {
-        scan_capped = true;
-        cards = spread_select_cards(cards, max_cards);
-    }
-    // Finalize per-file timings: present when collected, absent otherwise.
-    let final_file_timings = if collect_timings {
-        Some(file_timings)
+    let scan_capped = scanned_sites > max_cards;
+    output.cards = selection::select(cards, max_cards);
+    output.summary.unsafe_sites = scanned_sites;
+    output.summary.scan_limitations.incomplete = false;
+    output.summary.scan_capped = scan_capped;
+    output.summary.card_cap = scan_capped.then_some(max_cards);
+    output.analysis_identity.state = if scan_capped || scan_limitations.omitted_files > 0 {
+        AnalysisState::Capped
+    } else if !output.complete_for_declared_scope() {
+        AnalysisState::Partial
     } else {
-        None
+        AnalysisState::Current
     };
-    sort_cards(&mut cards);
-    let diff_scoped_files_set: BTreeSet<PathBuf> = if !repo_mode && diff_supplied {
-        candidate_files.iter().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
-    let summary = summarize(
-        all_rust_files.len(),
-        changed_files,
-        changed_rust_files,
-        changed_non_rust_files,
-        scanned_sites,
-        &cards,
-        &input.scope,
-        policy_state.baseline_ids(),
+    summarize(
+        &mut output,
         &policy_state,
-        &candidate_files,
-        // Carry the cap decision onto the summary so every consumer projects the
-        // same partial-scan truth the status event already reports, instead of
-        // re-deriving it from unsafe_sites > cards.
-        scan_capped,
-        input.max_cards,
+        &package,
+        diff_scoped.then_some(all_rust_files.as_slice()),
     );
-    let coverage_snapshot = policy_state.coverage_snapshot.clone();
-    let output = AnalyzeOutput {
-        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
-        schema_version: "0.1".to_string(),
-        tool: "unsafe-review".to_string(),
-        root: input.root.clone(),
-        scope: input.scope.clone(),
-        mode: input.mode.clone(),
-        policy: input.policy.clone(),
-        summary,
-        cards,
-        diff_scoped_files: diff_scoped_files_set,
-        unresolved_diff_files: unresolved_diff_files_set,
-        rejected_diff_files: rejected_diff_files_set,
-        coverage_snapshot,
-    };
-    // Emit a final status event.  A capped scan emits a partial status that
-    // carries stop_reason=max_cards and cap=N so consumers and the gate
-    // manifest cannot mistake a truncated scan for a complete one.
-    let final_status = if scan_capped {
-        repo_status_capped(
-            &started,
-            discovered_files,
-            files_scanned,
-            output.cards.len(),
-            last_scanned_path,
-            // input.max_cards is Some(_) because scan_capped is only set when
-            // cards.len() reached max_cards, which requires max_cards < usize::MAX,
-            // which requires input.max_cards to be Some(_).
-            input.max_cards.unwrap_or(max_cards),
-            final_file_timings,
-        )
-    } else {
-        repo_status(
-            RepoScanPhase::Complete,
-            &started,
-            discovered_files,
-            files_scanned,
-            output.cards.len(),
-            last_scanned_path,
-            true,
-            final_file_timings,
-        )
-    };
-    observer.emit(final_status, || Some(output.clone()))?;
-    Ok(output)
-}
-
-fn sort_cards(cards: &mut [ReviewCard]) {
-    cards.sort_by(|left, right| {
-        left.site
-            .location
-            .file
-            .cmp(&right.site.location.file)
-            .then(left.site.location.line.cmp(&right.site.location.line))
-    });
-}
-
-/// Spread-aware card selection under a budget cap (SPEC-0013 §spread).
-///
-/// When the collected card count exceeds `max_cards`, this two-pass algorithm
-/// guarantees breadth: every source file that produced cards gets at least one
-/// representative card before the remaining budget is filled by rank.  Without
-/// this, a large file early in alphabetical order exhausts the cap and leaves
-/// entire subsystems with zero visibility.
-///
-/// Pass 1 — breadth: for each source file, pick the highest-priority /
-/// highest-confidence card (the "best" card per file), in file-path order, up
-/// to the budget.
-///
-/// Pass 2 — depth: if budget remains, fill from the leftover cards (those not
-/// selected in pass 1) sorted by rank: priority desc, confidence desc, missing
-/// count desc, then file/line asc for stability.
-///
-/// The final emitted list is re-sorted by file/line (the same order as
-/// `sort_cards`) for identity stability — only the SELECTION changes, not the
-/// ordering of what is emitted.
-///
-/// Advisory note: this changes which cards survive the cap, not detection.
-/// `partial: true` + `stop_reason: max_cards` are still set by the caller when
-/// capping occurs.
-fn spread_select_cards(mut all_cards: Vec<ReviewCard>, budget: usize) -> Vec<ReviewCard> {
-    if budget == 0 {
-        return Vec::new();
-    }
-
-    // Rank key for a card: (priority asc, confidence asc, missing-count desc,
-    // file asc, line asc).  Lower tuple = higher importance.  Used for both
-    // the breadth pass (picking the best card per file) and the depth pass
-    // (ordering leftover cards for budget fill).
-    //
-    // Priority: High=0, Medium=1, Low=2 (lower = more urgent).
-    // Confidence: High=0, Medium=1, Low=2, Unknown=3 (lower = more confident).
-    // missing_count: Reversed so more gaps sort earlier.
-    fn card_rank_key(card: &ReviewCard) -> (u8, u8, std::cmp::Reverse<usize>, usize) {
-        let priority_ord = match card.priority {
-            crate::domain::Priority::High => 0u8,
-            crate::domain::Priority::Medium => 1,
-            crate::domain::Priority::Low => 2,
-        };
-        let confidence_ord = match card.confidence {
-            crate::domain::Confidence::High => 0u8,
-            crate::domain::Confidence::Medium => 1,
-            crate::domain::Confidence::Low => 2,
-            crate::domain::Confidence::Unknown => 3,
-        };
-        (
-            priority_ord,
-            confidence_ord,
-            std::cmp::Reverse(card.missing.len()),
-            card.site.location.line,
-        )
-    }
-
-    // Group card indices by file, preserving the order files were first seen
-    // (i.e. discovery order).  This ensures the breadth pass respects the
-    // discovery priority heuristic (source roots before miscellaneous files)
-    // that the workspace discovery layer already encodes.  We use a separate
-    // `file_order` vec to track insertion order and a BTreeMap for O(log n)
-    // lookup, rather than a plain BTreeMap which would impose alphabetical order
-    // and could bypass the discovery-order preference.
-    let mut file_order: Vec<PathBuf> = Vec::new();
-    let mut by_file: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-    for (idx, card) in all_cards.iter().enumerate() {
-        let file = card.site.location.file.clone();
-        let entry = by_file.entry(file.clone()).or_default();
-        if entry.is_empty() {
-            file_order.push(file);
-        }
-        entry.push(idx);
-    }
-
-    let mut selected_indices: Vec<usize> = Vec::with_capacity(budget);
-    let mut selected_set: BTreeSet<usize> = BTreeSet::new();
-
-    // Pass 1 — breadth: one representative per file, chosen by best rank.
-    // Iterate files in discovery order (not alphabetical) so the source-roots-
-    // first heuristic from workspace discovery is preserved under the cap.
-    for file in &file_order {
-        if selected_indices.len() >= budget {
-            break;
-        }
-        // file_order only contains files that were inserted into by_file, so
-        // by_file.get(file) is always Some here.
-        let Some(file_indices) = by_file.get(file) else {
-            continue;
-        };
-        // Pick the highest-importance card in this file.  file_indices is
-        // non-empty by construction (we only insert into by_file via push, so
-        // each vec has at least one entry).  min_by_key on a non-empty iterator
-        // always returns Some; the else branch is a defensive guard.
-        let Some(best_idx) = file_indices
-            .iter()
-            .copied()
-            .min_by_key(|&i| card_rank_key(&all_cards[i]))
-        else {
-            continue;
-        };
-        selected_indices.push(best_idx);
-        selected_set.insert(best_idx);
-    }
-
-    // Pass 2 — depth: fill remaining budget with the best leftover cards.
-    if selected_indices.len() < budget {
-        // Collect remaining card indices (not already selected in pass 1).
-        let mut remaining: Vec<usize> = (0..all_cards.len())
-            .filter(|i| !selected_set.contains(i))
-            .collect();
-        // Sort by importance so the highest-priority gaps fill first.
-        remaining.sort_by_key(|&i| card_rank_key(&all_cards[i]));
-        for idx in remaining {
-            if selected_indices.len() >= budget {
-                break;
-            }
-            selected_indices.push(idx);
-        }
-    }
-
-    // Bring selected cards to the front of `all_cards` via index-stable swaps,
-    // then truncate.  We sort `selected_indices` ascending first so that at step
-    // k the element at position selected_indices[k] is still the card we want
-    // (all earlier swaps moved cards to positions 0..k, and
-    // selected_indices[k] >= k holds because the indices were de-duplicated
-    // and sorted).
-    selected_indices.sort_unstable();
-    for (dest, src) in selected_indices.iter().enumerate() {
-        all_cards.swap(dest, *src);
-    }
-    all_cards.truncate(selected_indices.len());
-
-    // Re-sort by file/line for identity-stable output order (same contract as
-    // `sort_cards`).  Only the SELECTION changed; the emitted order is stable.
-    sort_cards(&mut all_cards);
-    all_cards
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors summarize() signature; grouping into a struct would add churn without clarity gain"
-)]
-fn partial_analyze_output(
-    input: &AnalyzeInput,
-    rust_files: usize,
-    changed_files: usize,
-    changed_rust_files: usize,
-    changed_non_rust_files: usize,
-    cards: &[ReviewCard],
-    baseline_ids: &BTreeSet<String>,
-    policy_state: &PolicyState,
-    candidate_files: &[PathBuf],
-    unresolved_diff_files: &BTreeSet<PathBuf>,
-    rejected_diff_files: &BTreeSet<PathBuf>,
-) -> AnalyzeOutput {
-    let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
-    let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
-    let diff_scoped_files_set: BTreeSet<PathBuf> = if !repo_mode && diff_supplied {
-        candidate_files.iter().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
-    let mut cards = cards.to_vec();
-    sort_cards(&mut cards);
-    // For partial events the card slice has not yet been capped, so scanned_sites
-    // equals cards.len() — every site found so far has a corresponding card.
-    let scanned_sites = cards.len();
-    let summary = summarize(
-        rust_files,
-        changed_files,
-        changed_rust_files,
-        changed_non_rust_files,
-        scanned_sites,
-        &cards,
-        &input.scope,
-        baseline_ids,
-        policy_state,
-        candidate_files,
-        // A partial event is emitted mid-scan, before the cap is applied, so it is
-        // never a capped result.
-        false,
-        None,
-    );
-    AnalyzeOutput {
-        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
-        schema_version: "0.1".to_string(),
-        tool: "unsafe-review".to_string(),
-        root: input.root.clone(),
-        scope: input.scope.clone(),
-        mode: input.mode.clone(),
-        policy: input.policy.clone(),
-        summary,
-        cards,
-        diff_scoped_files: diff_scoped_files_set,
-        unresolved_diff_files: unresolved_diff_files.clone(),
-        rejected_diff_files: rejected_diff_files.clone(),
-        coverage_snapshot: policy_state.coverage_snapshot.clone(),
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "file_timings is the last parameter; grouping would obscure the data flow"
-)]
-fn repo_status(
-    phase: RepoScanPhase,
-    started: &Instant,
-    files_discovered: usize,
-    files_scanned: usize,
-    cards_found: usize,
-    last_path: Option<PathBuf>,
-    completed: bool,
-    file_timings: Option<Vec<PerFileScanStats>>,
-) -> RepoScanStatus {
-    RepoScanStatus {
-        schema_version: "repo-scan-status/v1".to_string(),
-        phase,
-        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        files_discovered,
-        files_scanned,
-        cards_found,
-        last_path,
-        completed,
-        partial: false,
-        stop_reason: RepoStopReason::None,
-        cap: None,
-        file_timings,
-        output_bytes: None,
-    }
-}
-
-fn repo_status_capped(
-    started: &Instant,
-    files_discovered: usize,
-    files_scanned: usize,
-    cards_found: usize,
-    last_path: Option<PathBuf>,
-    cap: usize,
-    file_timings: Option<Vec<PerFileScanStats>>,
-) -> RepoScanStatus {
-    RepoScanStatus {
-        schema_version: "repo-scan-status/v1".to_string(),
-        phase: RepoScanPhase::Complete,
-        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        files_discovered,
-        files_scanned,
-        cards_found,
-        last_path,
-        completed: false,
-        partial: true,
-        stop_reason: RepoStopReason::MaxCards,
-        cap: Some(cap),
-        file_timings,
-        output_bytes: None,
-    }
+    progress.finish(output, timings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{AnalysisMode, DiffSource, DiscoveryOptions, PolicyMode, Scope};
+    use crate::api::{
+        AnalysisMode, DiffSource, DiscoveryOptions, PolicyMode, RepoScanPhase, RepoStopReason,
+        Scope,
+    };
     use crate::domain::{
         CardId, HazardKind, OperationFamily, Priority, ProofPath, ReviewCard, ReviewClass,
         UnsafeSiteKind, WitnessKind, WitnessRoute,
@@ -7413,7 +7082,7 @@ evidence = "test fixture"
     /// all files that were scanned.  With spread-aware selection all candidate
     /// files are scanned before the cap selection is applied, so timing data
     /// reflects every scanned file and must satisfy `timings.len() == files_scanned`.
-    /// Drift-lock: drop file_timings emission from repo_status_capped → RED.
+    /// Drift-lock: drop file_timings emission for a capped run → RED.
     #[test]
     fn per_file_timings_partial_when_scan_capped_at_max_cards() -> Result<(), String> {
         let root = unique_temp_dir("unsafe-review-timings-capped")?;
@@ -7486,7 +7155,7 @@ evidence = "test fixture"
     /// Old behaviour: file A gets both cards, file Z gets zero.
     /// New behaviour: file A gets one card, file Z gets one card.
     ///
-    /// Drift-lock: revert spread_select_cards → file_z card disappears → RED.
+    /// Drift-lock: revert spread-aware card selection → file_z card disappears → RED.
     #[test]
     fn spread_aware_cap_gives_representative_card_to_each_file() -> Result<(), String> {
         let root = unique_temp_dir("unsafe-review-spread-cap")?;

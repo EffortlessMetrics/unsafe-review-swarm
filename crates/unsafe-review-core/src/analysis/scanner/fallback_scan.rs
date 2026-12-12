@@ -14,20 +14,19 @@ pub(super) fn sites(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
+    masked: &[String],
     dispatch: &mut super::disposition::FallbackDispatch<'_>,
-    seen: &mut BTreeSet<(usize, String, String)>,
+    seen: &mut BTreeSet<super::SiteKey>,
 ) -> Vec<ScannedSite> {
     let syntax_sites: &[_] = dispatch.syntax_sites;
     let syntax_index = dispatch.syntax_index;
     let nonnull: &super::disposition::NonNullDecisions = dispatch.nonnull;
-    let in_unsafe_block = unsafe_block_scope_per_line(lines);
+    let in_unsafe_block = unsafe_block_scope_per_line(masked);
     let mut out = Vec::new();
-    let mut line_comment_state = super::LineCommentState::default();
     for (idx, raw) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw.trim();
-        let detection_line = line_for_text_detection(raw, &mut line_comment_state);
-        let detection_trimmed = detection_line.trim();
+        let detection_trimmed = masked[idx].trim();
         if detection_trimmed.is_empty() {
             continue;
         }
@@ -75,41 +74,9 @@ pub(super) fn sites(
                 (kind, family)
             }
         };
-        // Gate bare-name call-site families on syntactic unsafe scope.
-        // These operations are only legal inside `unsafe { }` blocks or `unsafe fn`
-        // bodies by Rust's rules.  A same-named call outside both is a safe method
-        // and must not produce a ReviewCard (mirrors the scanner.rs CALL_EXPR arm gate).
-        //
-        // Families covered:
-        // - PointerArithmetic     (.add/.offset/.sub on raw pointers)
-        // - VecSetLen             (vec.set_len(n))
-        // - SliceFromRawParts     (slice::from_raw_parts / _mut)
-        // - MaybeUninitAssumeInit (assume_init and variants)
-        // - StrFromUtf8Unchecked  (str::from_utf8_unchecked)
-        // - Zeroed                (mem::zeroed)
-        // - UnwrapUnchecked       (Option/Result::unwrap_unchecked)
-        // - NonNullUnchecked      (NonNull::new_unchecked)
-        // - UnreachableUnchecked  (hint::unreachable_unchecked)
-        // - DropInPlace           (ptr::drop_in_place)
-        // - BoxFromRaw            (Box::from_raw; bare `from_raw` also spells safe
-        //                          constructors, so the scope gate separates them)
-        if kind == UnsafeSiteKind::Operation
-            && matches!(
-                family,
-                OperationFamily::PointerArithmetic
-                    | OperationFamily::VecSetLen
-                    | OperationFamily::SliceFromRawParts
-                    | OperationFamily::MaybeUninitAssumeInit
-                    | OperationFamily::StrFromUtf8Unchecked
-                    | OperationFamily::Zeroed
-                    | OperationFamily::UnwrapUnchecked
-                    | OperationFamily::NonNullUnchecked
-                    | OperationFamily::UnreachableUnchecked
-                    | OperationFamily::DropInPlace
-                    | OperationFamily::BoxFromRaw
-            )
-            && !in_unsafe_block[idx]
-            && !line_is_in_unsafe_fn(lines, idx)
+        if super::needs_unsafe_scope(&kind, &family)
+            && (syntax_index.rejected_by_scope(line_no, &family)
+                || (!in_unsafe_block[idx] && !line_is_in_unsafe_fn(lines, idx)))
         {
             continue;
         }
@@ -125,8 +92,8 @@ pub(super) fn sites(
         }) {
             continue;
         }
-        seen.insert(site_key(line_no, &kind, &family));
-        if let Some(site) = scan_site::fallback_site(scan_site::FallbackSiteInput {
+        let key = site_key(line_no, &kind, &family);
+        let site = scan_site::fallback_site(scan_site::FallbackSiteInput {
             rel,
             diff,
             repo_mode,
@@ -137,7 +104,11 @@ pub(super) fn sites(
             detection_trimmed,
             kind,
             family,
-        }) {
+        });
+        if syntax_index.has_multiple_spans(&key) {
+            dispatch.split_fallbacks.push(site);
+        } else {
+            seen.insert(key);
             out.push(site);
         }
     }
@@ -153,17 +124,14 @@ pub(super) fn sites(
 ///   previous `unsafe {`, or
 /// - `unsafe {` appears somewhere on the same line before the operation marker would
 ///   appear (conservatively: if any `unsafe {` is opened on this line we mark it true).
-fn unsafe_block_scope_per_line(lines: &[&str]) -> Vec<bool> {
+fn unsafe_block_scope_per_line(lines: &[String]) -> Vec<bool> {
     let mut result = vec![false; lines.len()];
     // Stack of brace depths *before* the matching `unsafe {` was opened.
     // The line is in scope when current brace_depth > *stack.last().
     let mut unsafe_stack: Vec<usize> = Vec::new();
     let mut brace_depth: usize = 0;
-    let mut state = super::LineCommentState::default();
 
-    for (idx, raw) in lines.iter().enumerate() {
-        let detection = line_for_text_detection(raw, &mut state);
-
+    for (idx, detection) in lines.iter().enumerate() {
         // Is this line already in scope from a previous `unsafe {`?
         let already_in_scope = unsafe_stack
             .last()
@@ -181,7 +149,10 @@ fn unsafe_block_scope_per_line(lines: &[&str]) -> Vec<bool> {
                 '{' => {
                     // Look at what precedes this `{` on the current detection text.
                     let before = detection[..byte_idx].trim_end();
-                    if before.ends_with("unsafe") {
+                    if before
+                        .strip_suffix("unsafe")
+                        .is_some_and(super::starts_unsafe_keyword)
+                    {
                         unsafe_stack.push(brace_depth);
                         opened_unsafe_this_line = true;
                     }
@@ -272,7 +243,7 @@ fn is_comment_line(line: &str) -> bool {
 
 struct FallbackShadowInput<'a> {
     lines: &'a [&'a str],
-    syntax_sites: &'a [super::DetectedSyntaxSite],
+    syntax_sites: &'a [super::DetectedSyntaxSite<'a>],
     syntax_index: &'a SyntaxSiteIndex,
     idx: usize,
     line_no: usize,
@@ -282,6 +253,19 @@ struct FallbackShadowInput<'a> {
 }
 
 fn fallback_is_shadowed_by_syntax(input: FallbackShadowInput<'_>) -> bool {
+    // A continued method can match again on its own physical line.
+    // The parser retains the owner and exact start of the expression.
+    if *input.kind == UnsafeSiteKind::Operation
+        && (input.detection_trimmed.starts_with('.') || input.detection_trimmed.starts_with("::"))
+        && input.syntax_sites.iter().any(|site| {
+            site.kind == *input.kind
+                && site.family == *input.family
+                && site.line < input.line_no
+                && input.line_no <= site.end_line
+        })
+    {
+        return true;
+    }
     syntax_site_covers_fallback(input.syntax_sites, input.line_no, input.kind, input.family)
         || (*input.kind == UnsafeSiteKind::Operation
             && *input.family == OperationFamily::Transmute
@@ -305,4 +289,32 @@ fn fallback_is_shadowed_by_syntax(input: FallbackShadowInput<'_>) -> bool {
             && input
                 .syntax_index
                 .covers_specific_operation(input.line_no, input.lines, input.idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsafe_block_scope_per_line;
+
+    #[test]
+    fn fallback_scope_opens_only_for_the_keyword_and_ends_at_its_own_brace() {
+        let lines = [
+            "if is_unsafe {",
+            "    if r#unsafe {",
+            "        let value = unsafe{",
+            "            ptr.read()",
+            "        };",
+            "    }",
+            "}",
+            "if !δunsafe { quiet(); }",
+            "consume(unsafe    { ptr.read() });",
+            "after();",
+        ]
+        .map(String::from);
+        assert_eq!(
+            unsafe_block_scope_per_line(&lines),
+            [
+                false, false, true, true, true, false, false, false, true, false
+            ]
+        );
+    }
 }

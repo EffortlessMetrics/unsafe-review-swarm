@@ -315,6 +315,7 @@ mod tests {
 
     fn ffi_site(bound: Option<&str>, after: &[&str]) -> ScannedSite {
         ScannedSite {
+            in_scope: true,
             site: UnsafeSite {
                 location: SourceLocation::new(PathBuf::from("src/lib.rs"), 7, 5),
                 kind: UnsafeSiteKind::FfiCall,

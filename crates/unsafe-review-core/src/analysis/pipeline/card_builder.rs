@@ -1,8 +1,8 @@
 use crate::analysis::{classify, evidence, obligations, receipts, witness};
 use crate::domain::{
     ContractEvidence, GENERIC_GUARD_MISSING_MESSAGE, MissingEvidence, NextAction,
-    ObligationEvidence, OperationFamily, Priority, ProofPath, ReviewCard, ReviewClass, WitnessKind,
-    WitnessRoute,
+    ObligationEvidence, OperationFamily, Priority, ProofPath, ReviewCard, ReviewClass,
+    WitnessEvidence, WitnessKind, WitnessRoute,
 };
 
 const GENERIC_DISCHARGE_SUMMARIES: &[&str] = &[
@@ -49,20 +49,31 @@ fn guard_missing_message(evidence: &[ObligationEvidence]) -> String {
     }
 }
 
-pub(super) struct CardBuildContext<'a> {
-    pub reach_sources: &'a evidence::ReachSources<'a>,
+pub(super) struct CardBuildContext<'a, 'source> {
+    pub reach_sources: &'a evidence::ReachSources<'source>,
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
-    pub identity_counts: &'a mut std::collections::BTreeMap<String, usize>,
+    pub identity_counts: &'a mut super::card_identity::IdentityCounts,
+    pub outside_diff_ids: &'a mut std::collections::BTreeSet<String>,
     pub tree_facts: &'a receipts::CurrentTreeFacts,
 }
 
 pub(super) fn build_card(
-    ctx: &mut CardBuildContext<'_>,
+    ctx: &mut CardBuildContext<'_, '_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
-) -> ReviewCard {
+) -> Option<ReviewCard> {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);
+    // Count identities in the same source order as a full scan. A site
+    // outside the hunk can still establish presence, including when it
+    // precedes an otherwise identical site in the diff.
+    let id = ctx
+        .identity_counts
+        .card_id(ctx.package, &scanned_site, &hazards, ctx.policy_state);
+    if !scanned_site.in_scope {
+        ctx.outside_diff_ids.insert(id.0);
+        return None;
+    }
     let mut obligations = obligations::obligations_for(&scanned_site.operation.family);
     if scanned_site.operation.family == OperationFamily::Ffi {
         obligations.extend(obligations::ffi_return_value_obligation(
@@ -74,28 +85,35 @@ pub(super) fn build_card(
         .unwrap_or_else(|| contract.clone());
     let (static_reach, related_tests) =
         ctx.reach_sources.lookup(scanned_site.site.owner.as_deref());
-    let id =
-        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
-    // Probe routes from static reach carry the same commands as the final
-    // routes (`reached` only adjusts reason text), so the invocation digest
-    // re-derived here is stable regardless of receipt-augmented reach.
-    let probe_routes = witness::routes_for(
-        &hazards,
-        scanned_site.site.owner.as_ref(),
-        static_reach.state != "unreached",
-    );
-    let current = receipts::current_binding_for_parts(
-        &id.0,
-        scanned_site.operation.family.as_str(),
-        scanned_site.site.owner.as_deref(),
-        &scanned_site.site.location.file,
-        &scanned_site.site.snippet,
-        &probe_routes,
-        ctx.tree_facts,
-    );
-    let reach = ctx
-        .receipt_index
-        .reach_evidence_for(&id, static_reach, &current);
+    let owner = scanned_site.site.owner.as_ref();
+    let reached = static_reach.state != "unreached";
+    let mut routes = witness::routes_for(&hazards, owner, reached);
+    // Invocation parsing and subject hashes are only needed to compare
+    // saved receipts. A reach import can change route explanations, while
+    // the routed commands used for the binding stay identical.
+    let (reach, witness_evidence) = if ctx.receipt_index.contains(&id) {
+        let current = receipts::current_binding_for_parts(
+            &id.0,
+            scanned_site.operation.family.as_str(),
+            scanned_site.site.owner.as_deref(),
+            &scanned_site.site.location.file,
+            &scanned_site.site.snippet,
+            &routes,
+            ctx.tree_facts,
+        );
+        let reach = ctx
+            .receipt_index
+            .reach_evidence_for(&id, static_reach, &current);
+        if !reached && reach.state != "unreached" {
+            routes = witness::routes_for(&hazards, owner, true);
+        }
+        let witness = ctx
+            .receipt_index
+            .witness_evidence_for(&id, &routes, &current);
+        (reach, witness)
+    } else {
+        (static_reach, WitnessEvidence::missing())
+    };
     let mut obligation_evidence = evidence::obligation_evidence(
         &scanned_site,
         &obligations,
@@ -103,11 +121,6 @@ pub(super) fn build_card(
         &reach,
     );
     let discharge = evidence::summarize_discharge(&obligation_evidence);
-    let routes = witness::routes_for(
-        &hazards,
-        scanned_site.site.owner.as_ref(),
-        reach.state != "unreached",
-    );
     let (mut class, mut priority, confidence) =
         classify::classify(&hazards, &contract_for_classification, &discharge, &reach);
     let mut missing = Vec::new();
@@ -139,10 +152,6 @@ pub(super) fn build_card(
         .iter()
         .filter_map(|route| route.command.clone())
         .collect::<Vec<_>>();
-
-    let witness_evidence = ctx
-        .receipt_index
-        .witness_evidence_for(&id, &routes, &current);
 
     if witness_evidence.present {
         for evidence in &mut obligation_evidence {
@@ -241,7 +250,7 @@ pub(super) fn build_card(
         ));
     }
 
-    ReviewCard {
+    Some(ReviewCard {
         id,
         class,
         priority,
@@ -260,7 +269,7 @@ pub(super) fn build_card(
         routes,
         next_action,
         related_tests,
-    }
+    })
 }
 
 fn proof_path_for(class: &ReviewClass, routes: &[WitnessRoute]) -> ProofPath {

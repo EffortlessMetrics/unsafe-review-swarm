@@ -8,6 +8,34 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn init_replaces_a_stale_output_link_without_editing_the_reviewed_source()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.0.join("reviewed");
+    let out = temp.0.join("proposal");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(&out)?;
+    let source = root.join("src/lib.rs");
+    let original = "pub fn original() {}\n";
+    fs::write(&source, original)?;
+    let proposal = out.join("unsafe-review-init.json");
+    std::os::unix::fs::symlink(&source, &proposal)?;
+    let output = checked(
+        Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args(["init", "--format", "json", "--root"])
+            .arg(&root)
+            .arg("--out")
+            .arg(&out),
+    )?;
+    assert_eq!(fs::read_to_string(source)?, original);
+    assert!(!proposal.is_symlink());
+    assert_eq!(fs::read(&proposal)?, output.stdout);
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(json["writes_repository"], false);
+    Ok(())
+}
+
+#[test]
 fn staged_facade_discovers_init_and_repeats_foreign_root_handoff() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let bin = temp.0.join("prefix/bin");

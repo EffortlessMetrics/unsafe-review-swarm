@@ -133,13 +133,19 @@ pub(super) fn print_first_pr_report(report: FirstPrReport<'_>) -> Result<(), Str
     })
 }
 
-pub(super) fn format_pr_front_panel(report: &FirstPrReport<'_>) -> String {
-    let summary = &report.output.summary;
-    let scan_status = if summary.scan_capped {
+fn scan_status(output: &AnalyzeOutput) -> &'static str {
+    if output.summary.scan_capped {
         "partial (card cap reached)"
+    } else if !output.complete_for_declared_scope() {
+        "partial"
     } else {
         "complete"
-    };
+    }
+}
+
+pub(super) fn format_pr_front_panel(report: &FirstPrReport<'_>) -> String {
+    let summary = &report.output.summary;
+    let scan_status = scan_status(report.output);
     let (selected, omitted, omitted_reason) = comment_plan_selection(report.comment_plan);
     let mut out = String::new();
     let _ = writeln!(out, "unsafe-review pr");
@@ -159,8 +165,10 @@ pub(super) fn format_pr_front_panel(report: &FirstPrReport<'_>) -> String {
         summary.inherited_gaps
     );
     let _ = writeln!(out, "{}", report.movement_line);
-    if let Some(notice) = summary.capped_scan_notice() {
+    if let Some(notice) = summary.scan_notice() {
         let _ = writeln!(out, "Limitation: {notice}");
+    }
+    if summary.scan_capped {
         let _ = writeln!(
             out,
             "Retry without cap: {}",
@@ -692,11 +700,7 @@ pub(super) fn format_first_pr_overview(
             "open actionable gaps",
         ),
     );
-    let scan_status = if output.summary.scan_capped {
-        "partial (card cap reached)"
-    } else {
-        "complete"
-    };
+    let scan_status = scan_status(output);
     let _ = writeln!(
         out,
         "- Evidence movement: new {}, worsened {}, improved {}, resolved {}, inherited {}; scan status: {scan_status}",
@@ -709,8 +713,10 @@ pub(super) fn format_first_pr_overview(
     let _ = writeln!(out, "{movement_line}");
     // Without this line a capped run is byte-identical to a complete one that
     // genuinely found fewer gaps (#2006).
-    if let Some(notice) = output.summary.capped_scan_notice() {
+    if let Some(notice) = output.summary.scan_notice() {
         let _ = writeln!(out, "- {notice}");
+    }
+    if output.summary.scan_capped {
         let _ = writeln!(
             out,
             "- Retry without cap: {}",

@@ -58,6 +58,27 @@ the existing required fields (`card_id`, `owner`, `reason`, `evidence`,
 `review_after` date. `baseline init` never marks anything safe; it records that a
 gap pre-existed.
 
+New baseline entries also carry `source_package` and `source_file` together.
+The latter is a relative path within the scan root. These fields reserve a
+counted ID for its original source when multiple paths or package names
+normalize to the same prefix. Matching still requires the exact counted ID.
+Legacy entries without the pair remain readable. Ambiguous legacy paths
+cannot confer baseline credit. The same restriction applies to resolution
+when the scan cannot account for the recorded source or a duplicate subject
+survives outside a diff window.
+
+When a whole-line card splits into distinct operations, the optional JSON
+field `summary.split_operation_subjects` maps the old subject to the
+individual subjects, omitting occurrence counters. This mapping prevents
+false resolution of the old entry. It grants no baseline or witness credit.
+If the opposite scan contains the old subject, one-sided members of that
+group have unknown movement. Two scans with the same grouping remain
+comparable. A complete scan can still confirm removal of the operations.
+
+Repeating `baseline init` retains previously recorded floors and adds coverage
+for newly captured debt. Explicit `baseline add` updates its selected entry.
+A malformed ledger must not be silently replaced by an empty ledger.
+
 `baseline init --dry-run` previews this same plan without writing the ledger or
 snapshot. The preview is read-only and may use `--format json` for automation;
 human and JSON output carry the same card identities, locations, proposed paths,

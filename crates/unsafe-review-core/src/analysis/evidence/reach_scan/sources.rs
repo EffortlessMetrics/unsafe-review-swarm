@@ -1,64 +1,138 @@
-//! The test file set belongs to one analysis. Never reuse it across scans.
-//! The cap limits retained source bytes, not the files eligible for evidence.
+//! The source inventory and its call index live for a single request. The
+//! budget limits retained data, never the files eligible as test evidence.
 
-use std::borrow::Cow;
+use super::{is_pure_test_file, visit_test_calls};
+use crate::domain::RelatedTest;
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const TEXT_BUDGET: usize = 16 * 1024 * 1024;
 
-struct TestFile {
-    path: PathBuf,
-    text: Option<String>,
-}
-
 pub(crate) struct ReachSources<'a> {
     root: &'a Path,
+    paths: &'a [PathBuf],
     budget: usize,
-    files: OnceCell<Vec<TestFile>>,
+    index: OnceCell<CallIndex<'a>>,
+}
+
+#[derive(Default)]
+struct CallIndex<'a> {
+    by_owner: BTreeMap<String, Vec<RelatedTest>>,
+    uncached: Vec<&'a Path>,
 }
 
 impl<'a> ReachSources<'a> {
-    pub(crate) fn new(root: &'a Path) -> Self {
+    /// Discovery already applied ignores, file limits and scope selection.
+    pub(crate) fn new(root: &'a Path, paths: &'a [PathBuf]) -> Self {
         Self {
             root,
+            paths,
             budget: TEXT_BUDGET,
-            files: OnceCell::new(),
+            index: OnceCell::new(),
         }
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Path, Cow<'_, str>)> {
-        let files = self
-            .files
-            .get_or_init(|| self.discover().unwrap_or_default());
-        files.iter().filter_map(|file| {
-            let text = match &file.text {
-                Some(text) => Cow::Borrowed(text.as_str()),
-                None => Cow::Owned(read_test(self.root, &file.path)?),
-            };
-            Some((file.path.as_path(), text))
-        })
+    #[cfg(test)]
+    pub(super) fn initialized(&self) -> bool {
+        self.index.get().is_some()
     }
 
-    fn discover(&self) -> std::io::Result<Vec<TestFile>> {
-        let mut paths = Vec::new();
-        visit(self.root, Path::new(""), &mut paths)?;
-        paths.sort();
-        let mut remaining = self.budget;
-        let mut files = Vec::new();
-        for path in paths {
-            let Some(text) = read_test(self.root, &path) else {
+    pub(super) fn related_tests(&self, owner: &str) -> Vec<RelatedTest> {
+        let index = self.index.get_or_init(|| self.build_index());
+        let mut tests = index.by_owner.get(owner).cloned().unwrap_or_default();
+        for &path in &index.uncached {
+            let Some(text) = read_test(self.root, path) else {
                 continue;
             };
-            let text = remaining.checked_sub(text.capacity()).map(|left| {
-                remaining = left;
-                text
+            if !text.contains(owner) {
+                continue;
+            }
+            let mut first = None;
+            visit_test_calls(&text, is_pure_test_file(path), |candidate, name, line| {
+                if owner == candidate && first.is_none() {
+                    first = Some(related_test(path, owner, name, line));
+                }
             });
-            files.push(TestFile { path, text });
+            tests.extend(first);
         }
-        Ok(files)
+        if !index.uncached.is_empty() {
+            tests.sort_unstable_by(|a, b| Path::new(&a.file).cmp(Path::new(&b.file)));
+        }
+        tests
     }
+
+    fn build_index(&self) -> CallIndex<'a> {
+        let mut index = CallIndex::default();
+        let mut remaining = self.budget;
+        // Output is in path order, independent of source-first scan priority.
+        let mut paths: Vec<_> = self.paths.iter().collect();
+        paths.sort_unstable();
+        paths.dedup();
+        for path in paths {
+            let Some(text) = read_test(self.root, path) else {
+                continue;
+            };
+            // Never retain raw source or a partial set of calls for a file.
+            let Some((calls, cost)) = file_calls(path, &text, remaining) else {
+                index.uncached.push(path);
+                continue;
+            };
+            remaining -= cost;
+            for (name, test) in calls {
+                index.by_owner.entry(name).or_default().push(test);
+            }
+        }
+        index
+    }
+}
+
+fn related_test(
+    path: &Path,
+    owner: &str,
+    name: Option<&(String, usize)>,
+    line: usize,
+) -> RelatedTest {
+    let (name, line) = name
+        .cloned()
+        .unwrap_or_else(|| (format!("calls {owner}"), line));
+    RelatedTest {
+        name,
+        line,
+        file: path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+/// Charge at least the input size, as for the old source inventory. For
+/// very dense input also count the retained keys and locations. This is a
+/// payload budget, not a limit on the allocator or transient parsing space.
+fn file_calls(
+    path: &Path,
+    text: &str,
+    budget: usize,
+) -> Option<(BTreeMap<String, RelatedTest>, usize)> {
+    if text.len() > budget {
+        return None;
+    }
+    let mut calls = BTreeMap::new();
+    let mut cost = 0_usize;
+    visit_test_calls(text, is_pure_test_file(path), |owner, name, line| {
+        if cost > budget || calls.contains_key(owner) {
+            return;
+        }
+        let test = related_test(path, owner, name, line);
+        cost = cost.saturating_add(
+            size_of::<(String, Vec<RelatedTest>, RelatedTest)>()
+                + owner.len()
+                + test.name.capacity()
+                + test.file.capacity(),
+        );
+        if cost <= budget {
+            calls.insert(owner.to_string(), test);
+        }
+    });
+    (cost <= budget).then_some((calls, cost.max(text.len())))
 }
 
 fn read_test(root: &Path, path: &Path) -> Option<String> {
@@ -77,31 +151,14 @@ fn read_test(root: &Path, path: &Path) -> Option<String> {
     (path.to_string_lossy().contains("test") || text.contains("#[test]")).then_some(text)
 }
 
-fn visit(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in fs::read_dir(root.join(dir))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let rel = dir.join(&name);
-        // Never traverse directory links or read a linked file as test evidence.
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            if !matches!(
-                name.to_str(),
-                Some(".git" | "target" | ".unsafe-review" | ".rails" | "node_modules")
-            ) {
-                visit(root, &rel, out)?;
-            }
-        } else if kind.is_file() && rel.extension().is_some_and(|ext| ext == "rs") {
-            out.push(rel);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::write_temp_source;
     use super::*;
+
+    fn paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::input::workspace::discover_rust_files(root, &crate::api::DiscoveryOptions::default())
+    }
 
     #[test]
     fn reach_inventory_is_lazy_and_fresh_between_analyses() -> Result<(), String> {
@@ -113,9 +170,10 @@ mod tests {
                 ("tests/comment.rs", "// target();"),
             ],
         )?;
-        let sources = ReachSources::new(&root);
+        let files = paths(&root)?;
+        let sources = ReachSources::new(&root, &files);
         assert_eq!(sources.lookup(None).0.state, "unknown");
-        assert!(sources.files.get().is_none());
+        assert!(sources.index.get().is_none());
         let (_, tests) = sources.lookup(Some("target"));
         assert_eq!(
             tests.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
@@ -125,7 +183,10 @@ mod tests {
         // A second owner in this request sees the already acquired bytes.
         assert_eq!(sources.lookup(Some("second")).0.state, "owner_reached");
         assert_eq!(
-            ReachSources::new(&root).lookup(Some("second")).0.state,
+            ReachSources::new(&root, &files)
+                .lookup(Some("second"))
+                .0
+                .state,
             "unreached"
         );
         let _ = fs::remove_dir_all(root);
@@ -141,18 +202,82 @@ mod tests {
                 ("src/a.rs", "#[test] fn a() { target(); }"),
             ],
         )?;
+        let files = paths(&root)?;
         let sources = ReachSources {
             budget: 0,
-            ..ReachSources::new(&root)
+            ..ReachSources::new(&root, &files)
         };
+        let (_, tests) = sources.lookup(Some("target"));
+        assert_eq!(
+            tests
+                .iter()
+                .map(|test| test.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert!(
             sources
-                .iter()
-                .all(|(_, text)| matches!(text, Cow::Owned(_)))
+                .index
+                .get()
+                .is_some_and(|index| index.uncached.len() == 2 && index.by_owner.is_empty())
         );
-        assert_eq!(sources.lookup(Some("target")).1.len(), 2);
         let _ = fs::remove_dir_all(root);
         Ok(())
+    }
+
+    #[test]
+    fn reach_partial_budget_preserves_path_order_and_first_qualifying_call() -> Result<(), String> {
+        let short = "#[test] fn b() { target(); }\n";
+        let long = format!(
+            "#[test] fn a() {{ first(); target(); }}\n#[test] fn later() {{ target(); }}\n// {}",
+            "long input".repeat(200)
+        );
+        let root = write_temp_source(
+            "reach-some-indexed",
+            &[("tests/a.rs", &long), ("tests/b.rs", short)],
+        )?;
+        let files = paths(&root)?;
+        let sources = ReachSources {
+            budget: 1024,
+            ..ReachSources::new(&root, &files)
+        };
+        let first = sources.lookup(Some("target")).1;
+        assert_eq!(
+            first,
+            ReachSources::new(&root, &files).lookup(Some("target")).1
+        );
+        assert_eq!(
+            first.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(sources.index.get().is_some_and(|index| {
+            index.uncached == [Path::new("tests/a.rs")] && index.by_owner.contains_key("target")
+        }));
+        assert_eq!(sources.lookup(Some("first")).1.len(), 1);
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn reach_dense_file_never_commits_an_incomplete_index() -> Result<(), String> {
+        let text = "#[test] fn a() { first(); second(); third(); fourth(); fifth(); }";
+        let root = write_temp_source("reach-dense", &[("tests/test.rs", text)])?;
+        let files = paths(&root)?;
+        let sources = ReachSources {
+            budget: 256,
+            ..ReachSources::new(&root, &files)
+        };
+        for owner in ["first", "second", "third", "fourth", "fifth"] {
+            let tests = sources.lookup(Some(owner)).1;
+            assert_eq!(tests.len(), 1, "{owner}");
+            assert_eq!(tests[0].name, "a");
+        }
+        assert!(
+            sources
+                .index
+                .get()
+                .is_some_and(|index| { index.uncached.len() == 1 && index.by_owner.is_empty() })
+        );
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
     }
 
     #[cfg(unix)]
@@ -164,18 +289,33 @@ mod tests {
             "reach-new-link",
             &[("tests/call.rs", "fn t() { target(); }")],
         )?;
+        let files = paths(&root)?;
         let sources = ReachSources {
             budget: 0,
-            ..ReachSources::new(&root)
+            ..ReachSources::new(&root, &files)
         };
-        assert!(matches!(sources.iter().next(), Some((_, Cow::Owned(_)))));
+        assert_eq!(sources.lookup(Some("target")).0.state, "unreached");
+        assert!(
+            sources
+                .index
+                .get()
+                .is_some_and(|index| index.uncached.len() == 1)
+        );
         let file = root.join("tests/call.rs");
         fs::remove_file(&file).map_err(|e| e.to_string())?;
         symlink(other.join("tests/call.rs"), &file).map_err(|e| e.to_string())?;
-        assert_eq!(sources.iter().count(), 0, "file replaced by a link");
+        assert_eq!(
+            sources.lookup(Some("target")).1.len(),
+            0,
+            "file replaced by a link"
+        );
         fs::remove_dir_all(root.join("tests")).map_err(|e| e.to_string())?;
         symlink(other.join("tests"), root.join("tests")).map_err(|e| e.to_string())?;
-        assert_eq!(sources.iter().count(), 0, "parent replaced by a link");
+        assert_eq!(
+            sources.lookup(Some("target")).1.len(),
+            0,
+            "parent replaced by a link"
+        );
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(other);
         Ok(())
@@ -197,7 +337,8 @@ mod tests {
         ] {
             symlink(from, root.join("tests").join(to)).map_err(|e| e.to_string())?;
         }
-        let sources = ReachSources::new(&root);
+        let files = paths(&root)?;
+        let sources = ReachSources::new(&root, &files);
         assert_eq!(sources.lookup(Some("target")).0.state, "unreached");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(other);

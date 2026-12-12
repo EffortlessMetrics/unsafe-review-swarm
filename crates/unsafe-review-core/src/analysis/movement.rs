@@ -12,7 +12,7 @@
 use crate::api::{AnalyzeOutput, Scope};
 use crate::domain::ReviewCard;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Base/head movement verdict for one canonical subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,7 +86,7 @@ pub struct MovementReport {
 /// Canonical subject identity: the card identity without the per-run
 /// `-cN` counter suffix, which restarts every analysis and must never
 /// distinguish the same subject across base and head.
-fn subject_base(id: &str) -> &str {
+pub(crate) fn subject_base(id: &str) -> &str {
     match id.rsplit_once("-c") {
         Some((base, count))
             if !base.is_empty()
@@ -99,15 +99,6 @@ fn subject_base(id: &str) -> &str {
     }
 }
 
-/// Whether one analysis side is complete enough to trust absence.
-/// A capped scan or unresolved/rejected diff files mean the scan may have
-/// missed cards; absence there proves nothing.
-fn side_complete(output: &AnalyzeOutput) -> bool {
-    !output.summary.scan_capped
-        && output.unresolved_diff_files.is_empty()
-        && output.rejected_diff_files.is_empty()
-}
-
 /// Whether an analysis side covered `file`: a repo-scope analysis scans
 /// everything; a diff-scoped analysis covers only its candidate files.
 /// Both disappearance directions consult this so a narrow scan can neither
@@ -117,6 +108,29 @@ fn side_covers_file(side: &AnalyzeOutput, file: &std::path::Path) -> bool {
         return true;
     }
     side.diff_scoped_files.contains(file)
+}
+
+/// Restrict uncertainty to subjects whose older grouping actually
+/// occurs on the other side. Two current scans stay fully comparable.
+pub(crate) fn regrouped_subjects<'a>(
+    splits: &BTreeMap<String, BTreeSet<String>>,
+    other_ids: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut uncertain = BTreeSet::new();
+    if !splits.is_empty() {
+        for subject in other_ids.map(subject_base) {
+            if let Some(members) = splits.get(subject)
+                && uncertain.insert(subject.to_string())
+            {
+                uncertain.extend(members.iter().cloned());
+            }
+        }
+    }
+    uncertain
+}
+
+pub(super) fn outside_subjects(ids: &BTreeSet<String>) -> BTreeSet<&str> {
+    ids.iter().map(|id| subject_base(id)).collect()
 }
 
 /// Evidence movement between two cards for the same subject.
@@ -211,8 +225,20 @@ fn obligation_keys_match(before: &ReviewCard, after: &ReviewCard) -> bool {
 /// subjects and obligation-set drift yield Unknown, never a forced
 /// introduced/resolved pair.
 pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -> MovementReport {
-    let base_complete = side_complete(base);
-    let head_complete = side_complete(head);
+    let evidence_limited =
+        !base.summary.scan_limitations.is_empty() || !head.summary.scan_limitations.is_empty();
+    let base_complete = base.can_confirm_absence();
+    let head_complete = head.can_confirm_absence();
+    let mut regrouped = regrouped_subjects(
+        &base.summary.split_operation_subjects,
+        head.cards.iter().map(|card| card.id.0.as_str()),
+    );
+    regrouped.extend(regrouped_subjects(
+        &head.summary.split_operation_subjects,
+        base.cards.iter().map(|card| card.id.0.as_str()),
+    ));
+    let outside_base = outside_subjects(&base.summary.outside_diff_ids);
+    let outside_head = outside_subjects(&head.summary.outside_diff_ids);
     let mut base_by_subject: BTreeMap<String, Vec<&ReviewCard>> = BTreeMap::new();
     for card in &base.cards {
         base_by_subject
@@ -242,12 +268,22 @@ pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -
     let mut inherited = 0usize;
     let mut unknown = 0usize;
     for subject in keys {
-        let base_cards: Vec<&ReviewCard> =
-            base_by_subject.get(&subject).cloned().unwrap_or_default();
-        let head_cards: Vec<&ReviewCard> =
-            head_by_subject.get(&subject).cloned().unwrap_or_default();
-        let entry = match (base_cards.as_slice(), head_cards.as_slice()) {
-            ([base_card], [head_card]) => compare_subject(&subject, base_card, head_card),
+        let base_cards = base_by_subject.get(&subject).map_or(&[][..], Vec::as_slice);
+        let head_cards = head_by_subject.get(&subject).map_or(&[][..], Vec::as_slice);
+        let entry = match (base_cards, head_cards) {
+            _ if (base_cards.is_empty() || head_cards.is_empty()) && regrouped.contains(&subject) => unknown_entry(
+                &subject, base_cards, head_cards,
+                "a whole-line card corresponds to separate operations, so movement is unknown",
+            ),
+            _ if outside_base.contains(subject.as_str()) || outside_head.contains(subject.as_str()) => unknown_entry(
+                &subject, base_cards, head_cards,
+                "at least one occurrence is outside the diff window, so movement is unknown",
+            ),
+            ([base_card], [head_card]) if base_card.site.location.file != head_card.site.location.file => unknown_entry(
+                &subject, base_cards, head_cards,
+                "the subject refers to different source files, so movement is unknown",
+            ),
+            ([base_card], [head_card]) => compare_subject(&subject, base_card, head_card, evidence_limited),
             ([], [head_card]) if base_complete
                 && side_covers_file(base, &head_card.site.location.file) =>
             {
@@ -279,37 +315,37 @@ pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -
             ([], [_]) if !base_complete => unknown_entry(
                 &subject,
                 &[],
-                head_cards.as_slice(),
+                head_cards,
                 "the base analysis is incomplete, so a head-only subject cannot be introduced",
             ),
             ([], [_]) => unknown_entry(
                 &subject,
                 &[],
-                head_cards.as_slice(),
+                head_cards,
                 "the base analysis did not cover the subject's file, so a head-only subject cannot be introduced",
             ),
             ([], _) => unknown_entry(
                 &subject,
                 &[],
-                head_cards.as_slice(),
+                head_cards,
                 "duplicate subject identity at head prevents a clean verdict",
             ),
             (_, []) if !head_complete => unknown_entry(
                 &subject,
-                base_cards.as_slice(),
+                base_cards,
                 &[],
                 "the head analysis is incomplete, so a base-only subject cannot be resolved",
             ),
             (_, []) => unknown_entry(
                 &subject,
-                base_cards.as_slice(),
+                base_cards,
                 &[],
                 "the head analysis did not cover the subject's file, so a base-only subject cannot be resolved",
             ),
             _ => unknown_entry(
                 &subject,
-                base_cards.as_slice(),
-                head_cards.as_slice(),
+                base_cards,
+                head_cards,
                 "duplicate subject identity on base, head, or both prevents a clean verdict",
             ),
         };
@@ -371,7 +407,12 @@ fn ledger_of(card: &ReviewCard) -> (String, String) {
     )
 }
 
-fn compare_subject(subject: &str, before: &ReviewCard, after: &ReviewCard) -> SubjectMovementEntry {
+fn compare_subject(
+    subject: &str,
+    before: &ReviewCard,
+    after: &ReviewCard,
+    evidence_limited: bool,
+) -> SubjectMovementEntry {
     let (ledger_baseline_state, ledger_outcome_movement) = ledger_of(after);
     let entry = |movement, reason: String| SubjectMovementEntry {
         subject: subject.to_string(),
@@ -390,6 +431,10 @@ fn compare_subject(subject: &str, before: &ReviewCard, after: &ReviewCard) -> Su
         );
     }
     match compare_evidence(before, after) {
+        EvidenceMovement::Regressed | EvidenceMovement::Improved if evidence_limited => entry(
+            SubjectMovement::Unknown,
+            "a limited scan may have changed which evidence was collected".to_string(),
+        ),
         EvidenceMovement::Regressed => entry(
             SubjectMovement::Worsened,
             "same subject remains but evidence regressed at head".to_string(),

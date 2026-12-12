@@ -503,27 +503,22 @@ unsafe-review repo --format json
 unsafe-review repo --format markdown --out target/unsafe-review/repo-posture.md
 ```
 
-When `repo` writes a report with `--out`, it renders to `<out>.partial` and
-renames that file to `<out>` only after a successful render. It also updates
-`<out>.status.json` while analysis runs. The status sidecar records the scan
-scope, phase, elapsed time, discovered files, scanned files, remaining files,
-cards found, last path, completion, normal errors, Unix interruption signals,
-and operator next-step diagnostics. The operator block tells whether a retained
-partial report is usable as a completed-file snapshot, what it does not prove,
-and how to rerun from the recorded scan scope. The scan scope records the root,
-include/exclude filters, gitignore/default-ignore posture, and `--max-files`
-value so interrupted scans can be replayed from the sidecar. Add `--progress`
-to print a small stderr heartbeat from the same status stream, including
-remaining files. Add
-`--timeout-seconds <n>` to stop analysis cooperatively after roughly `n`
-seconds at repo event boundaries; with `--out`, a timeout is recorded like other
-incomplete scans. If a normal analysis, timeout, write, or rename error occurs
-after at least one file completed, the latest completed-file report snapshot is
-kept at `<out>.partial`. On Unix SIGTERM/SIGINT before rendering, `repo` records
-`phase = terminated` and the signal in `<out>.status.json` when `--out` is set.
-If at least one file finished scanning, `repo` also writes the latest
-completed-file report snapshot to `<out>.partial` and records that path in the
-status sidecar. Without `--out`, it prints an interruption diagnostic to stderr.
+With `--out`, the CLI creates `<out>.status.json` before discovery. Use
+`--progress` for heartbeats on stderr. The sidecar records the scan scope,
+elapsed time, current phase, file counts, cards found, last path, and recovery
+instructions. Read `operator.state` and `partial_path` for the current run.
+An older file can still exist at either output path.
+
+| Result | Where to look |
+|---|---|
+| The report was written | `<out>` holds the final report. The CLI promotes `<out>.partial` by rename, then records the final byte count and status. |
+| `--max-cards` dropped cards | `<out>` holds the selected cards. The sidecar shows `phase = complete`, `partial = true`, and `stop_reason = max_cards`. |
+| Scan error, timeout, or report write failure | Check `phase = failed`, `stop_reason`, and `error`. When a completed-file snapshot could be written, `partial_path` points to it. |
+| Unix SIGTERM or SIGINT during scanning | Check `phase = terminated`, `signal`, and `partial_path`. Without `--out`, the diagnostic goes to stderr. |
+
+Use a separate filename for `--latency-out`. The CLI checks for collisions
+with the report, sidecar, partial, and sibling `unsafe-review-gate.json`
+before starting the scan.
 
 Repo Markdown also includes a related sink cluster section. The cluster section
 groups existing ReviewCards by source file and inferred owner/helper so a
@@ -579,32 +574,37 @@ successful after the configured budget expires.
 
 ### Scan cost and large-repo scoping
 
-Per-file scan time is not uniform: it grows with file size and unsafe density,
-and large files dominate a run. Observed on a real large repository, a
-740-line file with 52 unsafe sites took ~36s and an ~1100-line file took ~28s,
-so a 123-file subtree extrapolated past 1200s. A whole-repo scan of a
-thousand-plus-file repository is generally intractable without scoping, and an
-unscoped run that exceeds `--timeout-seconds` records a partial scan
-(`stop_reason: "timeout"`) rather than a complete posture.
+Start with `--list-files` to check the selected paths. For timing data from
+your own checkout, remove `--list-files` and add `--out` and `--latency-out`.
 
-Scope deliberately on large or brownfield repositories rather than scanning
-everything:
+```bash
+unsafe-review repo --root . --format json \
+  --out target/unsafe-review/repo.json \
+  --latency-out target/unsafe-review/timing.json
+```
 
-- Narrow with `--include`/`--exclude` to the review lane you actually care about
-  (one crate, one subtree), instead of the whole tree.
-- Preview the selection with `--list-files` before a real scan to confirm the
-  scope and rough file count.
-- Bound the run with `--timeout-seconds` and/or `--max-cards`. Both stops are
-  recorded truthfully in `<out>.status.json` (`stop_reason: "timeout"` or
-  `"max_cards"`, `partial: true`) and as a `<out>.partial` completed-file
-  snapshot; neither a capped nor a timed-out scan is reported as complete.
-- Re-run on a narrower scope (or a higher cap) to cover the remaining files,
-  using the `scan_scope` recorded in the status sidecar to replay.
+The timing receipt separates analysis, rendering, and file writes. The status
+sidecar includes per-file timings for small scans. The values depend on the
+machine, source tree, and output format.
 
-A partial scan is a snapshot of the files that finished, not whole-repo posture.
-Default-ignored directories, nested git checkouts, and gitfile worktrees (see
-above) are already excluded, so the cost is over the in-scope first-party Rust
-files only.
+| Goal | Option | Effect |
+|---|---|---|
+| Review specific paths | `--include`, `--exclude` | Selects the files available to the scanner and to static test-reach analysis. |
+| Read fewer files | `--max-files N` | Keeps the first N files in discovery order. `omitted_files` counts the rest. |
+| Bound elapsed time | `--timeout-seconds N` | Checks the budget between discovery and scan events. A single file may take longer. |
+| Shorten the report | `--max-cards N` | Scans every selected file, then chooses up to N cards, spreading the selection across files. |
+
+In JSON, `summary.unsafe_sites` counts sites before card selection.
+`summary.scan_capped` is true only if cards were dropped. A nonbinding limit
+leaves the inventory intact. The optional `summary.scan_limitations` records
+explicit path filters (`filtered`), files omitted by a file limit
+(`omitted_files`), files with parser errors (`parse_error_files`), baseline
+files that could not be verified (`unverified_baseline_files`, omitted when
+zero), and interrupted checkpoints (`incomplete`). The same limitations appear in the
+gate manifest, the final status sidecar, and the timing receipt's `outcome`.
+An operationally complete run can have a limited scope. Rerun without filters
+or binding limits and address parse errors before using absence as evidence
+of resolution.
 
 Badge JSON reports open review gaps, not raw unsafe usage and not safety status:
 
@@ -624,11 +624,19 @@ unsafe-review outcome \
   --out target/unsafe-review/outcome.md
 ```
 
-Outcome comparison is read-only. It compares existing `ReviewCard` identities,
-classes, operation expressions and families, proof paths, missing-evidence
-counts, next actions, and saved witness receipt strength from the supplied
-snapshots. The report includes a compact reviewer delta with new, resolved,
-improved, regressed, receipt-movement, and top-remaining-gap context.
+Outcome comparison reads the supplied snapshots. It compares `ReviewCard`
+identities, classes, operation expressions and families, proof paths,
+missing evidence, next actions, and saved witness receipts. For a one-sided
+card, the opposite snapshot must support the absence claim. A cap, explicit
+file filters, omitted files, parse errors, or a partial checkpoint make that
+absence inconclusive. The report puts the card in `unknown` and gives a reason.
+A filter can hide a related test even when both snapshots include the card.
+An apparent improvement or regression involving a limited scan is therefore
+also `unknown`. A card cap is applied after analysis, so shared cards remain
+comparable. The same counted ID attached to two different analyzer source
+paths is ambiguous. Older snapshots may lack scope metadata. Regenerate them
+before relying on a comparison of filtered runs.
+
 Proof-path movement is reviewability posture only. It does not rerun analysis,
 run witnesses, post policy decisions, or claim repository safety. It is not
 memory-safety proof, not UB-free status, not Miri-clean status, not
@@ -641,6 +649,32 @@ status.
 `--policy no-new-debt` can flag only what a change adds. The ledger is
 `policy/unsafe-review-baseline.toml` and the snapshot is
 `policy/unsafe-review-baseline-snapshot.toml`.
+
+A diff can confirm removal only for a baseline identity attributable to a
+scanned file. Sites outside the review window still establish presence.
+An empty supplied diff leaves existing debt inherited. If two paths map to
+the same card ID prefix, the diff retains that debt for review. A complete
+repository scan can also confirm the removal of a deleted file. When parsing
+fails, `baseline refresh --dry-run` flags missing entries for review.
+
+New entries record the package and relative file path alongside the exact
+counted ID. For example, `src/lib.rs` and `src-lib.rs` can share an ID prefix.
+A counter recorded for one path stays reserved for that path. Old ledgers
+still load. When a legacy entry could refer to either file, review the
+ambiguity before accepting new debt. An ignored file still present on disk
+also prevents confirming its removal.
+
+A scanner upgrade can split a whole-line finding into several operations.
+Each operation needs its own evidence. The old entry stays inherited until
+the scan can confirm its removal. Check `baseline status` for
+`identity_unmatched` and review the new cards individually. Comparing the
+old and new reports with `outcome` marks the unmatched group as `unknown`.
+
+Repeating `baseline init` keeps coverage already recorded for existing debt.
+Use `baseline add` to update an individual entry and its coverage. Both files
+are prepared before the first rename. Each rename is atomic on its own. If
+the process stops between renames, inspect both files with `baseline status`
+before committing them.
 
 Preview the ledger and snapshot plan without writing anything:
 

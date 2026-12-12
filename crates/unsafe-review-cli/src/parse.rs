@@ -1574,13 +1574,17 @@ fn parse_repo(args: Vec<String>) -> Result<RepoOptions, String> {
                 .to_string(),
         );
     }
-    if let (Some(latency_out), Some(report)) = (&options.check.latency_out, &options.check.out) {
-        let protected = crate::execute::repo_protected_outputs(report);
-        let borrowed: Vec<(&str, &std::path::Path)> = protected
-            .iter()
-            .map(|(flag, path)| (*flag, path.as_path()))
-            .collect();
-        crate::latency::reject_latency_collision(latency_out, &borrowed)?;
+    if !options.list_files
+        && let Some(report) = &options.check.out
+    {
+        let protected = crate::execute::repo_protected_outputs(report)?;
+        if let Some(latency_out) = &options.check.latency_out {
+            let borrowed: Vec<_> = protected
+                .iter()
+                .map(|(flag, path)| (*flag, path.as_path()))
+                .collect();
+            crate::latency::reject_latency_collision(latency_out, &borrowed)?;
+        }
     }
     Ok(options)
 }

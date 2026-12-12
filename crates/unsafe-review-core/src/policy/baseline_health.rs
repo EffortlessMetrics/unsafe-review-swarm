@@ -180,6 +180,8 @@ pub struct BaselineHealthReport {
 /// Inputs to [`classify`]. Every field is already-loaded data — `classify` performs no
 /// file I/O and reads no clock, so it is pure and deterministic.
 pub struct BaselineHealthInput<'a> {
+    /// Only the scanner can confirm absence. None denotes an unavailable scan.
+    pub confirmed_resolutions: Option<&'a BTreeSet<String>>,
     pub today: &'a str,
     /// All cards from the current full-repo scan (not filtered to actionable) —
     /// mirrors the `current_ids` signal used by the canonical SPEC-0030 `Summary`
@@ -316,6 +318,16 @@ fn classify_entry<'a>(
         );
     }
     let Some(card) = current_by_id.get(id) else {
+        if input
+            .confirmed_resolutions
+            .is_some_and(|ids| !ids.contains(id))
+        {
+            return (
+                HealthBucket::IdentityUnmatched,
+                "the current scan cannot confirm removal of this exact baseline subject"
+                    .to_string(),
+            );
+        }
         return (
             HealthBucket::Resolved,
             "baseline entry's card no longer appears in the current scan".to_string(),
@@ -633,6 +645,7 @@ mod tests {
         let cards = vec![card];
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -659,6 +672,7 @@ mod tests {
         let cards = vec![card];
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -688,6 +702,7 @@ mod tests {
         let cards = vec![card];
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -717,6 +732,7 @@ mod tests {
         // snapshot: None (globally invalid) — review_due must still win, proving
         // precedence order: review_due is checked before snapshot state.
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -743,6 +759,7 @@ mod tests {
         let cards = vec![card];
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -764,6 +781,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -793,6 +811,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -815,6 +834,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -841,6 +861,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -876,6 +897,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -925,6 +947,7 @@ mod tests {
         let cards: Vec<ReviewCard> = Vec::new();
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -949,6 +972,7 @@ mod tests {
         let cards = vec![card];
 
         let report = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -970,6 +994,7 @@ mod tests {
         let cards = vec![card];
 
         let input = BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -1002,6 +1027,7 @@ mod tests {
         let cards = vec![card];
 
         let health = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,
@@ -1107,6 +1133,7 @@ mod tests {
         let suppression = empty_suppression();
         let cards = vec![card];
         let health = classify(&BaselineHealthInput {
+            confirmed_resolutions: None,
             today: TODAY,
             current_cards: &cards,
             ledger_entries: &entries,

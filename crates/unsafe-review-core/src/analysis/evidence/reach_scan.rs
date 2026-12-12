@@ -1,226 +1,9 @@
 mod sources;
 
-use crate::analysis::scanner::text_detection::{LineCommentState, split_code_and_comment};
+use crate::analysis::scanner::text_detection::{LineCommentState, line_for_text_detection};
 use crate::domain::{ReachEvidence, RelatedTest};
 pub(crate) use sources::ReachSources;
 use std::path::Path;
-
-/// Returns true when `line` contains the owner in a **call or use shape**.
-///
-/// Accepted shapes (all require the owner to appear as a whole identifier):
-/// - `owner(` — free call or tuple-struct constructor
-/// - `.owner(` — method call
-/// - `::owner(` — qualified call
-/// - `owner!` — macro invocation
-/// - `owner {` — struct literal / record constructor
-///
-/// A bare identifier (in a comment, a type position, or an unrelated token) is
-/// NOT sufficient.  This is the owner-decided rule: "bare static mention is not
-/// reach; a call inside test scope can be reach."
-///
-/// Self-reach exclusion: a function *definition* (`fn owner(` or `fn owner {`)
-/// does NOT count, because the owner appears only as the function's own name,
-/// not as a call site.
-fn line_has_owner_call_shape(line: &str, owner: &str) -> bool {
-    let bytes = line.as_bytes();
-    owner_positions(line, owner).any(|pos| {
-        let suffix = &line[pos + owner.len()..];
-        suffix
-            .trim_start_matches([' ', '\t'])
-            .starts_with(['(', '!', '{'])
-            && !is_fn_definition(bytes, pos)
-    })
-}
-
-/// Returns true when `owner` at byte position `abs` in `line_bytes` is
-/// preceded only by `fn` (with any amount of whitespace between them).
-/// This is the syntactic marker that the owner appears as a function *name*
-/// (a definition site), not a call site.
-fn is_fn_definition(line_bytes: &[u8], abs: usize) -> bool {
-    // Walk backwards past whitespace.
-    let mut i = abs.saturating_sub(1);
-    while i > 0 && (line_bytes[i] == b' ' || line_bytes[i] == b'\t') {
-        i = i.saturating_sub(1);
-    }
-    // i now points at the last non-whitespace byte before the owner.
-    // Check if bytes [i-1..=i] spell "fn" (or the very start of a "fn" keyword).
-    if i >= 1 && line_bytes[i] == b'n' && line_bytes[i - 1] == b'f' {
-        // Make sure this `fn` is itself whole-identifier-bounded.
-        let fn_start = i - 1;
-        let before_fn_ok = fn_start == 0 || !is_ident_char(line_bytes[fn_start - 1]);
-        // After the `n` must be whitespace (already confirmed: we walked past WS).
-        before_fn_ok
-    } else {
-        false
-    }
-}
-
-/// Returns true when `owner` appears in `text` as a whole identifier — i.e. every
-/// occurrence is bounded on both sides by a non-identifier character (or the
-/// start/end of the text).  Used as a cheap prefilter before the per-line check.
-fn text_contains_owner_as_ident(text: &str, owner: &str) -> bool {
-    owner_positions(text, owner).next().is_some()
-}
-
-// Advancing a byte after a rejected match can split a UTF-8 code point.
-fn owner_positions<'a>(text: &'a str, owner: &'a str) -> impl Iterator<Item = usize> + 'a {
-    text.match_indices(owner).filter_map(move |(pos, _)| {
-        (!owner.is_empty() && is_ident_boundary(text.as_bytes(), pos, owner.len())).then_some(pos)
-    })
-}
-
-/// Returns true when the slice `bytes[pos..pos+len]` is surrounded by
-/// non-identifier chars on both sides (start-of-string and end-of-string count
-/// as non-identifier boundaries).  The identifier-char predicate mirrors
-/// `parse_ident` and `parse_test_name`: `_` or ASCII alphanumeric.
-fn is_ident_boundary(bytes: &[u8], pos: usize, len: usize) -> bool {
-    let before_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
-    let after_ok = pos + len >= bytes.len() || !is_ident_char(bytes[pos + len]);
-    before_ok && after_ok
-}
-
-/// The identifier-char predicate shared with `parse_ident` (unsafe_impl.rs) and
-/// `parse_test_name`.  A character is part of a Rust identifier when it is `_`
-/// or ASCII alphanumeric.
-fn is_ident_char(b: u8) -> bool {
-    b == b'_' || b.is_ascii_alphanumeric()
-}
-
-/// Returns true when `rel` is a pure test file — i.e. its path has a component
-/// that is exactly `tests` (e.g. `tests/integration.rs`).  Pure test files are
-/// entirely test code, so any owner mention anywhere in the file counts.
-///
-/// Files outside a `tests/` directory but containing `#[test]` (the dominant
-/// Rust convention of an inline `#[cfg(test)] mod tests { … }` block) are
-/// *mixed* files and require scope-aware matching; see `reach_in_mixed_file`.
-fn is_pure_test_file(rel: &Path) -> bool {
-    rel.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| s == "tests" || s == "test")
-    })
-}
-
-/// Scans `text` for an owner mention that is **inside** a `#[cfg(test)]` or
-/// `#[test]`-gated scope.  Returns the `(test_name, line_number)` of the first
-/// such mention, or `None` if no mention is found inside a test scope.
-///
-/// Every line is first reduced to its code portion with
-/// [`split_code_and_comment`], so call shapes, attributes, and braces inside
-/// comments and string/char literals cannot open test scope, close it, or
-/// supply evidence.  Scope tracking then uses brace counting on that code:
-/// - A line containing `#[cfg(test)]` or `#[test]` starts a "pending test
-///   attribute" state.
-/// - The first `{` found while the attribute is pending opens the test scope
-///   (depth = 1).  Subsequent `{` / `}` increment / decrement the depth.
-/// - When depth returns to 0 the scope ends.
-/// - A line that both opens a scope and carries a call (a one-line test
-///   function) credits reach: entering the scope on the line counts.
-/// - An owner mention inside an open scope (depth > 0) credits test reach.
-///
-/// Test naming only trusts `#[test]`-attributed functions: a nested ordinary
-/// helper cannot overwrite the enclosing test's name, and definitions outside
-/// test scope never become names.
-///
-/// This is a source-text heuristic only.  It does not handle proc-macro
-/// generated code.
-fn reach_in_mixed_file(text: &str, owner: &str) -> Option<(String, usize)> {
-    let mut last_test: Option<(String, usize)> = None;
-    // True once we have seen a `#[cfg(test)]` / `#[test]` line but have not yet
-    // entered the opening brace of the corresponding block.
-    let mut pending_test_attr = false;
-    // True once we have seen a `#[test]` line whose function name has not been
-    // attributed yet.  Only a function parsed while a test scope is open (or
-    // being entered) consumes it.
-    let mut pending_test_name = false;
-    // Nesting depth inside the current `#[cfg(test)]` / `#[test]` block.
-    // 0 = outside any test scope.
-    let mut test_depth: u32 = 0;
-    let mut mask_state = LineCommentState::default();
-
-    for (idx, line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        // Code portion only: comments and literal contents are gone, so they
-        // can neither match a call shape nor move scope tracking.
-        let code = split_code_and_comment(line, &mut mask_state).0;
-
-        // Detect a test-gating attribute.
-        if code.contains("#[cfg(test)]") || code.contains("#[test]") {
-            pending_test_attr = true;
-        }
-        if code.contains("#[test]") {
-            pending_test_name = true;
-        }
-
-        // Track brace depth.  A line that opens the scope below also counts
-        // as inside it, so one-line test functions are not missed.
-        let mut entered_scope_this_line = false;
-        for ch in code.chars() {
-            match ch {
-                '{' => {
-                    if pending_test_attr {
-                        // This brace opens the test scope.
-                        test_depth += 1;
-                        pending_test_attr = false;
-                        entered_scope_this_line = true;
-                    } else if test_depth > 0 {
-                        test_depth += 1;
-                    }
-                }
-                '}' => {
-                    test_depth = test_depth.saturating_sub(1);
-                }
-                _ => {}
-            }
-        }
-
-        // Update the "last test seen" tracker (for naming the RelatedTest).
-        // Only `#[test]`-attributed functions establish the name; a nested
-        // helper fills it in only when no test name is known, and definitions
-        // outside test scope never do.
-        if let Some(name) = test_fn_name(&code) {
-            if pending_test_name && (test_depth > 0 || entered_scope_this_line) {
-                last_test = Some((name, line_no));
-                pending_test_name = false;
-            } else {
-                pending_test_name = false;
-                if last_test.is_none() && test_depth > 0 {
-                    last_test = Some((name, line_no));
-                }
-            }
-        }
-
-        // Credit reach only when we are inside a test scope AND the line has a
-        // call/use shape (not a bare mention or a comment).
-        if (test_depth > 0 || entered_scope_this_line) && line_has_owner_call_shape(&code, owner) {
-            let (name, ln) = last_test
-                .clone()
-                .unwrap_or_else(|| (format!("calls {owner}"), line_no));
-            return Some((name, ln));
-        }
-    }
-    None
-}
-
-/// Parse a test function name from a masked code line, including the
-/// `#[test] fn name() { ... }` one-line shape.  Returns `None` for
-/// non-function lines.
-fn test_fn_name(code: &str) -> Option<String> {
-    if let Some(name) = parse_test_name(code) {
-        return Some(name);
-    }
-    // Attribute-prefixed definition on one line: parse past the attribute.
-    let after_attr = code.find(']')?;
-    parse_test_name(code[after_attr + 1..].trim_start())
-}
-
-#[cfg(test)]
-pub(crate) fn reach_evidence(
-    root: &Path,
-    owner: Option<&String>,
-) -> (ReachEvidence, Vec<RelatedTest>) {
-    ReachSources::new(root).lookup(owner.map(String::as_str))
-}
 
 impl ReachSources<'_> {
     pub(crate) fn lookup(&self, owner: Option<&str>) -> (ReachEvidence, Vec<RelatedTest>) {
@@ -233,74 +16,141 @@ impl ReachSources<'_> {
                 Vec::new(),
             );
         };
-        let mut tests = Vec::new();
-        for (rel, text) in self.iter() {
-            // Cheap whole-file prefilter: skip files that do not mention owner at all.
-            if !text_contains_owner_as_ident(&text, owner) {
-                continue;
-            }
+        let tests = self.related_tests(owner);
+        let count = tests.len();
+        let (state, summary) = match count {
+            0 => (
+                "unreached",
+                format!("No static test mention of owner `{owner}` was found"),
+            ),
+            1 => (
+                "owner_reached",
+                format!("1 related test file mentions owner `{owner}`"),
+            ),
+            _ => (
+                "owner_reached",
+                format!("{count} related test files mention owner `{owner}`"),
+            ),
+        };
+        (
+            ReachEvidence {
+                state: state.to_string(),
+                summary,
+            },
+            tests,
+        )
+    }
+}
 
-            let found = if is_pure_test_file(rel) {
-                // Pure test file (lives under a `tests/` directory): the entire file
-                // is test code.  Any owner mention anywhere counts as test reach.
-                // Preserve the existing per-line scan so we can capture a test name.
-                // Lines are masked first so comment/string call shapes cannot supply
-                // evidence and `#[test]` text in prose cannot fabricate a name.
-                let mut mask_state = LineCommentState::default();
-                let mut last_test: Option<(String, usize)> = None;
-                let mut result = None;
-                for (idx, line) in text.lines().enumerate() {
-                    let line_no = idx + 1;
-                    let code = split_code_and_comment(line, &mut mask_state).0;
-                    if let Some(name) = test_fn_name(&code) {
+/// Identify all call/use shapes on a masked line in one pass. A method,
+/// qualified call, macro invocation or record constructor counts. A
+/// definition or bare name does not.
+fn call_names(code: &str) -> impl Iterator<Item = &str> {
+    code.match_indices(['(', '!', '{'])
+        .filter_map(|(pos, delimiter)| {
+            if delimiter == "!" && code[pos..].starts_with("!=") {
+                return None;
+            }
+            let prefix = code[..pos].trim_end_matches([' ', '\t']);
+            let owner = last_identifier(prefix);
+            if owner.is_empty()
+                || last_identifier(prefix[..prefix.len() - owner.len()].trim_end()) == "fn"
+            {
+                return None;
+            }
+            Some(owner)
+        })
+}
+
+// Work backwards from the delimiter so qualified names and surrounding
+// Unicode remain intact.
+fn last_identifier(prefix: &str) -> &str {
+    prefix
+        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .next()
+        .unwrap_or_default()
+}
+
+fn is_pure_test_file(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == "tests" || s == "test")
+    })
+}
+
+/// Files under a test(s) directory contain only test code. In a mixed
+/// source file, credit calls only within a test-gated block. Masking must
+/// precede both brace tracking and call detection, including across lines.
+fn visit_test_calls(
+    text: &str,
+    pure: bool,
+    mut visit: impl FnMut(&str, Option<&(String, usize)>, usize),
+) {
+    let mut mask = LineCommentState::default();
+    let mut last_test = None;
+    let mut pending_test_attr = false;
+    let mut pending_test_name = false;
+    let mut depth = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = line_for_text_detection(line, &mut mask);
+        if pure {
+            if let Some(name) = test_fn_name(&code) {
+                last_test = Some((name, line_no));
+            }
+            for owner in call_names(&code) {
+                visit(owner, last_test.as_ref(), line_no);
+            }
+            continue;
+        }
+
+        // Split at item boundaries so a call just before a closing brace still
+        // belongs to the test, but production code after it cannot count.
+        for part in code.split_inclusive(['{', '}', ';']) {
+            let test_attr = part.contains("#[test]");
+            pending_test_attr |= test_attr || part.contains("#[cfg(test)]");
+            pending_test_name |= test_attr;
+            if part.ends_with('{') && (pending_test_attr || depth > 0) {
+                depth += 1;
+                pending_test_attr = false;
+            }
+            if depth > 0 {
+                if let Some(name) = test_fn_name(part) {
+                    if pending_test_name || last_test.is_none() {
                         last_test = Some((name, line_no));
                     }
-                    if line_has_owner_call_shape(&code, owner) {
-                        let (name, ln) = last_test
-                            .clone()
-                            .unwrap_or_else(|| (format!("calls {owner}"), line_no));
-                        result = Some((name, ln));
-                        break;
+                    pending_test_name = false;
+                }
+                for owner in call_names(part) {
+                    visit(owner, last_test.as_ref(), line_no);
+                }
+                if part.ends_with('}') {
+                    depth -= 1;
+                    if depth == 0 {
+                        last_test = None;
                     }
                 }
-                result
-            } else {
-                // Mixed file (src/ file with an inline `#[cfg(test)] mod tests` block):
-                // only credit the mention if it is inside a test-gated scope.
-                reach_in_mixed_file(&text, owner)
-            };
-
-            if let Some((name, line_no)) = found {
-                tests.push(RelatedTest {
-                    name,
-                    file: rel.to_string_lossy().replace('\\', "/"),
-                    line: line_no,
-                });
+            } else if part.ends_with(';') {
+                // A gated item without a body (e.g. mod tests;) must not
+                // leak its attribute to the next production function.
+                pending_test_attr = false;
+                pending_test_name = false;
             }
         }
-        if tests.is_empty() {
-            (
-                ReachEvidence {
-                    state: "unreached".to_string(),
-                    summary: format!("No static test mention of owner `{owner}` was found"),
-                },
-                tests,
-            )
-        } else {
-            let summary = if tests.len() == 1 {
-                format!("1 related test file mentions owner `{owner}`")
-            } else {
-                format!("{} related test files mention owner `{owner}`", tests.len())
-            };
-            (
-                ReachEvidence {
-                    state: "owner_reached".to_string(),
-                    summary,
-                },
-                tests,
-            )
-        }
     }
+}
+
+/// Parse a test function name from a masked code line, including the
+/// `#[test] fn name() { ... }` one-line shape.  Returns `None` for
+/// non-function lines.
+fn test_fn_name(code: &str) -> Option<String> {
+    if let Some(name) = parse_test_name(code) {
+        return Some(name);
+    }
+    // Attribute-prefixed definition on one line: parse past the attribute.
+    let after_attr = code.find(']')?;
+    parse_test_name(code[after_attr + 1..].trim_start())
 }
 
 fn parse_test_name(line: &str) -> Option<String> {
@@ -322,10 +172,37 @@ fn parse_test_name(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(super) fn reach_evidence(
+    root: &Path,
+    owner: Option<&String>,
+) -> (ReachEvidence, Vec<RelatedTest>) {
+    let files = crate::input::workspace::discover_rust_files(
+        root,
+        &crate::api::DiscoveryOptions::default(),
+    )
+    .unwrap_or_default();
+    ReachSources::new(root, &files).lookup(owner.map(String::as_str))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use std::{fs, path::PathBuf};
+
+    fn reach_in_mixed_file(text: &str, owner: &str) -> Option<(String, usize)> {
+        let mut found = None;
+        visit_test_calls(text, false, |candidate, name, line| {
+            if candidate == owner && found.is_none() {
+                found = Some(
+                    name.cloned()
+                        .unwrap_or_else(|| (format!("calls {owner}"), line)),
+                );
+            }
+        });
+        found
+    }
 
     fn mixed_case(body: &str) -> String {
         format!("#[cfg(test)]\nmod tests {{\n{body}\n}}\n")
@@ -333,9 +210,10 @@ mod tests {
 
     #[test]
     fn unicode_matches_resume_on_a_character_boundary() {
-        assert!(!text_contains_owner_as_ident("runλ loadλ", "λ"));
-        assert!(!line_has_owner_call_shape("fn λ() {}", "λ"));
-        assert!(line_has_owner_call_shape("fn λ() { λ() }", "λ"));
+        assert!(!call_names("runλ() loadλ()").any(|owner| owner == "λ"));
+        assert!(!call_names("fn λ() {}").any(|owner| owner == "λ"));
+        assert!(call_names("fn λ() { λ() }").any(|owner| owner == "λ"));
+        assert!(!call_names("λrun()").any(|owner| owner == "run"));
     }
 
     #[test]
@@ -366,8 +244,8 @@ mod tests {
         // The bare predicate still matches comment/string shapes on raw
         // lines; every caller must feed it masked code. If this ever goes
         // false, the masking call sites deserve a second look, not applause.
-        assert!(line_has_owner_call_shape("// target()", "target"));
-        assert!(line_has_owner_call_shape("let _ = \"target()\";", "target"));
+        assert!(call_names("// target()").any(|name| name == "target"));
+        assert!(call_names("let _ = \"target()\";").any(|name| name == "target"));
     }
 
     #[test]
@@ -565,5 +443,129 @@ mod tests {
         assert_eq!(related.len(), 1);
         assert_eq!(related[0].name, "checks_target");
         Ok(())
+    }
+
+    #[test]
+    fn selects_whole_calls_without_confusing_function_names_and_operators() {
+        let code = "fn read() { crate::read(); v.read_to_end ( ); build!(); Point { x: 1 }; let _ = read != other; }";
+        assert_eq!(
+            call_names(code).collect::<Vec<_>>(),
+            ["read", "read_to_end", "build", "Point"]
+        );
+        assert!(call_names("fn target() { let _ = target != 42; }").all(|name| name != "target"));
+    }
+
+    #[test]
+    fn credits_only_calls_inside_test_braces() {
+        let text = "#[test] fn t() {\n    inside(); } fn normal() { outside(); }\n";
+        assert_eq!(reach_in_mixed_file(text, "inside"), Some(("t".into(), 1)));
+        assert_eq!(reach_in_mixed_file(text, "outside"), None);
+        let no_body = "#[cfg(test)] mod tests;\nfn f() { outside(); }\n";
+        assert_eq!(reach_in_mixed_file(no_body, "outside"), None);
+        let same_line =
+            "#[cfg(test)] mod other; fn normal() { outside(); } #[test] fn t() { inside(); }";
+        assert_eq!(reach_in_mixed_file(same_line, "outside"), None);
+        assert_eq!(
+            reach_in_mixed_file(same_line, "inside"),
+            Some(("t".into(), 1))
+        );
+    }
+
+    #[test]
+    fn reach_index_is_lazy_shared_across_owners_and_fresh_between_analyses() -> Result<(), String> {
+        let root = write_temp_source(
+            "unsafe-review-shared-reach",
+            &[
+                (
+                    "tests/check.rs",
+                    "#[test] fn a() { first(); second(); first(); }\n#[test] fn b() { second(); }\n",
+                ),
+                ("benches/check.rs", "#[test] fn bench() { second(); }\n"),
+            ],
+        )?;
+        let paths = [
+            PathBuf::from("tests/check.rs"),
+            PathBuf::from("benches/check.rs"),
+        ];
+        let reach = ReachSources::new(&root, &paths);
+        assert_eq!(reach.lookup(None).0.state, "unknown");
+        assert!(!reach.initialized());
+        let (evidence, first) = reach.lookup(Some("first"));
+        assert_eq!(evidence.state, "owner_reached");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "a");
+
+        // All owners were indexed on the first lookup. A second lookup
+        // must not re-read a changed file or reuse a prior owner's result.
+        fs::write(root.join("tests/check.rs"), "#[test] fn c() { third(); }\n")
+            .map_err(|err| err.to_string())?;
+        let (_, second) = reach.lookup(Some("second"));
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].file, "benches/check.rs");
+        assert_eq!(second[1].file, "tests/check.rs");
+        assert_eq!(second[1].name, "a");
+        assert_eq!(second[1].line, 1);
+        assert_eq!(reach.lookup(Some("third")).0.state, "unreached");
+        let fresh = ReachSources::new(&root, &paths);
+        assert_eq!(fresh.lookup(Some("first")).0.state, "unreached");
+        assert_eq!(fresh.lookup(Some("second")).1.len(), 1);
+        assert_eq!(fresh.lookup(Some("third")).1[0].name, "c");
+        fs::remove_dir_all(root).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn reach_stays_within_discovery_and_keeps_selected_unchanged_tests() -> Result<(), String> {
+        use crate::api::{
+            AnalysisMode, AnalyzeInput, DiffSource, DiscoveryOptions, Scope, analyze,
+            analyze_with_discovery,
+        };
+        let root = write_temp_source(
+            "unsafe-review-reach-discovery",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn peek(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+                ),
+                ("tests/local.rs", "#[test] fn local() { peek(); }\n"),
+                ("child/.git", "gitdir: elsewhere\n"),
+                ("child/tests/test.rs", "#[test] fn nested() { peek(); }\n"),
+                ("target/tests/test.rs", "#[test] fn built() { peek(); }\n"),
+            ],
+        )?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("target/tests"), root.join("tests/linked"))
+            .map_err(|err| err.to_string())?;
+        let repo = AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Repo,
+            mode: AnalysisMode::Repo,
+            ..AnalyzeInput::default()
+        };
+        let full = analyze(repo.clone())?;
+        assert_eq!(full.cards.len(), 1);
+        assert_eq!(full.cards[0].related_tests.len(), 1);
+        assert_eq!(full.cards[0].related_tests[0].file, "tests/local.rs");
+        let filtered = analyze_with_discovery(
+            repo,
+            DiscoveryOptions {
+                exclude: vec!["tests/**".to_string()],
+                ..DiscoveryOptions::repo_defaults()
+            },
+        )?;
+        assert_eq!(filtered.cards[0].reach.state, "unreached");
+        assert!(filtered.cards[0].related_tests.is_empty());
+        let mut diff = AnalyzeInput {
+            root: root.clone(),
+            diff: DiffSource::Text(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +2 @@\n+    unsafe { *ptr }\n"
+                    .to_string(),
+            ),
+            ..AnalyzeInput::default()
+        };
+        let changed = analyze(diff.clone())?;
+        assert_eq!(changed.cards[0].related_tests[0].name, "local");
+        diff.include_unchanged_tests = false;
+        assert_eq!(analyze(diff)?.cards[0].reach.state, "unreached");
+        fs::remove_dir_all(root).map_err(|err| err.to_string())
     }
 }

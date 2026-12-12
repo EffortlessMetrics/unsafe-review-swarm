@@ -1,8 +1,8 @@
 use super::super::target_feature::{callee_target_feature, target_feature_callees};
 use super::{
-    ScannedSite, detect_syntax_sites, disposition, extern_fn_names, extern_static_names,
-    fallback_scan, js_buffer_reentry, js_native_ffi_byte_source, js_shared_byte_source,
-    local_module_names, panic_from_safe_js, static_mut_names, syntax_scan, union_declarations,
+    ScannedSite, disposition, extern_fn_names, extern_static_names, fallback_scan, js_context,
+    local_module_names, static_mut_names, syntax_detection::detect_syntax_sites, syntax_scan,
+    text_detection::masked_lines, union_declarations,
 };
 use crate::domain::OperationFamily;
 use crate::input::diff::DiffIndex;
@@ -15,7 +15,13 @@ use std::time::Instant;
 /// milliseconds spent on parse + site detection.
 #[derive(Debug)]
 pub(crate) struct FileScanResult {
+    /// Source-ordered candidates, including identities outside the diff.
+    /// Use in_scope() when counting the sites selected for review.
     pub(crate) sites: Vec<ScannedSite>,
+    /// Earlier versions emitted one whole-line card for these operations.
+    /// Retain its identity for comparisons only, never as current evidence.
+    pub(crate) split_fallbacks: Vec<ScannedSite>,
+    pub(crate) parse_errors: bool,
     /// Wall-clock milliseconds for parse + all detection passes on this file.
     /// Diagnostic only — not a proof, coverage claim, or performance guarantee.
     pub(crate) scan_ms: u64,
@@ -31,6 +37,12 @@ pub(crate) struct FileScanResult {
     pub(crate) fallback_entries: Vec<disposition::FallbackEntry>,
 }
 
+impl FileScanResult {
+    pub(crate) fn in_scope(&self) -> impl Iterator<Item = &ScannedSite> {
+        self.sites.iter().filter(|site| site.in_scope)
+    }
+}
+
 pub(crate) fn scan_file(
     root: &Path,
     rel: &PathBuf,
@@ -41,14 +53,15 @@ pub(crate) fn scan_file(
     let abs = root.join(rel);
     let text =
         fs::read_to_string(&abs).map_err(|err| format!("read {} failed: {err}", abs.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let parsed = super::super::syntax::parse_source(text.as_str());
+    let parsed = super::super::syntax::parse_source(&text);
+    let lines: Vec<&str> = parsed.text.lines().collect();
+    let masked = masked_lines(&lines);
     let extern_names = extern_fn_names(&lines);
     let extern_statics = extern_static_names(&lines);
     let local_static_muts = static_mut_names(&lines);
     let local_modules = local_module_names(&lines);
     let unions = union_declarations(&lines);
-    let (syntax_sites, nonnull) = detect_syntax_sites(
+    let (syntax_sites, nonnull, syntax_index) = detect_syntax_sites(
         &parsed,
         &extern_names,
         &extern_statics,
@@ -56,7 +69,6 @@ pub(crate) fn scan_file(
         &local_modules,
         &unions,
     );
-    let syntax_index = syntax_scan::SyntaxSiteIndex::new(&parsed, &syntax_sites);
     let mut seen = BTreeSet::new();
 
     let mut dispatch = disposition::FallbackDispatch {
@@ -64,9 +76,19 @@ pub(crate) fn scan_file(
         syntax_index: &syntax_index,
         nonnull: &nonnull,
         entries: Vec::new(),
+        split_fallbacks: Vec::new(),
     };
-    let mut out = fallback_scan::sites(rel, diff, repo_mode, &lines, &mut dispatch, &mut seen);
+    let mut out = fallback_scan::sites(
+        rel,
+        diff,
+        repo_mode,
+        &lines,
+        &masked,
+        &mut dispatch,
+        &mut seen,
+    );
     let fallback_entries = dispatch.entries;
+    let split_fallbacks = dispatch.split_fallbacks;
     out.extend(syntax_scan::backfill_sites(
         rel,
         diff,
@@ -76,18 +98,8 @@ pub(crate) fn scan_file(
         &syntax_index,
         &mut seen,
     ));
-    out.extend(js_buffer_reentry::detect_js_buffer_reentry_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(js_shared_byte_source::detect_js_shared_byte_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(js_native_ffi_byte_source::detect_js_native_ffi_byte_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(panic_from_safe_js::detect_panic_from_safe_js_sites(
-        rel, diff, repo_mode, &lines,
-    ));
+    super::source_role::assign(rel, &lines, &mut out);
+    out.extend(js_context::sites(rel, diff, repo_mode, &lines, &masked));
     let callees = target_feature_callees(&lines);
     if !callees.is_empty() {
         for site in &mut out {
@@ -111,8 +123,10 @@ pub(crate) fn scan_file(
         .unwrap_or(u64::MAX);
     Ok(FileScanResult {
         sites: out,
+        split_fallbacks,
+        parse_errors: !parsed.parse_errors.is_empty(),
         scan_ms,
-        bytes: text.len() as u64,
+        bytes: parsed.text.len() as u64,
         lines: lines.len() as u64,
         fallback_entries,
     })

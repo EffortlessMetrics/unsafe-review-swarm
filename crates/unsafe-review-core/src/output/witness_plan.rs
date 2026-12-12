@@ -59,7 +59,7 @@ pub(crate) fn render(output: &AnalyzeOutput) -> String {
         output.summary.open_actionable_gaps
     ));
     // A capped run routes witnesses for the kept cards only; say so next to the counts.
-    if let Some(notice) = output.summary.capped_scan_notice() {
+    if let Some(notice) = output.summary.scan_notice() {
         out.push_str(&format!("- {notice}\n"));
     }
     out.push_str(&format!("- Policy mode: `{}`\n\n", output.policy.as_str()));

@@ -22,6 +22,13 @@ match `site.owner`, and avoid wording such as site reached, site executed, test
 covered, or execution proof unless a separate witness receipt supports that
 claim through receipt surfaces.
 
+Static owner mentions use the files selected for this analysis. The index
+is scoped to one request. The scanner masks comments and literals before
+recognizing calls. In mixed source files, a test-only module declaration
+ending in a semicolon cannot bring a subsequent production function into
+the test scope. For example, `#[cfg(test)] mod tests; fn prod() { load(); }`
+provides no test evidence for `load`.
+
 ## Non-goals
 
 - no soundness claim

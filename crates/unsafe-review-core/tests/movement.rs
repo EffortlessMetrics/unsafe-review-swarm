@@ -486,10 +486,10 @@ fn diff_scoped_base_covering_the_file_can_introduce() -> Result<(), String> {
         "\npub fn peek_word(ptr: *const u32) -> u32 {\n    unsafe { *ptr }\n}\n",
         "\n",
     );
-    let (base_root, head_root) = fixture_pair(&trimmed)?;
-    // Head regains the operation: copying the full fixture over the head
-    // root keeps both checkouts otherwise identical.
-    write_crate(&head_root, BASE_LIB)?;
+    // The base must actually lack the operation. A diff window that
+    // merely excludes it cannot establish that the head introduced it.
+    let (head_root, base_root) = fixture_pair(&trimmed)?;
+    assert_eq!(analyze_repo(&base_root, None)?.cards.len(), 1);
     for root in [&base_root, &head_root] {
         fs::write(
             root.join("change.diff"),
@@ -677,5 +677,153 @@ fn ledger_posture_rides_alongside_without_changing() -> Result<(), String> {
     assert_reconciled(&report);
     cleanup(&base_root)?;
     cleanup(&head_root)?;
+    Ok(())
+}
+#[test]
+fn unchanged_subject_outside_the_diff_window_cannot_appear_or_disappear() -> Result<(), String> {
+    let root = unique_root("unchanged-outside")?;
+    write_crate(&root, BASE_LIB)?;
+    fs::write(root.join("change.diff"), "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub struct Header(u8);\n+pub struct Header(u32);\n")
+        .map_err(|error| error.to_string())?;
+    let all = analyze_repo(&root, None)?;
+    let diff = analyze_diff(&root, "change.diff")?;
+    cleanup(&root)?;
+    assert_eq!(diff.cards.len(), 1);
+    assert_eq!(diff.summary.outside_diff_ids.len(), 1);
+    for (before, after) in [(&all, &diff), (&diff, &all)] {
+        let report = evaluate_base_head_movement(before, after);
+        assert_reconciled(&report);
+        assert_eq!(report.summary.introduced, 0);
+        assert_eq!(report.summary.resolved, 0);
+        assert_eq!(report.summary.inherited, 1);
+        assert_eq!(report.summary.unknown, 1);
+        assert!(report.subjects.iter().any(|entry| {
+            entry.movement == SubjectMovement::Unknown && entry.reason.contains("outside the diff")
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_operations_keep_their_full_scan_identity_in_a_narrow_diff() -> Result<(), String> {
+    let root = unique_root("repeated-site")?;
+    let operation = "    unsafe { v.get_unchecked(i) };\n";
+    let source = format!(
+        "pub fn peek(v: &[u8], i: usize) {{\n{operation}{}{operation}}}\n",
+        "\n".repeat(8)
+    );
+    write_crate(&root, &source)?;
+    fs::write(
+        root.join("change.diff"),
+        format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,0 +11,1 @@\n+{operation}"),
+    )
+    .map_err(|error| error.to_string())?;
+    let repo = analyze_repo(&root, None)?;
+    let diff = analyze_diff(&root, "change.diff")?;
+    cleanup(&root)?;
+    assert_eq!(repo.cards.len(), 2);
+    assert_eq!(diff.cards.len(), 1);
+    assert_eq!(diff.cards[0].id, repo.cards[1].id);
+    assert!(diff.summary.outside_diff_ids.contains(&repo.cards[0].id.0));
+    let report = evaluate_base_head_movement(&repo, &diff);
+    assert_reconciled(&report);
+    assert_eq!(report.summary.unknown, 1);
+    Ok(())
+}
+
+#[test]
+fn filters_that_hide_test_calls_cannot_change_evidence_movement() -> Result<(), String> {
+    use unsafe_review_core::{DiscoveryOptions, analyze_with_discovery};
+    let root = unique_root("reach-filters")?;
+    write_crate(&root, BASE_LIB)?;
+    fs::create_dir(root.join("tests")).map_err(|e| e.to_string())?;
+    fs::write(
+        root.join("tests/local.rs"),
+        "#[test] fn local() { peek_word(&1); }",
+    )
+    .map_err(|e| e.to_string())?;
+    let full = analyze_repo(&root, None)?;
+    let filtered = analyze_with_discovery(
+        AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Repo,
+            mode: AnalysisMode::Repo,
+            diff: DiffSource::NoneRepoScan,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        },
+        DiscoveryOptions {
+            include: vec!["src/**".to_string()],
+            ..DiscoveryOptions::repo_defaults()
+        },
+    )?;
+    cleanup(&root)?;
+    for (before, after) in [(&full, &filtered), (&filtered, &full)] {
+        let report = evaluate_base_head_movement(before, after);
+        assert_reconciled(&report);
+        assert_eq!(report.summary.unknown, 1);
+        assert_eq!(report.summary.inherited, 1);
+        assert_eq!(report.summary.worsened, 0);
+        assert_eq!(report.summary.improved, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_slugs_for_distinct_paths_do_not_prove_subject_identity() -> Result<(), String> {
+    let root = unique_root("path-collision")?;
+    write_crate(&root, BASE_LIB)?;
+    let first = analyze_repo(&root, None)?;
+    fs::rename(root.join("src/lib.rs"), root.join("src-lib.rs")).map_err(|e| e.to_string())?;
+    let second = analyze_repo(&root, None)?;
+    cleanup(&root)?;
+    let report = evaluate_base_head_movement(&first, &second);
+    assert_reconciled(&report);
+    assert_eq!(report.summary.unknown, 2);
+    Ok(())
+}
+
+#[test]
+fn a_change_in_grouping_only_obscures_the_operations_it_replaces() -> Result<(), String> {
+    let root = unique_root("split-site")?;
+    let source = "pub fn same(x: *const u8, y: *const u8) -> bool {\n    unsafe {\n        x.read() == y.read()\n    }\n}\n";
+    write_crate(&root, &format!("{source}{BASE_LIB}"))?;
+    let mut legacy = analyze_repo(&root, None)?;
+    write_crate(&root, source)?;
+    let current = analyze_repo(&root, None)?;
+    cleanup(&root)?;
+    assert_eq!(legacy.cards.len(), 4);
+    assert_eq!(current.cards.len(), 2);
+    let (old, members) = legacy
+        .summary
+        .split_operation_subjects
+        .pop_first()
+        .ok_or("missing whole-line identity")?;
+    assert_eq!(members.len(), 2);
+    // Model a previous scan that returned the two reads as one card.
+    legacy.cards.retain(|card| card.id != current.cards[1].id);
+    let combined = legacy
+        .cards
+        .iter_mut()
+        .find(|card| card.id == current.cards[0].id)
+        .ok_or("missing first read")?;
+    combined.id.0 = format!("{old}-c1");
+    legacy.summary.cards = legacy.cards.len();
+
+    for (base, head, introduced, resolved) in [
+        (&legacy, &current, 0, 2),
+        (&current, &legacy, 2, 0),
+        (&current, &current, 0, 0),
+    ] {
+        let report = evaluate_base_head_movement(base, head);
+        assert_reconciled(&report);
+        assert_eq!(
+            report.summary.unknown,
+            if introduced + resolved > 0 { 3 } else { 0 }
+        );
+        assert_eq!(report.summary.introduced, introduced);
+        assert_eq!(report.summary.resolved, resolved);
+    }
     Ok(())
 }

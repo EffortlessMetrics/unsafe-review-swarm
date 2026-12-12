@@ -62,6 +62,7 @@ impl From<&AnalyzeOutput> for SarifRun {
                 scope: scope_label(output),
                 mode: output.mode.as_str(),
                 policy: output.policy.as_str(),
+                scan_notice: output.summary.scan_notice(),
                 trust_boundary: TRUST_BOUNDARY,
             },
         }
@@ -105,6 +106,8 @@ struct SarifRunProperties {
     scope: &'static str,
     mode: &'static str,
     policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_notice: Option<String>,
     trust_boundary: &'static str,
 }
 

@@ -16,6 +16,7 @@
 //! site-execution, or performance guarantee.
 
 use std::time::Instant;
+use unsafe_review_core::{AnalyzeOutput, ScanLimitations};
 
 /// Phase names emitted in fixed order by the review commands. New phases
 /// append at the end; existing names are never renamed so baseline receipts
@@ -96,6 +97,7 @@ impl PolicyOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LatencyOutcome {
     pub policy: PolicyOutcome,
+    pub scan_limitations: ScanLimitations,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded. Every count in the receipt is
     /// understated while this is true.
@@ -105,6 +107,19 @@ pub(crate) struct LatencyOutcome {
     /// means the run reviewed less than the diff names.
     pub unresolved_diff_files: usize,
     pub rejected_diff_files: usize,
+}
+
+impl LatencyOutcome {
+    pub(crate) fn from_output(output: &AnalyzeOutput, policy: PolicyOutcome) -> Self {
+        Self {
+            policy,
+            scan_capped: output.summary.scan_capped,
+            card_cap: output.summary.card_cap,
+            scan_limitations: output.summary.scan_limitations,
+            unresolved_diff_files: output.unresolved_diff_files.len(),
+            rejected_diff_files: output.rejected_diff_files.len(),
+        }
+    }
 }
 
 /// Machine-readable latency receipt for one completed review command.
@@ -138,7 +153,7 @@ pub(crate) struct LatencyReceipt<'a> {
 
 impl LatencyReceipt<'_> {
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut receipt = serde_json::json!({
             "schema_version": LATENCY_RECEIPT_SCHEMA_VERSION,
             "tool": "unsafe-review",
             "tool_version": self.tool_version,
@@ -165,7 +180,12 @@ impl LatencyReceipt<'_> {
             "total_ms": self.phases.iter().map(|phase| phase.elapsed_ms).sum::<u64>(),
             "cards": self.cards,
             "output_bytes_total": self.output_bytes_total,
-        })
+        });
+        if !self.outcome.scan_limitations.is_empty() {
+            receipt["outcome"]["scan_limitations"] =
+                serde_json::json!(self.outcome.scan_limitations);
+        }
+        receipt
     }
 }
 
@@ -273,50 +293,88 @@ pub(crate) fn digest_options(pairs: &[(&str, String)]) -> String {
 /// (`"fnv1a64:..."`), so the binding is explicit: build identity, not a
 /// tamper proof.
 pub(crate) fn running_binary_digest() -> String {
-    let bytes = std::env::current_exe()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok());
-    match bytes {
-        Some(bytes) => {
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for byte in &bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            format!("fnv1a64:{hash:016x}")
+    std::env::current_exe()
+        .and_then(std::fs::File::open)
+        .and_then(hash_binary)
+        .map_or_else(
+            |_| "unknown".to_string(),
+            |hash| format!("fnv1a64:{hash:016x}"),
+        )
+}
+
+// Profiling a small review should not require a second copy of the
+// executable in memory. Keep the existing byte order and digest format.
+fn hash_binary(mut reader: impl std::io::Read) -> std::io::Result<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hash),
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        for &byte in &buffer[..count] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        None => "unknown".to_string(),
     }
 }
 
-/// Normalize `path` for collision comparison: absolutize relative paths
-/// against the current directory, then resolve filesystem aliases.
-/// `canonicalize` detects symlink aliases (including aliased parent
-/// directories) but requires the path to exist, so it applies only when it
-/// succeeds; otherwise fall back to lexical `.`/`..` resolution, which
-/// covers not-yet-created outputs.
-fn normalize_for_collision(path: &std::path::Path) -> std::path::PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join(path)
-    };
-    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
-        return canonical;
+/// Resolve existing aliases even when the output or some of its parent
+/// directories do not exist yet. A dangling link may start resolving as
+/// soon as the primary report is created, so it cannot establish separation.
+fn normalize_for_collision(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
     }
+    let absolute = std::path::absolute(path)
+        .map_err(|err| format!("--latency-out cannot resolve {}: {err}", path.display()))?;
     let mut normalized = std::path::PathBuf::new();
     for component in absolute.components() {
         match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::CurDir => {}
+            Component::ParentDir => {
                 normalized.pop();
+            }
+            Component::Normal(name) => {
+                normalized.push(name);
+                if normalized.is_symlink() {
+                    normalized = normalized.canonicalize().map_err(|err| {
+                        format!(
+                            "--latency-out cannot verify separation from unresolved link {}: {err}",
+                            normalized.display()
+                        )
+                    })?;
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
+}
+
+fn same_destination(left: &std::path::Path, right: &std::path::Path) -> Result<bool, String> {
+    if left == right
+        || (cfg!(any(windows, target_os = "macos"))
+            && left.as_os_str().eq_ignore_ascii_case(right.as_os_str()))
+    {
+        return Ok(true);
+    }
+    // Canonical names do not identify hard links. Only compare regular files
+    // so verifying names never opens a pipe or a device.
+    if left.is_file() && right.is_file() {
+        return same_file::is_same_file(left, right).map_err(|err| {
+            format!(
+                "--latency-out cannot compare {} and {}: {err}",
+                left.display(),
+                right.display()
+            )
+        });
+    }
+    Ok(false)
 }
 
 /// Reject a `--latency-out` destination that collides with a command output.
@@ -327,9 +385,9 @@ pub(crate) fn reject_latency_collision(
     latency_out: &std::path::Path,
     protected: &[(&str, &std::path::Path)],
 ) -> Result<(), String> {
-    let candidate = normalize_for_collision(latency_out);
+    let candidate = normalize_for_collision(latency_out)?;
     for (flag, path) in protected {
-        if candidate == normalize_for_collision(path) {
+        if same_destination(&candidate, &normalize_for_collision(path)?)? {
             return Err(format!(
                 "--latency-out must not overwrite the {flag} output (both resolve to {})",
                 candidate.display()
@@ -388,22 +446,45 @@ pub(crate) fn write_latency_receipt(
     path: &std::path::Path,
     receipt: &LatencyReceipt<'_>,
 ) -> Result<u64, String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("create {} failed: {err}", parent.display()))?;
-    }
     let rendered = serde_json::to_string_pretty(&receipt.to_json())
         .map_err(|err| format!("serialize latency receipt failed: {err}"))?;
-    std::fs::write(path, rendered.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+    crate::output_file::replace(path, &rendered)?;
     Ok(rendered.len() as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_hash_preserves_fnv_across_reads() -> std::io::Result<()> {
+        assert_eq!(hash_binary(&b""[..])?, 0xcbf2_9ce4_8422_2325);
+        assert_eq!(hash_binary(&b"hello"[..])?, 0xa430_d846_80aa_bd0b);
+        let mut bytes: Vec<u8> = (0..=255).cycle().take(256 * 257).collect();
+        bytes.extend_from_slice(&[0, 129, 255]);
+        assert_eq!(hash_binary(bytes.as_slice())?, 0xe342_5aff_b6bc_a23f);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_hash_retries_interruptions_and_rejects_partial_reads() -> std::io::Result<()> {
+        use std::io::{self, ErrorKind, Read};
+
+        struct FailOnce(Option<ErrorKind>);
+        impl Read for FailOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+
+        let split = b"he"
+            .chain(FailOnce(Some(ErrorKind::Interrupted)))
+            .chain(&b"llo"[..]);
+        assert_eq!(hash_binary(split)?, 0xa430_d846_80aa_bd0b);
+        let broken = b"he".chain(FailOnce(Some(ErrorKind::Other)));
+        assert!(matches!(hash_binary(broken), Err(err) if err.kind() == ErrorKind::Other));
+        Ok(())
+    }
 
     #[test]
     fn ticks_record_phases_in_emit_order() {
@@ -417,6 +498,7 @@ mod tests {
     fn test_outcome() -> LatencyOutcome {
         LatencyOutcome {
             policy: PolicyOutcome::Pass,
+            scan_limitations: ScanLimitations::default(),
             scan_capped: false,
             card_cap: None,
             unresolved_diff_files: 0,

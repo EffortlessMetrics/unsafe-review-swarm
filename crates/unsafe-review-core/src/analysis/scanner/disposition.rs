@@ -1,5 +1,6 @@
-use super::super::syntax::SyntaxNodeFact;
+use super::super::syntax::{SyntaxNodeFact, UnsafeScope};
 use crate::domain::OperationFamily;
+use ra_ap_syntax::SyntaxKind;
 
 /// Runtime disposition of one operation family for one syntax node.
 ///
@@ -42,10 +43,11 @@ pub(crate) struct NonNullDecisions {
 /// Bundled inputs for text fallback so the syntax-first dispatch decision
 /// travels with the syntax coverage it constrains.
 pub(crate) struct FallbackDispatch<'a> {
-    pub(crate) syntax_sites: &'a [super::DetectedSyntaxSite],
+    pub(crate) syntax_sites: &'a [super::DetectedSyntaxSite<'a>],
     pub(crate) syntax_index: &'a super::syntax_scan::SyntaxSiteIndex,
     pub(crate) nonnull: &'a NonNullDecisions,
     pub(crate) entries: Vec<FallbackEntry>,
+    pub(crate) split_fallbacks: Vec<super::ScannedSite>,
 }
 
 impl NonNullDecisions {
@@ -128,18 +130,26 @@ impl NonNullDecisions {
 /// `Pin`, `Foo`) is a structural clean miss rather than a detection.
 /// Unexpanded macro content is unsupported: it is never claimed as analyzed.
 pub(crate) fn nonnull_call_decisions(
-    nodes: &[SyntaxNodeFact],
-    unsafe_block_ranges: &[(usize, usize)],
-    unsafe_fn_ranges: &[(usize, usize)],
+    nodes: &[SyntaxNodeFact<'_>],
     parse_failed: bool,
 ) -> NonNullDecisions {
     let mut decisions = Vec::new();
     for fact in nodes {
-        if !snippet_mentions_new_unchecked(&fact.snippet) {
+        // Only `CALL_EXPR` can be the associated-function call itself: a
+        // `METHOD_CALL_EXPR` whose snippet mentions `new_unchecked` is a
+        // method chained on the constructed value (e.g.
+        // `NonNull::new_unchecked(p).as_ptr()`), and classifying it as the
+        // `NonNull` call records a duplicate, wrong decision for the outer
+        // call. The inner `CALL_EXPR` fact already carries the detection.
+        if !matches!(
+            fact.kind,
+            SyntaxKind::CALL_EXPR | SyntaxKind::MACRO_EXPR | SyntaxKind::ERROR
+        ) || !snippet_mentions_new_unchecked(fact.snippet)
+        {
             continue;
         }
         let end_line = fact.line + fact.snippet.lines().count().saturating_sub(1);
-        if fact.kind == "ERROR" {
+        if fact.kind == SyntaxKind::ERROR {
             decisions.push(NonNullDecision {
                 start: fact.start,
                 end: fact.end,
@@ -151,18 +161,7 @@ pub(crate) fn nonnull_call_decisions(
             });
             continue;
         }
-        // Only `CALL_EXPR` can be the associated-function call itself: a
-        // `METHOD_CALL_EXPR` whose snippet mentions `new_unchecked` is a
-        // method chained on the constructed value (e.g.
-        // `NonNull::new_unchecked(p).as_ptr()`), and classifying it as the
-        // `NonNull` call records a duplicate, wrong decision for the outer
-        // call. The inner `CALL_EXPR` fact already carries the detection.
-        let is_call = fact.kind == "CALL_EXPR";
-        let is_macro = fact.kind == "MACRO_EXPR";
-        if !is_call && !is_macro {
-            continue;
-        }
-        if is_macro {
+        if fact.kind == SyntaxKind::MACRO_EXPR {
             decisions.push(NonNullDecision {
                 start: fact.start,
                 end: fact.end,
@@ -174,9 +173,7 @@ pub(crate) fn nonnull_call_decisions(
             });
             continue;
         }
-        let in_scope =
-            is_inside_range(fact, unsafe_block_ranges) || is_inside_range(fact, unsafe_fn_ranges);
-        if !in_scope {
+        if fact.scope == UnsafeScope::Outside {
             decisions.push(NonNullDecision {
                 start: fact.start,
                 end: fact.end,
@@ -188,7 +185,7 @@ pub(crate) fn nonnull_call_decisions(
             });
             continue;
         }
-        if callee_is_nonnull_new_unchecked(&fact.snippet) {
+        if callee_is_nonnull_new_unchecked(fact.snippet) {
             decisions.push(NonNullDecision {
                 start: fact.start,
                 end: fact.end,
@@ -216,12 +213,6 @@ pub(crate) fn nonnull_call_decisions(
 
 fn snippet_mentions_new_unchecked(snippet: &str) -> bool {
     snippet.contains("new_unchecked")
-}
-
-fn is_inside_range(fact: &SyntaxNodeFact, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|(start, end)| fact.start >= *start && fact.end <= *end)
 }
 
 /// Read the callee path structurally from a call-node snippet: the text
@@ -293,27 +284,32 @@ mod tests {
     #[test]
     fn chained_method_call_gets_no_nonnull_decision() {
         use crate::analysis::syntax::SyntaxNodeFact;
+        use ra_ap_syntax::SyntaxKind;
 
-        fn fact(kind: &str, start: usize, end: usize, snippet: &str) -> SyntaxNodeFact {
+        fn fact(kind: SyntaxKind, start: usize, end: usize, snippet: &str) -> SyntaxNodeFact<'_> {
             SyntaxNodeFact {
-                kind: kind.to_string(),
+                kind,
+                scope: super::UnsafeScope::Function,
+                leading_line_comment: false,
+                function: None,
+                header_len: snippet.len(),
                 start,
                 end,
                 line: 4,
                 column: 1,
-                snippet: snippet.to_string(),
+                snippet,
             }
         }
         let nodes = vec![
             fact(
-                "METHOD_CALL_EXPR",
+                SyntaxKind::METHOD_CALL_EXPR,
                 78,
                 112,
                 "NonNull::new_unchecked(p).as_ptr()",
             ),
-            fact("CALL_EXPR", 78, 103, "NonNull::new_unchecked(p)"),
+            fact(SyntaxKind::CALL_EXPR, 78, 103, "NonNull::new_unchecked(p)"),
         ];
-        let decisions = super::nonnull_call_decisions(&nodes, &[(0, usize::MAX)], &[], false);
+        let decisions = super::nonnull_call_decisions(&nodes, false);
         assert!(decisions.disposition_for_node(78, 112).is_none());
         assert!(decisions.disposition_for_node(78, 103).is_some());
     }

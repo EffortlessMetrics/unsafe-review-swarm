@@ -2659,6 +2659,49 @@ impl Drop for TempDir {
     }
 }
 
+/// Exercise the real build script on a tiny offline crate. Neither the
+/// build inputs nor the symbolic HEAD file change when the branch advances.
+#[test]
+fn latency_build_commit_tracks_packed_and_loose_branch_updates() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-build-id")?;
+    let root = temp.path();
+    let crate_dir = root.join("crates/tool");
+    fs::create_dir_all(crate_dir.join("src"))?;
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"build-identity-test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(crate_dir.join("build.rs"), include_str!("../build.rs"))?;
+    fs::write(
+        crate_dir.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("UNSAFE_REVIEW_BUILD_COMMIT")); }"#,
+    )?;
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "test@example.com"])?;
+    run_git(root, &["config", "user.name", "build-identity"])?;
+    run_git(root, &["add", "crates"])?;
+    run_git(root, &["commit", "-qm", "initial"])?;
+    run_git(root, &["pack-refs", "--all"])?;
+    for step in ["packed", "packed to loose", "loose"] {
+        if step != "packed" {
+            run_git(root, &["commit", "--allow-empty", "-qm", step])?;
+        }
+        let build = checked_output(
+            Command::new(env!("CARGO"))
+                .current_dir(&crate_dir)
+                .args(["run", "--quiet", "--offline", "--target-dir"])
+                .arg(root.join("target")),
+        )?;
+        let actual = String::from_utf8(build.stdout)?;
+        assert_eq!(
+            actual.trim(),
+            run_git(root, &["rev-parse", "HEAD"])?,
+            "{step}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn scope_names_staged_state() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new("unsafe-review-scope-e2e")?;

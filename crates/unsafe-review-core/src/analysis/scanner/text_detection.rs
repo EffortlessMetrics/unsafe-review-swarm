@@ -10,6 +10,16 @@ pub(crate) struct LineCommentState {
     string: Option<StringDetectionState>,
 }
 
+/// Mask once per file in source order so the fallback and JS detectors
+/// observe identical multiline string and comment boundaries.
+pub(super) fn masked_lines(lines: &[&str]) -> Vec<String> {
+    let mut state = LineCommentState::default();
+    lines
+        .iter()
+        .map(|line| line_for_text_detection(line, &mut state))
+        .collect()
+}
+
 /// Return the code portion of `line` with string/char-literal contents and any
 /// line comment removed (see [`split_code_and_comment`]).
 pub(crate) fn line_for_text_detection(line: &str, state: &mut LineCommentState) -> String {
