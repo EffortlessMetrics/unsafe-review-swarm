@@ -267,7 +267,8 @@ fn site_in_scope(
     diff.is_none_or(|d| {
         repo_mode
             || if syntax_site_uses_exact_range(kind) {
-                d.contains_in_range(rel, line, end_line) || d.in_changed_owner(rel, line)
+                d.in_changed_owner(rel, line)
+                    || site_on_added_lines(diff, repo_mode, rel, line, end_line, kind)
             } else {
                 d.contains_near(rel, line)
             }
@@ -290,6 +291,14 @@ fn site_on_added_lines(
         None => true,
         Some(_) if repo_mode => true,
         Some(d) => {
+            if *kind == UnsafeSiteKind::UnsafeFn
+                && let Some(selected) = d
+                    .local_owners
+                    .get(rel)
+                    .and_then(|owners| owners.function_added(line, end_line))
+            {
+                return selected;
+            }
             if syntax_site_uses_exact_range(kind) {
                 d.contains_in_range(rel, line, end_line)
             } else {

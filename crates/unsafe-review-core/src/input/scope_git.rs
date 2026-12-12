@@ -145,9 +145,13 @@ impl Default for DiscoverOptions {
     }
 }
 
+mod blobs;
 mod index;
+mod restored;
+pub(super) use blobs::Blobs;
 pub use index::discover_index_state;
 pub(crate) use index::index_records;
+pub(super) use restored::unchanged_restorations;
 
 /// Re-verify that the repository did not move under a local-scope discovery.
 ///

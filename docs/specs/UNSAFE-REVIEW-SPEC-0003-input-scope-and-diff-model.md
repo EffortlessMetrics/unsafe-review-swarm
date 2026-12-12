@@ -43,9 +43,15 @@ Renames keep the previous path and text. When the original Rust path is
 recreated as an untracked file, combined review treats the destination as
 new and compares the original path with its previous text. A regular-file
 deletion counts as a changed path and has no current text to scan.
-An empty diff inherits unmatched baseline entries.
+Restoring a path byte-for-byte with the original Git mode cancels its
+deletion. Local review examines selected owners within each file, so it
+inherits unmatched baseline entries even when another function in that
+file changed. Use a complete repository review to establish removal.
 Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
+An edit confined to a nested function belongs to that inner function.
+A removed guard belongs to its original function even if a nested item
+immediately follows it.
 Line comparisons normalize CRLF. The identity covers the original bytes.
 
 The analysis uses selected Rust sources and tests, the root manifest and

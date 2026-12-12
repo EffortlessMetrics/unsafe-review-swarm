@@ -277,7 +277,7 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
 }
 
 mod local;
-pub(crate) use local::changed_owner_ranges;
+pub(crate) use local::{LocalOwners, changed_owner_ranges};
 
 /// Relate changed new-file lines to unsafe subjects through enclosing `fn`
 /// ranges. Deterministic: items and edges sort by file, line, and card.

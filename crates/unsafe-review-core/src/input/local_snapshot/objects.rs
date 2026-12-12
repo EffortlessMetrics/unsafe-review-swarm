@@ -3,11 +3,10 @@
 
 use super::{MAX_FILES, SourceText, is_source};
 use crate::input::changeset::FileRename;
-use crate::input::scope_git::{MAX_FILE_BYTES, git_command, git_listing, index_records};
+pub(super) use crate::input::scope_git::Blobs;
+use crate::input::scope_git::{git_command, git_listing, index_records};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
 
 pub(super) enum Entry {
     Blob(String),
@@ -52,7 +51,7 @@ fn parse_tree(records: &[u8], index: bool, renames: &[FileRename]) -> Result<Tre
     {
         let mut parts = record.splitn(2, |&byte| byte == b'\t');
         let meta = std::str::from_utf8(parts.next().ok_or("missing Git record")?)
-            .map_err(|_| "invalid Git record header")?;
+            .map_err(|err| format!("invalid Git record header: {err}"))?;
         let raw_name = parts.next().ok_or("invalid Git file record")?;
         // Changed names have already passed the diff's UTF-8 check. An
         // unrelated asset in a commit tree need not have an encodable name.
@@ -104,24 +103,7 @@ fn parse_tree(records: &[u8], index: bool, renames: &[FileRename]) -> Result<Tre
     Ok(tree)
 }
 
-pub(super) struct Blobs {
-    child: Child,
-    stdout: BufReader<ChildStdout>,
-}
-
 impl Blobs {
-    pub(super) fn open(root: &Path) -> Result<Self, String> {
-        let mut child = git_command(root)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("start Git blob reader: {err}"))?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("missing Git batch output")?);
-        Ok(Self { child, stdout })
-    }
-
     pub(super) fn load(
         &mut self,
         files: &mut SourceText,
@@ -132,58 +114,5 @@ impl Blobs {
             .read_blob(id)
             .map_err(|err| format!("read {} from Git object {id}: {err}", path.display()))?;
         files.insert(path, data)
-    }
-
-    pub(super) fn finish(mut self) -> Result<(), String> {
-        // Child::wait closes stdin first, so Git can process EOF and exit.
-        let status = self
-            .child
-            .wait()
-            .map_err(|err| format!("finish reading Git blobs: {err}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("Git blob reader failed ({status})"))
-        }
-    }
-
-    fn read_blob(&mut self, id: &str) -> Result<Vec<u8>, String> {
-        let stdin = self.child.stdin.as_mut().ok_or("missing Git batch input")?;
-        writeln!(stdin, "{id}").map_err(|err| err.to_string())?;
-        let mut header = String::new();
-        self.stdout
-            .by_ref()
-            .take(128)
-            .read_line(&mut header)
-            .map_err(|err| err.to_string())?;
-        let size = header
-            .strip_prefix(id)
-            .and_then(|s| s.strip_prefix(" blob "))
-            .and_then(|s| s.strip_suffix('\n'))
-            .and_then(|s| s.parse::<usize>().ok())
-            .ok_or("unavailable blob or invalid Git batch response (no network fetch)")?;
-        if size > MAX_FILE_BYTES {
-            return Err(format!(
-                "blob exceeds the {MAX_FILE_BYTES}-byte input limit"
-            ));
-        }
-        let mut bytes = vec![0; size + 1];
-        self.stdout
-            .read_exact(&mut bytes)
-            .map_err(|err| err.to_string())?;
-        if bytes.pop() != Some(b'\n') {
-            return Err("truncated Git batch response".to_string());
-        }
-        Ok(bytes)
-    }
-}
-
-impl Drop for Blobs {
-    fn drop(&mut self) {
-        // Also reap the reader on an oversized blob or truncated response.
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }

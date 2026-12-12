@@ -312,7 +312,7 @@ fn run(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        &candidate_files,
+        (!snapshot && !scan_capped).then_some(candidate_files.as_slice()),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.
@@ -554,7 +554,7 @@ fn partial_analyze_output(
         &input.scope,
         baseline_ids,
         policy_state,
-        candidate_files,
+        None,
         // A partial event is emitted mid-scan, before the cap is applied, so it is
         // never a capped result.
         false,

@@ -189,3 +189,104 @@ fn deleted_gitlink_is_explicit_even_without_a_rust_extension() -> Result<(), Str
     }
     Ok(())
 }
+
+#[test]
+fn movement_never_counts_an_unreviewed_neighbor_as_resolved() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-neighbor-ledger")?;
+    let source = format!("{FIRST}\nfn unrelated() {{}}\n");
+    write(&dir, SRC, &source)?;
+    let initial = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?.analyze(None)?;
+    let card = initial.cards.first().ok_or("missing fixture card")?;
+    write(
+        &dir,
+        "policy/unsafe-review-baseline.toml",
+        &format!(
+            r#"
+[[entries]]
+card_id = "{}"
+owner = "fixture"
+reason = "known review"
+evidence = "test: known"
+review_after = "2027-12-01"
+"#,
+            card.id.0
+        ),
+    )?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "baseline"])?;
+    write(&dir, SRC, &source.replace("unrelated", "safe_edit"))?;
+    let snapshot = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    let output = snapshot.analyze(None)?;
+    assert!(output.cards.is_empty());
+    assert_eq!(output.summary.resolved_gaps, 0);
+    assert_eq!(output.summary.inherited_gaps, 1);
+    write(&dir, SRC, &source)?;
+    git(&dir, &["rm", "--cached", SRC])?;
+    let restored = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(restored.change_set().included_count(), 0);
+    assert_eq!(restored.current_text(Path::new(SRC)), Some(source.as_str()));
+    assert_eq!(restored.analyze(None)?.summary.inherited_gaps, 1);
+    Ok(())
+}
+
+#[test]
+fn removed_guard_before_nested_item_selects_the_enclosing_operation() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-owner-guard")?;
+    let original = include_str!("../../../../fixtures/nonnull_new_guard/src/lib.rs");
+    let guard = "    NonNull::new(ptr)?;\n";
+    for (before, after) in [
+        ("", "    fn inner() {}\n"),
+        ("    fn inner() {}\n", ""),
+        ("    fn one() {}\n", "    fn two() {}\n"),
+    ] {
+        let text = original.replace(guard, &format!("{before}{guard}{after}"));
+        write(&dir, SRC, &text)?;
+        git(&dir, &["add", SRC])?;
+        write(&dir, SRC, &text.replace(guard, ""))?;
+        let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?.analyze(None)?;
+        assert!(!output.cards.is_empty());
+        assert!(output.cards.iter().all(|card| !card.site.changed));
+    }
+    Ok(())
+}
+
+#[test]
+fn editing_only_a_nested_function_does_not_introduce_its_unsafe_parent() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-owner-inner")?;
+    let text = "pub unsafe fn outer(p: *const u8) -> u8 {\n    fn inner() {\n        let x = 1;\n    }\n    unsafe { *p }\n}\n";
+    write(&dir, SRC, text)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, SRC, &text.replace("x = 1", "x = 2"))?;
+    let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?.analyze(None)?;
+    assert_eq!(output.summary.new_gaps, 0);
+    assert!(output.cards.is_empty());
+    write(
+        &dir,
+        SRC,
+        &text.replace("unsafe { *p }", "unsafe { *p.add(1) }"),
+    )?;
+    let changed = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?.analyze(None)?;
+    assert!(changed.cards.iter().any(|card| card.site.changed));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_execute_bit_is_a_real_change_only_when_tracked() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_repo("snapshot-restored-mode")?;
+    git(&dir, &["config", "core.filemode", "true"])?;
+    git(&dir, &["rm", "--cached", SRC])?;
+    let original = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(original.change_set().included_count(), 0);
+    fs::set_permissions(dir.join(SRC), fs::Permissions::from_mode(0o755))
+        .map_err(|err| err.to_string())?;
+    assert!(original.verify_current().is_err());
+    let changed = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(changed.change_set().included_count(), 1);
+    assert!(changed.analyze(None)?.cards.is_empty());
+    git(&dir, &["config", "core.filemode", "false"])?;
+    let ignored = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(ignored.change_set().included_count(), 0);
+    Ok(())
+}

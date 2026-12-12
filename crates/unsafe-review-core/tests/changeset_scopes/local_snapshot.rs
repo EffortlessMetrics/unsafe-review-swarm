@@ -580,7 +580,9 @@ fn restoring_a_rename_source_reviews_the_copy_exactly_once() -> Result<(), Strin
     let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
     assert_eq!(combined.previous_text(Path::new(moved)), None);
     assert_eq!(combined.current_text(Path::new(moved)), Some(FIRST));
-    assert_eq!(combined.previous_text(Path::new(SRC)), Some(FIRST));
+    assert_eq!(combined.previous_text(Path::new(SRC)), None);
+    assert_eq!(combined.current_text(Path::new(SRC)), Some(FIRST));
+    assert_eq!(combined.change_set().included_count(), 1);
     assert!(combined.change_set().renames.is_empty());
     let cards = combined.analyze(None)?.cards;
     assert!(!cards.is_empty());
@@ -599,6 +601,14 @@ fn restoring_a_rename_source_reviews_the_copy_exactly_once() -> Result<(), Strin
         cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
     };
     assert_eq!(ids(&cards), ids(&tracked.analyze(None)?.cards));
+    assert_eq!(tracked.change_set().included_count(), 1);
+    git(&dir, &["rm", "--cached", SRC])?;
+    write(&dir, SRC, OTHER)?;
+    let changed = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(changed.change_set().included_count(), 2);
+    assert_eq!(changed.previous_text(Path::new(SRC)), Some(FIRST));
+    assert_eq!(changed.current_text(Path::new(SRC)), Some(OTHER));
+    assert_eq!(changed.previous_text(Path::new(moved)), None);
     Ok(())
 }
 

@@ -11,7 +11,7 @@ pub(crate) struct DiffIndex {
     pub(crate) deletion_anchors: BTreeMap<PathBuf, BTreeSet<usize>>,
     /// Local source pairs can select the owner affected by a deletion
     /// without marking unchanged lines as added. Absent for external diffs.
-    pub(crate) local_owners: BTreeMap<PathBuf, BTreeMap<usize, usize>>,
+    pub(crate) local_owners: BTreeMap<PathBuf, super::impact::LocalOwners>,
 }
 
 impl DiffIndex {
@@ -84,8 +84,7 @@ impl DiffIndex {
     pub(crate) fn in_changed_owner(&self, path: &Path, line: usize) -> bool {
         self.local_owners
             .get(path)
-            .and_then(|owners| owners.range(..=line).next_back())
-            .is_some_and(|(_, end)| *end >= line)
+            .is_some_and(|owners| owners.touched(line))
     }
 
     /// Exact membership: the line itself was added by the diff (new-file

@@ -13,7 +13,7 @@ use super::changeset::{
 use super::scope_git::{
     Capture, DiscoverOptions, RepoFacts, apply_cap_note, diff_name_status, digest_worktree_state,
     discover_index_state, effective_path, is_rejected_path, is_rust_path, rejected_omissions,
-    rename_mapping, untracked_files, verify_stable,
+    rename_mapping, unchanged_restorations, untracked_files, verify_stable,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -304,6 +304,8 @@ pub(crate) fn capture_worktree(
         .iter()
         .filter(|path| options.include_untracked && is_rust_path(path))
         .collect();
+    let unchanged =
+        unchanged_restorations(toplevel, repo.head_commit.as_deref(), &net_rows, &restored)?;
     let staged_paths: BTreeSet<PathBuf> = staged_rows
         .iter()
         .map(|row| effective_path(row).clone())
@@ -318,16 +320,21 @@ pub(crate) fn capture_worktree(
     let mut combined: BTreeMap<PathBuf, (FileChangeKind, FileProvenance)> = BTreeMap::new();
     let mut renames = Vec::new();
     for row in &net_rows {
+        if row.status == 'D' && unchanged.contains(&row.path) {
+            continue;
+        }
         let (path, mut kind, rename) = rename_mapping(row);
         if is_rejected_path(&path) {
             continue;
         }
         if let Some(rename) = rename {
             if restored.contains(&rename.from) {
-                combined.insert(
-                    rename.from,
-                    (FileChangeKind::Modified, FileProvenance::StagedAndUnstaged),
-                );
+                if !unchanged.contains(&rename.from) {
+                    combined.insert(
+                        rename.from,
+                        (FileChangeKind::Modified, FileProvenance::StagedAndUnstaged),
+                    );
+                }
                 kind = FileChangeKind::Added;
             } else {
                 renames.push(rename);
@@ -361,6 +368,9 @@ pub(crate) fn capture_worktree(
     let mut untracked_included: Vec<PathBuf> = Vec::new();
     for path in untracked.iter().filter(|path| is_rust_path(path)) {
         if options.include_untracked {
+            if unchanged.contains(path) {
+                continue;
+            }
             // A path the net diff already covers must not become a duplicate
             // entry, with one exception: delete+recreate. The net diff
             // reports Deleted for a path deleted from the index even when the

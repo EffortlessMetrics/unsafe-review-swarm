@@ -43,7 +43,7 @@ pub(super) fn summarize(
     scope: &Scope,
     baseline_ids: &BTreeSet<String>,
     policy_state: &PolicyState,
-    scanned_files: &[PathBuf],
+    scanned_files: Option<&[PathBuf]>,
     scan_capped: bool,
     card_cap: Option<usize>,
 ) -> Summary {
@@ -126,26 +126,31 @@ pub(super) fn summarize(
         let unmatched = baseline_ids
             .iter()
             .filter(|id| !current_ids.contains(id.as_str()));
-        if !diff_scoped && scanned_files.is_empty() {
-            // Full scan: every unmatched baseline ID is resolved, no extra inherited.
-            (unmatched.count(), 0usize)
-        } else {
-            // Diff-scoped: split unmatched IDs by whether their file was in the candidate set.
-            let mut resolved = 0usize;
-            let mut extra_inh = 0usize;
-            for id in unmatched {
-                let in_scope = scanned_files.iter().any(|path| {
-                    let file_str = path.to_string_lossy().replace(['/', '\\'], "_");
-                    let file_slug = slug(&file_str);
-                    id.contains(&format!("-{file_slug}-"))
-                });
-                if in_scope {
-                    resolved += 1;
-                } else {
-                    extra_inh += 1;
+        if let Some(scanned_files) = scanned_files {
+            if !diff_scoped && scanned_files.is_empty() {
+                (unmatched.count(), 0usize)
+            } else {
+                // Diff-scoped: split unmatched IDs by whether their file was in the candidate set.
+                let mut resolved = 0usize;
+                let mut extra_inh = 0usize;
+                for id in unmatched {
+                    let in_scope = scanned_files.iter().any(|path| {
+                        let file_str = path.to_string_lossy().replace(['/', '\\'], "_");
+                        let file_slug = slug(&file_str);
+                        id.contains(&format!("-{file_slug}-"))
+                    });
+                    if in_scope {
+                        resolved += 1;
+                    } else {
+                        extra_inh += 1;
+                    }
                 }
+                (resolved, extra_inh)
             }
-            (resolved, extra_inh)
+        } else {
+            // Selected owners, interrupted runs and card caps can omit a
+            // surviving subject even inside a file that was inspected.
+            (0, unmatched.count())
         }
     };
     summary.resolved_gaps = resolved_count;

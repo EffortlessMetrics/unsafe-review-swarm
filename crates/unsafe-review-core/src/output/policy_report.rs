@@ -135,7 +135,9 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
     // (SPEC-0030 §diff-scope constraint; mirrors the summary.rs resolved_count logic.)
     let resolved_baseline = baseline_entries
         .into_iter()
-        .filter(|entry| !current_ids.contains(&entry.card_id))
+        // The analyzer withholds absence claims on selected-owner and
+        // incomplete scans, even if the same file appears in the report.
+        .filter(|entry| output.summary.resolved_gaps != 0 && !current_ids.contains(&entry.card_id))
         .filter(|entry| {
             if output.scope == crate::api::Scope::Repo {
                 // Full scan: all unmatched baseline entries are resolved.

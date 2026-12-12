@@ -35,56 +35,130 @@ fn spans(owners: &[OwnerRange]) -> Vec<(usize, usize, usize)> {
     result
 }
 
-/// A deletion at the first line of an owner counts only when it removes
-/// part of its previous prefix. Removing a neighbor must not select it.
-pub(crate) fn changed_owner_ranges(
-    text: &str,
-    added: &BTreeSet<usize>,
-    deleted: &BTreeSet<usize>,
-    previous: &str,
-    after_removed: &BTreeMap<usize, usize>,
-) -> BTreeMap<usize, usize> {
-    let mut removed_prefixes = BTreeSet::new();
-    if !after_removed.is_empty() {
-        for owner in owner_ranges(previous) {
-            // Declarations without a body end at the semicolon.
-            let limit = owner.body_line.min(owner.end_line);
-            for (_, &next) in after_removed.range(owner.start_line..limit) {
-                removed_prefixes.insert(next);
+// Link removed lines to their original owner and carry the selection over
+// one of its surviving lines. The next line can belong to a nested item or
+// a neighbor. A completely deleted owner has no surviving representative.
+fn removal_anchors(previous: &str, changes: &imara_diff::Diff) -> BTreeSet<usize> {
+    let owners = owner_ranges(previous);
+    let mut lost = vec![false; owners.len()];
+    let mut survivor = vec![None; owners.len()];
+    let mut new_line = 1;
+    let mut mapping = Vec::with_capacity(previous.lines().count());
+    for hunk in changes.hunks() {
+        let common = hunk.before.start as usize - mapping.len();
+        mapping.extend(new_line..new_line + common);
+        mapping.resize(hunk.before.end as usize, 0);
+        new_line = hunk.after.end as usize + 1;
+    }
+    for (start, end, id) in spans(&owners) {
+        for line in start..=end {
+            // The remaining suffix after the last hunk is unchanged.
+            match mapping.get(line - 1) {
+                Some(0) => lost[id] = true,
+                Some(&next) => {
+                    survivor[id].get_or_insert(next);
+                }
+                None => {
+                    survivor[id].get_or_insert(new_line + line - 1 - mapping.len());
+                    break;
+                }
             }
         }
     }
+    survivor
+        .into_iter()
+        .zip(lost)
+        .filter_map(|(line, changed)| line.filter(|_| changed))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Impact {
+    removed: bool,
+    last_added: Option<usize>,
+}
+
+/// All fragments of one function share one selection. Its declaration may
+/// enclose other functions whose edits must not mark the declaration new.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalOwners(BTreeMap<usize, (usize, Impact)>);
+
+impl LocalOwners {
+    fn at(&self, line: usize) -> Option<Impact> {
+        let (_, &(end, impact)) = self.0.range(..=line).next_back()?;
+        (line <= end).then_some(impact)
+    }
+
+    pub(crate) fn touched(&self, line: usize) -> bool {
+        self.at(line)
+            .is_some_and(|impact| impact.removed || impact.last_added.is_some())
+    }
+
+    pub(crate) fn function_added(&self, start: usize, end: usize) -> Option<bool> {
+        self.at(start).map(|impact| {
+            impact
+                .last_added
+                .is_some_and(|line| (start..=end).contains(&line))
+        })
+    }
+}
+
+pub(crate) fn changed_owner_ranges(
+    text: &str,
+    added: &BTreeSet<usize>,
+    previous: &str,
+    changes: &imara_diff::Diff,
+) -> LocalOwners {
+    let removed = if changes.count_removals() == 0 {
+        BTreeSet::new()
+    } else {
+        removal_anchors(previous, changes)
+    };
     let owners = owner_ranges(text);
     let ranges = spans(&owners);
-    let mut changed = vec![false; owners.len()];
+    let mut impacts = vec![Impact::default(); owners.len()];
     for &(start, end, id) in &ranges {
-        let first = owners[id].start_line;
-        let anchor = start.max(first + 1);
-        changed[id] |= removed_prefixes.contains(&first)
-            || added.range(start..=end).next().is_some()
-            || (anchor <= end && deleted.range(anchor..=end).next().is_some());
+        impacts[id].removed |= removed.range(start..=end).next().is_some();
+        if let Some(&last) = added.range(start..=end).next_back() {
+            impacts[id].last_added = Some(last);
+        }
     }
-    ranges
-        .into_iter()
-        .filter(|&(_, _, id)| changed[id])
-        .map(|(start, end, _)| (start, end))
-        .collect()
+    LocalOwners(
+        ranges
+            .into_iter()
+            .map(|(start, end, id)| (start, (end, impacts[id])))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imara_diff::{Algorithm, Diff, InternedInput};
 
     #[test]
     fn direct_changes_and_deleted_guards_select_only_their_own_fragments() {
         let text = "fn outer() {\n let a = 1;\n fn inner() {\n  let b = 2;\n }\n let c = 3;\n}\n";
-        let changes =
-            |added, deleted| changed_owner_ranges(text, &added, &deleted, "", &BTreeMap::new());
-        let outer = BTreeMap::from([(1, 2), (6, 7)]);
-        let inner = BTreeMap::from([(3, 5)]);
-        assert_eq!(changes(BTreeSet::from([2]), BTreeSet::new()), outer);
-        assert_eq!(changes(BTreeSet::new(), BTreeSet::from([6])), outer);
-        assert_eq!(changes(BTreeSet::from([4]), BTreeSet::new()), inner);
-        assert_eq!(changes(BTreeSet::new(), BTreeSet::from([4])), inner);
+        for (line, edit, outer) in [(2, "a = 1", true), (6, "c = 3", true), (4, "b = 2", false)] {
+            for delete in [false, true] {
+                let old = if delete {
+                    text.replace(edit, &format!("before = 1;\n let {edit}"))
+                } else {
+                    text.replace(edit, "before = 1")
+                };
+                let diff = Diff::compute(Algorithm::Myers, &InternedInput::new(old.as_str(), text));
+                let added = if delete {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([line])
+                };
+                let owners = changed_owner_ranges(text, &added, &old, &diff);
+                assert_eq!(owners.touched(1), outer);
+                assert_eq!(owners.touched(7), outer);
+                assert_eq!(owners.touched(4), !outer);
+                assert_eq!(owners.function_added(1, 7), Some(!delete && outer));
+                assert_eq!(owners.function_added(3, 5), Some(!delete && !outer));
+            }
+        }
     }
 }
