@@ -61,8 +61,15 @@ pub(super) struct CardBuildContext<'a, 'source> {
 pub(super) fn build_card(
     ctx: &mut CardBuildContext<'_, '_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
-) -> ReviewCard {
+) -> Option<ReviewCard> {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);
+    // Occurrences are assigned in source order, before applying local
+    // selection. A later duplicate cannot inherit the first site's ledger.
+    let id =
+        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
+    if scanned_site.selection == crate::analysis::scanner::SiteSelection::IdentityOnly {
+        return None;
+    }
     let mut obligations = obligations::obligations_for(&scanned_site.operation.family);
     if scanned_site.operation.family == OperationFamily::Ffi {
         obligations.extend(obligations::ffi_return_value_obligation(
@@ -74,8 +81,6 @@ pub(super) fn build_card(
         .unwrap_or_else(|| contract.clone());
     let (static_reach, related_tests) =
         ctx.reach_sources.lookup(scanned_site.site.owner.as_deref());
-    let id =
-        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
     // Probe routes from static reach carry the same commands as the final
     // routes (`reached` only adjusts reason text), so the invocation digest
     // re-derived here is stable regardless of receipt-augmented reach.
@@ -241,7 +246,7 @@ pub(super) fn build_card(
         ));
     }
 
-    ReviewCard {
+    Some(ReviewCard {
         id,
         class,
         priority,
@@ -260,7 +265,7 @@ pub(super) fn build_card(
         routes,
         next_action,
         related_tests,
-    }
+    })
 }
 
 fn proof_path_for(class: &ReviewClass, routes: &[WitnessRoute]) -> ProofPath {

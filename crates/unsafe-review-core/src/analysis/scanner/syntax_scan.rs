@@ -3,7 +3,7 @@ use super::{operation_block_start_lines, scan_site, site_key};
 use crate::analysis::syntax::FunctionRange;
 use crate::domain::{OperationFamily, UnsafeSiteKind};
 use crate::input::diff::DiffIndex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub(crate) struct SyntaxSiteIndex<'a> {
@@ -23,7 +23,19 @@ impl<'a> SyntaxSiteIndex<'a> {
         let mut functions = parsed.functions.iter().peekable();
         let mut active: Vec<&FunctionRange> = Vec::new();
         let mut owners = Vec::with_capacity(syntax_sites.len());
-        let mut previous = BTreeMap::new();
+        // An inner item's opening or closing line may contain an outer
+        // operation even if there is only one matching syntax site.
+        let mut boundaries = BTreeSet::new();
+        let mut last_end = 0;
+        for function in &parsed.functions {
+            if function.start_line <= last_end {
+                boundaries.insert(function.start_line);
+            }
+            if function.end_line <= last_end {
+                boundaries.insert(function.end_line);
+            }
+            last_end = last_end.max(function.end_line);
+        }
         let mut shared = BTreeSet::new();
         let mut operation_lines = BTreeSet::new();
         for site in syntax_sites {
@@ -37,13 +49,8 @@ impl<'a> SyntaxSiteIndex<'a> {
             }
             let function = active.last().copied().filter(|f| site.end <= f.end);
             owners.push(function);
-            let key = site_key(site.line, &site.kind, &site.family);
-            let start = function.map(|f| f.start);
-            if previous
-                .insert(key, start)
-                .is_some_and(|prior| prior != start)
-            {
-                shared.insert(key);
+            if boundaries.contains(&site.line) {
+                shared.insert(site_key(site.line, &site.kind, &site.family));
             }
             if site.kind == UnsafeSiteKind::Operation {
                 operation_lines.insert(site.line);

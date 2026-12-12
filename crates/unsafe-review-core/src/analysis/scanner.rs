@@ -47,8 +47,32 @@ use self::owner_context::{
 };
 use self::text_detection::{LineCommentState, line_for_text_detection};
 
+/// Local selection must not renumber a later finding in the same file.
+/// Retain earlier identities until the normal card counter has seen them.
+/// Only review sites may receive evidence, policy, tasks or output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteSelection {
+    Review,
+    IdentityOnly,
+}
+
+fn site_selection(
+    diff: Option<&DiffIndex>,
+    path: &std::path::Path,
+    selected: bool,
+) -> Option<SiteSelection> {
+    if selected {
+        Some(SiteSelection::Review)
+    } else if diff.is_some_and(|d| d.local_owners.contains_key(path)) {
+        Some(SiteSelection::IdentityOnly)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScannedSite {
+    pub(crate) selection: SiteSelection,
     pub(crate) site: UnsafeSite,
     pub(crate) operation: UnsafeOperation,
     pub(crate) context_before: Vec<String>,

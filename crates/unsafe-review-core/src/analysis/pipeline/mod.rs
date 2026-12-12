@@ -238,15 +238,7 @@ fn run(
         ))?;
         let file_result = source.scan(&input.root, rel, &diff_index, repo_mode, &mut external)?;
         parse_limited |= file_result.parse_limited;
-        if collect_timings {
-            file_timings.push(PerFileScanStats {
-                file: rel.clone(),
-                scan_ms: file_result.scan_ms,
-                bytes: file_result.bytes,
-                lines: file_result.lines,
-                sites: file_result.sites.len() as u64,
-            });
-        }
+        let previous_cards = cards.len();
         files_scanned += 1;
         let mut build_ctx = card_builder::CardBuildContext {
             reach_sources: &reach_sources,
@@ -256,8 +248,20 @@ fn run(
             identity_counts: &mut identity_counts,
             tree_facts: &tree_facts,
         };
-        for scanned_site in file_result.sites {
-            cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
+        cards.extend(
+            file_result
+                .sites
+                .into_iter()
+                .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
+        );
+        if collect_timings {
+            file_timings.push(PerFileScanStats {
+                file: rel.clone(),
+                scan_ms: file_result.scan_ms,
+                bytes: file_result.bytes,
+                lines: file_result.lines,
+                sites: (cards.len() - previous_cards) as u64,
+            });
         }
         observer.emit(
             repo_status(

@@ -15,6 +15,8 @@ pub(crate) struct ParsedSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FunctionRange {
     pub(crate) name: String,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
 }
@@ -47,16 +49,18 @@ pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
             let range = node.text_range();
             let start = text_size_to_usize(range.start());
             let end = text_size_to_usize(range.end());
+            let position = line_column(&text, start, &line_starts);
             if ast::Fn::can_cast(node.kind())
                 && let Some(name) = ast::Fn::cast(node.clone()).and_then(|f| f.name())
             {
                 functions.push(FunctionRange {
                     name: name.text().to_string(),
+                    start_line: position.line,
+                    end_line: line_starts.partition_point(|&line| line < end),
                     start,
                     end,
                 });
             }
-            let position = line_column(&text, start, &line_starts);
             SyntaxNodeFact {
                 kind: format!("{:?}", node.kind()),
                 start,

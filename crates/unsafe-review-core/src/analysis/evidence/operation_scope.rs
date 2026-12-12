@@ -100,6 +100,7 @@ mod tests {
 
     fn site_with_context(context_before: Vec<&str>, snippet: &str) -> ScannedSite {
         ScannedSite {
+            selection: crate::analysis::scanner::SiteSelection::Review,
             site: UnsafeSite {
                 location: SourceLocation::new(std::path::PathBuf::from("src/lib.rs"), 1, 1),
                 kind: UnsafeSiteKind::Operation,

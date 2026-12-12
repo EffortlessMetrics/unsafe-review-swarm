@@ -175,7 +175,8 @@ pub(crate) fn run(options: &WorkOptions) -> Result<(), crate::RunFailure> {
         &options.format,
         options.short,
         Some(&provenance),
-    );
+    )
+    .map_err(tool)?;
     let report = match options.format {
         Format::Human => {
             let mut out = format!("unsafe-review work: {}\n", scope_label(&options.scope));

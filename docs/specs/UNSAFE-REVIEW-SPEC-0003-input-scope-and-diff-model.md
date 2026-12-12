@@ -80,6 +80,15 @@ changed even when the edit only removed bytes, such as comment markers.
 Removing a guard on a different line keeps the surviving operation
 unchanged. Functions on a shared line retain separate syntax findings
 even when both functions contain the same operation family.
+On any line shared by multiple functions, a matching parsed site takes
+precedence over the line-based fallback, including after a closing brace.
+For local review the scanner counts occurrences in source order across
+each captured file before applying the selection. An unselected occurrence
+reserves its ordinal without a policy lookup, evidence search or emitted
+card. A later identical method in the same file therefore keeps its
+repository ID and cannot take the first method's suppression or baseline.
+These ordinals describe the current source. They cannot prove continuity
+after reordering or removal of identical occurrences.
 A corrected owner can change the card ID. Review
 the current finding before updating a baseline or reusing prior evidence.
 Line comparisons normalize CRLF. The identity covers the original bytes.
