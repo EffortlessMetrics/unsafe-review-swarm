@@ -77,6 +77,7 @@ fn gap_severity_rank(card: &ReviewCard) -> u8 {
 }
 
 const PLAN_BOUNDARY: &str = "Plan boundary: artifact-only inline comment candidate; unsafe-review did not post this comment, run witnesses, or make a policy decision.";
+const COMPACT_REVIEWCARD_TRUST_BOUNDARY: &str = "Static unsafe contract review only. Not memory-safety proof, not UB-free status, not Miri-clean status, not site-execution proof.";
 
 /// Maximum word count for a comment-plan comment body.
 ///
@@ -195,7 +196,7 @@ const NOT_SELECTED_PRIORITY_CONFIDENCE_REASON: ReviewBudgetReason = ReviewBudget
     code: "lower_relevance",
     message: "priority/confidence below inline comment threshold",
 };
-const NOT_SELECTED_POLICY_FALLBACK_REASON: ReviewBudgetReason = ReviewBudgetReason {
+pub(super) const NOT_SELECTED_POLICY_FALLBACK_REASON: ReviewBudgetReason = ReviewBudgetReason {
     code: "not_selected_by_policy",
     message: "not selected by current inline comment policy",
 };
@@ -462,21 +463,24 @@ pub(super) fn actionability(card: &ReviewCard) -> &'static str {
 /// The body is bounded to [`COMMENT_BODY_WORD_LIMIT`] words so the producer
 /// never emits a body the `check-first-pr-artifacts` gate would reject.
 ///
-/// Sections are ordered by essentialness. The required sections — `Next
-/// action` and `Trust boundary` — are always present. The `Minimal repro cue`
-/// and `Witness route` sections are omitted from the body because their
-/// information is already carried by the structured fields (`minimal_repro`,
-/// `witness_routes`) in the surrounding JSON object and by `Build/run this
-/// first` and `Verify command`. Dropping them saves ~50 words without losing
-/// any actionable guidance or trust-boundary wording.
-pub(super) fn comment_body(card: &ReviewCard) -> String {
+/// The short form names the operation once in the hypothesis and gives the
+/// build or review instruction once in the confirmation step. If even those
+/// fields cannot fit, keep the card in not_selected instead of cutting a
+/// command, an evidence statement or a trust boundary in half.
+pub(super) fn comment_body(card: &ReviewCard) -> Option<String> {
+    [false, true]
+        .into_iter()
+        .map(|compact| render_body(card, compact))
+        .find(|body| body.split_whitespace().count() <= COMMENT_BODY_WORD_LIMIT)
+}
+
+fn render_body(card: &ReviewCard, compact: bool) -> String {
     let mut body = String::new();
-    body.push_str(&format!(
-        "`unsafe-review` found `{}` for `{}` (`{}`).\n\n",
-        card.class.as_str(),
-        one_line(&card.operation.expression),
-        card.operation.family.as_str()
-    ));
+    body.push_str(&format!("`unsafe-review` found `{}`", card.class.as_str()));
+    if !compact {
+        body.push_str(&format!(" for `{}`", one_line(&card.operation.expression)));
+    }
+    body.push_str(&format!(" (`{}`).\n\n", card.operation.family.as_str()));
     body.push_str(&format!("Missing evidence: {}\n\n", missing_summary(card)));
     body.push_str(&format!("Proof path: `{}`.\n\n", card.proof_path.as_str()));
     body.push_str(&format!(
@@ -484,21 +488,32 @@ pub(super) fn comment_body(card: &ReviewCard) -> String {
         hypothesis_to_confirm(card)
     ));
     body.push_str(&format!("Next action: {}\n\n", card.next_action.summary));
-    body.push_str(&format!(
-        "Build/run this first: {}\n\n",
-        build_this_first(card).summary
-    ));
+    if !compact {
+        body.push_str(&format!(
+            "Build/run this first: {}\n\n",
+            build_this_first(card).summary
+        ));
+    }
     body.push_str(&format!(
         "Confirmation step: {}\n\n",
         confirmation_step(card)
     ));
     if let Some(command) = card.next_action.verify_commands.first() {
+        // With a command the confirmation step names the command only.
+        // Otherwise that step already identifies the first route.
+        if let Some(route) = card.routes.first() {
+            body.push_str(&format!("Witness route: `{}`\n\n", route.kind.as_str()));
+        }
         body.push_str(&format!("Verify command: `{command}`\n\n"));
     }
     body.push_str(PLAN_BOUNDARY);
     body.push_str("\n\n");
     body.push_str("Trust boundary: ");
-    body.push_str(REVIEWCARD_TRUST_BOUNDARY);
+    body.push_str(if compact {
+        COMPACT_REVIEWCARD_TRUST_BOUNDARY
+    } else {
+        REVIEWCARD_TRUST_BOUNDARY
+    });
     body
 }
 

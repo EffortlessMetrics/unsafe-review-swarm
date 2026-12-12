@@ -7,7 +7,7 @@ claim_boundary = "Static advisory review of bounded local text. No execution, re
 linked_specs = ["UNSAFE-REVIEW-SPEC-0003", "UNSAFE-REVIEW-SPEC-0006", "UNSAFE-REVIEW-SPEC-0030"]
 
 [scope]
-included = ["Basis 7482019a4467a5f849883f0d45d7e0291200f2b6", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Distinguish deletions from ignored files, inherit unseen entries on local views, and verify missing IDs against selected external diff files", "work, scope, agent tasks and exact local handoff queries"]
+included = ["Basis 027a8eb0e190c4be37c08942a13f2f33df9803ce", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Distinguish deletions from ignored files, inherit unseen entries on local views, and verify missing IDs against selected external diff files", "work, scope, agent tasks and exact local handoff queries"]
 excluded = ["Persistent cache", "Editor overlays or patch application", "Changing the check --diff input format or scanner selection", "Cross-scope receipt import or history"]
 
 [[invariant]]
