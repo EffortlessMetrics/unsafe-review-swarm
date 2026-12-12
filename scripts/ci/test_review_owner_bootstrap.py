@@ -26,7 +26,17 @@ class OwnerBootstrap(unittest.TestCase):
             raw = path.read_bytes()
             with self.subTest(name=name):
                 self.assertEqual(hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest(), oid)
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                # The accepted modes are Git modes. A checkout with umask 077
+                # legitimately materializes 100644/100755 as 0600/0700.
+                relative = path.relative_to(ROOT).as_posix()
+                entry = subprocess.check_output(
+                    ['git', 'ls-files', '--stage', '--', relative], cwd=ROOT, text=True, timeout=10,
+                )
+                self.assertEqual(entry, f'100{mode:o} {oid} 0\t{relative}\n')
+                actual = path.lstat().st_mode
+                self.assertTrue(stat.S_ISREG(actual))
+                if os.name == 'posix':
+                    self.assertEqual(actual & stat.S_IXUSR, mode & stat.S_IXUSR)
 
     def run_facts(self, metadata=None, reviews=None, threads=None, missing=False):
         with tempfile.TemporaryDirectory(prefix='unsafe-owner-facts-') as temporary:
