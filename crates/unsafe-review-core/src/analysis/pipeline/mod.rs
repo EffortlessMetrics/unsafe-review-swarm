@@ -2,40 +2,38 @@ mod action_summary;
 mod card_builder;
 mod card_identity;
 mod input_loading;
+mod progress;
+mod selection;
 mod summary;
 
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
 use self::input_loading::{load_diff_index, package_name};
+use self::progress::{Observer, Progress};
 use self::summary::summarize;
 use super::{evidence, receipts, scanner};
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
-    PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason,
-    ScanLimitations, Scope, Summary,
+    PerFileScanStats, RepoScanEvent, RepoScanStatus, ScanLimitations, Scope, Summary,
 };
-use crate::domain::ReviewCard;
 use crate::freshness::{AnalysisIdentity, AnalysisState};
 use crate::input::scope_git::{discover_repo, worktree_dirty};
 use crate::input::workspace;
 use crate::policy::PolicyState;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-type RepoEventFn<'a> = &'a mut dyn FnMut(&RepoScanEvent) -> Result<(), String>;
+use std::path::Path;
 
 pub(crate) fn analyze(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery(
     input: AnalyzeInput,
     discovery: DiscoveryOptions,
 ) -> Result<AnalyzeOutput, String> {
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery_and_progress<F>(
@@ -46,8 +44,7 @@ pub(crate) fn analyze_with_discovery_and_progress<F>(
 where
     F: FnMut(&RepoScanStatus) -> Result<(), String>,
 {
-    let mut events = |event: &RepoScanEvent| progress(&event.status);
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Status(&mut progress))
 }
 
 pub(crate) fn analyze_with_discovery_and_repo_events<F>(
@@ -58,12 +55,12 @@ pub(crate) fn analyze_with_discovery_and_repo_events<F>(
 where
     F: FnMut(&RepoScanEvent) -> Result<(), String>,
 {
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Events(&mut events))
 }
 
 pub(crate) fn analyze_without_receipts(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, false, discovery, None)
+    analyze_with_receipts(input, false, discovery, Observer::Silent)
 }
 
 fn default_discovery_for(input: &AnalyzeInput) -> DiscoveryOptions {
@@ -91,47 +88,22 @@ fn analyze_with_receipts(
     input: AnalyzeInput,
     import_receipts: bool,
     discovery: DiscoveryOptions,
-    mut events: Option<RepoEventFn<'_>>,
+    observer: Observer<'_>,
 ) -> Result<AnalyzeOutput, String> {
-    let started = Instant::now();
+    let mut progress = Progress::new(observer);
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
     let diff_index = load_diff_index(&input.diff)?;
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
-    emit_repo_status(
-        &mut events,
-        repo_status(
-            RepoScanPhase::Discovering,
-            &started,
-            0,
-            0,
-            0,
-            None,
-            false,
-            None,
-        ),
-    )?;
-    let discovered = {
-        let mut discovery_progress = |count: usize, path: &Path| {
-            emit_repo_status(
-                &mut events,
-                repo_status(
-                    RepoScanPhase::Discovering,
-                    &started,
-                    count,
-                    0,
-                    0,
-                    Some(path.to_path_buf()),
-                    false,
-                    None,
-                ),
-            )
-        };
+    progress.discovering(0, None)?;
+    let discovered = if progress.observed() {
         workspace::discover_rust_files_with_progress(
             &input.root,
             &discovery,
-            Some(&mut discovery_progress),
+            Some(&mut |count, path| progress.discovering(count, Some(path))),
         )?
+    } else {
+        workspace::discover_rust_files_with_progress(&input.root, &discovery, None)?
     };
     let all_rust_files = discovered.files;
     let discovered_files = all_rust_files.len();
@@ -166,14 +138,16 @@ fn analyze_with_receipts(
     // should fall back to scanning everything.
     let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
     let diff_scoped = !repo_mode && diff_supplied;
-    let candidate_files = if !diff_scoped {
-        all_rust_files.clone()
-    } else {
-        all_rust_files
+    let changed;
+    let candidate_files = if diff_scoped {
+        changed = all_rust_files
             .iter()
             .filter(|path| diff_index.contains_file(path))
             .cloned()
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        &changed
+    } else {
+        &all_rust_files
     };
     let changed_rust_files = if !diff_scoped {
         candidate_files.len()
@@ -224,53 +198,18 @@ fn analyze_with_receipts(
     let test_files = if input.include_unchanged_tests {
         &all_rust_files
     } else {
-        &candidate_files
+        candidate_files
     };
     let test_reach = evidence::TestReach::new(&input.root, test_files);
     let mut cards = Vec::new();
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
-    let mut files_scanned = 0usize;
-    let mut last_scanned_path = None;
-    let mut scan_capped = false;
-    // Collect per-file timings only when the candidate set is small enough to
-    // keep the status sidecar bounded.  Scans over FILE_TIMINGS_CAP files omit
-    // the field entirely rather than silently emitting a partial list (truncation
-    // honesty).  The timings are diagnostic only — not a proof, coverage claim,
-    // UB-free, Miri-clean, site-execution, or performance guarantee.
-    let collect_timings = candidate_files.len() < FILE_TIMINGS_CAP;
-    let mut file_timings: Vec<PerFileScanStats> = if collect_timings {
-        Vec::with_capacity(candidate_files.len())
-    } else {
-        Vec::new()
-    };
-    emit_repo_status(
-        &mut events,
-        repo_status(
-            RepoScanPhase::Scanning,
-            &started,
-            discovered_files,
-            files_scanned,
-            cards.len(),
-            None,
-            false,
-            None,
-        ),
-    )?;
-    for rel in &candidate_files {
-        emit_repo_status(
-            &mut events,
-            repo_status(
-                RepoScanPhase::Scanning,
-                &started,
-                discovered_files,
-                files_scanned,
-                cards.len(),
-                Some(rel.clone()),
-                false,
-                None,
-            ),
-        )?;
+    // Timing diagnostics are for observers and stay bounded.
+    let mut timings = (progress.observed() && candidate_files.len() < FILE_TIMINGS_CAP)
+        .then(|| Vec::with_capacity(candidate_files.len()));
+    progress.scanning(discovered_files)?;
+    for rel in candidate_files {
+        progress.before_file(rel)?;
         let file_result = scanner::scan_file(
             &input.root,
             rel,
@@ -278,7 +217,7 @@ fn analyze_with_receipts(
             repo_mode,
         )?;
         output.summary.scan_limitations.parse_error_files += usize::from(file_result.parse_errors);
-        if collect_timings {
+        if let Some(file_timings) = &mut timings {
             file_timings.push(PerFileScanStats {
                 file: rel.clone(),
                 scan_ms: file_result.scan_ms,
@@ -287,7 +226,7 @@ fn analyze_with_receipts(
                 sites: file_result.in_scope().count() as u64,
             });
         }
-        files_scanned += 1;
+        let first_card = cards.len();
         let mut build_ctx = card_builder::CardBuildContext {
             test_reach: &test_reach,
             package: &package,
@@ -303,53 +242,12 @@ fn analyze_with_receipts(
                 .into_iter()
                 .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
         );
-        let checkpoint = events.is_some();
-        emit_repo_event(
-            &mut events,
-            repo_status(
-                RepoScanPhase::Scanning,
-                &started,
-                discovered_files,
-                files_scanned,
-                cards.len(),
-                Some(rel.clone()),
-                false,
-                None,
-            ),
-            checkpoint.then(|| {
-                let mut partial = output.clone();
-                partial.cards = cards.clone();
-                sort_cards(&mut partial.cards);
-                partial.summary.unsafe_sites = cards.len();
-                summarize(&mut partial, &policy_state, diff_scoped);
-                partial
-            }),
-        )?;
-        last_scanned_path = Some(rel.clone());
+        progress.after_file(&output, &cards[first_card..], &policy_state)?;
     }
-    // Record the total number of unsafe seams discovered before any cap is applied.
-    // This is the value projected as summary.unsafe_sites so that field is distinct
-    // from summary.cards when spread_select_cards reduces the card set below the
-    // full scan count.  On uncapped runs unsafe_sites == cards.
+    // Record the uncapped inventory before selecting representatives.
     let scanned_sites = cards.len();
-    // Apply spread-aware card selection when the cap is set and exceeded.
-    // After scanning all files we know the full card set, so we can guarantee
-    // every source file with cards gets at least one representative card before
-    // the remaining budget is filled by rank.  This prevents the old
-    // alphabetical-prefix truncation from fully blinding late-sorted subsystems
-    // (e.g. bytes_mut.rs, crossbeam-epoch) when an early file exhausts the cap.
-    if cards.len() > max_cards {
-        scan_capped = true;
-        cards = spread_select_cards(cards, max_cards);
-    }
-    // Finalize per-file timings: present when collected, absent otherwise.
-    let final_file_timings = if collect_timings {
-        Some(file_timings)
-    } else {
-        None
-    };
-    sort_cards(&mut cards);
-    output.cards = cards;
+    let scan_capped = scanned_sites > max_cards;
+    output.cards = selection::select(cards, max_cards);
     output.summary.unsafe_sites = scanned_sites;
     output.summary.scan_limitations.incomplete = false;
     output.summary.scan_capped = scan_capped;
@@ -362,270 +260,16 @@ fn analyze_with_receipts(
         AnalysisState::Current
     };
     summarize(&mut output, &policy_state, diff_scoped);
-    // Emit a final status event.  A capped scan emits a partial status that
-    // carries stop_reason=max_cards and cap=N so consumers and the gate
-    // manifest cannot mistake a truncated scan for a complete one.
-    let final_status = if scan_capped {
-        repo_status_capped(
-            &started,
-            discovered_files,
-            files_scanned,
-            output.cards.len(),
-            last_scanned_path,
-            // input.max_cards is Some(_) because scan_capped is only set when
-            // cards.len() reached max_cards, which requires max_cards < usize::MAX,
-            // which requires input.max_cards to be Some(_).
-            input.max_cards.unwrap_or(max_cards),
-            final_file_timings,
-        )
-    } else {
-        repo_status(
-            RepoScanPhase::Complete,
-            &started,
-            discovered_files,
-            files_scanned,
-            output.cards.len(),
-            last_scanned_path,
-            true,
-            final_file_timings,
-        )
-    };
-    if events.is_some() {
-        emit_repo_event(&mut events, final_status, Some(output.clone()))?;
-    }
-    Ok(output)
-}
-
-fn sort_cards(cards: &mut [ReviewCard]) {
-    cards.sort_by(|left, right| {
-        left.site
-            .location
-            .file
-            .cmp(&right.site.location.file)
-            .then(left.site.location.line.cmp(&right.site.location.line))
-    });
-}
-
-/// Spread-aware card selection under a budget cap (SPEC-0013 §spread).
-///
-/// When the collected card count exceeds `max_cards`, this two-pass algorithm
-/// guarantees breadth: every source file that produced cards gets at least one
-/// representative card before the remaining budget is filled by rank.  Without
-/// this, a large file early in alphabetical order exhausts the cap and leaves
-/// entire subsystems with zero visibility.
-///
-/// Pass 1 — breadth: for each source file, pick the highest-priority /
-/// highest-confidence card (the "best" card per file), in file-path order, up
-/// to the budget.
-///
-/// Pass 2 — depth: if budget remains, fill from the leftover cards (those not
-/// selected in pass 1) sorted by rank: priority desc, confidence desc, missing
-/// count desc, then file/line asc for stability.
-///
-/// The final emitted list is re-sorted by file/line (the same order as
-/// `sort_cards`) for identity stability — only the SELECTION changes, not the
-/// ordering of what is emitted.
-///
-/// Advisory note: this changes which cards survive the cap, not detection.
-/// `partial: true` + `stop_reason: max_cards` are still set by the caller when
-/// capping occurs.
-fn spread_select_cards(mut all_cards: Vec<ReviewCard>, budget: usize) -> Vec<ReviewCard> {
-    if budget == 0 {
-        return Vec::new();
-    }
-
-    // Rank key for a card: (priority asc, confidence asc, missing-count desc,
-    // file asc, line asc).  Lower tuple = higher importance.  Used for both
-    // the breadth pass (picking the best card per file) and the depth pass
-    // (ordering leftover cards for budget fill).
-    //
-    // Priority: High=0, Medium=1, Low=2 (lower = more urgent).
-    // Confidence: High=0, Medium=1, Low=2, Unknown=3 (lower = more confident).
-    // missing_count: Reversed so more gaps sort earlier.
-    fn card_rank_key(card: &ReviewCard) -> (u8, u8, std::cmp::Reverse<usize>, usize) {
-        let priority_ord = match card.priority {
-            crate::domain::Priority::High => 0u8,
-            crate::domain::Priority::Medium => 1,
-            crate::domain::Priority::Low => 2,
-        };
-        let confidence_ord = match card.confidence {
-            crate::domain::Confidence::High => 0u8,
-            crate::domain::Confidence::Medium => 1,
-            crate::domain::Confidence::Low => 2,
-            crate::domain::Confidence::Unknown => 3,
-        };
-        (
-            priority_ord,
-            confidence_ord,
-            std::cmp::Reverse(card.missing.len()),
-            card.site.location.line,
-        )
-    }
-
-    // Group card indices by file, preserving the order files were first seen
-    // (i.e. discovery order).  This ensures the breadth pass respects the
-    // discovery priority heuristic (source roots before miscellaneous files)
-    // that the workspace discovery layer already encodes.  We use a separate
-    // `file_order` vec to track insertion order and a BTreeMap for O(log n)
-    // lookup, rather than a plain BTreeMap which would impose alphabetical order
-    // and could bypass the discovery-order preference.
-    let mut file_order: Vec<PathBuf> = Vec::new();
-    let mut by_file: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
-    for (idx, card) in all_cards.iter().enumerate() {
-        let file = card.site.location.file.clone();
-        let entry = by_file.entry(file.clone()).or_default();
-        if entry.is_empty() {
-            file_order.push(file);
-        }
-        entry.push(idx);
-    }
-
-    let mut selected_indices: Vec<usize> = Vec::with_capacity(budget);
-    let mut selected_set: BTreeSet<usize> = BTreeSet::new();
-
-    // Pass 1 — breadth: one representative per file, chosen by best rank.
-    // Iterate files in discovery order (not alphabetical) so the source-roots-
-    // first heuristic from workspace discovery is preserved under the cap.
-    for file in &file_order {
-        if selected_indices.len() >= budget {
-            break;
-        }
-        // file_order only contains files that were inserted into by_file, so
-        // by_file.get(file) is always Some here.
-        let Some(file_indices) = by_file.get(file) else {
-            continue;
-        };
-        // Pick the highest-importance card in this file.  file_indices is
-        // non-empty by construction (we only insert into by_file via push, so
-        // each vec has at least one entry).  min_by_key on a non-empty iterator
-        // always returns Some; the else branch is a defensive guard.
-        let Some(best_idx) = file_indices
-            .iter()
-            .copied()
-            .min_by_key(|&i| card_rank_key(&all_cards[i]))
-        else {
-            continue;
-        };
-        selected_indices.push(best_idx);
-        selected_set.insert(best_idx);
-    }
-
-    // Pass 2 — depth: fill remaining budget with the best leftover cards.
-    if selected_indices.len() < budget {
-        // Collect remaining card indices (not already selected in pass 1).
-        let mut remaining: Vec<usize> = (0..all_cards.len())
-            .filter(|i| !selected_set.contains(i))
-            .collect();
-        // Sort by importance so the highest-priority gaps fill first.
-        remaining.sort_by_key(|&i| card_rank_key(&all_cards[i]));
-        for idx in remaining {
-            if selected_indices.len() >= budget {
-                break;
-            }
-            selected_indices.push(idx);
-        }
-    }
-
-    // Bring selected cards to the front of `all_cards` via index-stable swaps,
-    // then truncate.  We sort `selected_indices` ascending first so that at step
-    // k the element at position selected_indices[k] is still the card we want
-    // (all earlier swaps moved cards to positions 0..k, and
-    // selected_indices[k] >= k holds because the indices were de-duplicated
-    // and sorted).
-    selected_indices.sort_unstable();
-    for (dest, src) in selected_indices.iter().enumerate() {
-        all_cards.swap(dest, *src);
-    }
-    all_cards.truncate(selected_indices.len());
-
-    // Re-sort by file/line for identity-stable output order (same contract as
-    // `sort_cards`).  Only the SELECTION changed; the emitted order is stable.
-    sort_cards(&mut all_cards);
-    all_cards
-}
-
-fn emit_repo_status(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-) -> Result<(), String> {
-    emit_repo_event(events, status, None)
-}
-
-fn emit_repo_event(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-    partial_output: Option<AnalyzeOutput>,
-) -> Result<(), String> {
-    if let Some(events) = events.as_deref_mut() {
-        events(&RepoScanEvent {
-            status,
-            partial_output,
-        })?;
-    }
-    Ok(())
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "file_timings is the last parameter; grouping would obscure the data flow"
-)]
-fn repo_status(
-    phase: RepoScanPhase,
-    started: &Instant,
-    files_discovered: usize,
-    files_scanned: usize,
-    cards_found: usize,
-    last_path: Option<PathBuf>,
-    completed: bool,
-    file_timings: Option<Vec<PerFileScanStats>>,
-) -> RepoScanStatus {
-    RepoScanStatus {
-        schema_version: "repo-scan-status/v1".to_string(),
-        phase,
-        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        files_discovered,
-        files_scanned,
-        cards_found,
-        last_path,
-        completed,
-        partial: false,
-        stop_reason: RepoStopReason::None,
-        cap: None,
-        file_timings,
-        output_bytes: None,
-    }
-}
-
-fn repo_status_capped(
-    started: &Instant,
-    files_discovered: usize,
-    files_scanned: usize,
-    cards_found: usize,
-    last_path: Option<PathBuf>,
-    cap: usize,
-    file_timings: Option<Vec<PerFileScanStats>>,
-) -> RepoScanStatus {
-    RepoScanStatus {
-        schema_version: "repo-scan-status/v1".to_string(),
-        phase: RepoScanPhase::Complete,
-        elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        files_discovered,
-        files_scanned,
-        cards_found,
-        last_path,
-        completed: false,
-        partial: true,
-        stop_reason: RepoStopReason::MaxCards,
-        cap: Some(cap),
-        file_timings,
-        output_bytes: None,
-    }
+    progress.finish(output, timings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{AnalysisMode, DiffSource, DiscoveryOptions, PolicyMode, Scope};
+    use crate::api::{
+        AnalysisMode, DiffSource, DiscoveryOptions, PolicyMode, RepoScanPhase, RepoStopReason,
+        Scope,
+    };
     use crate::domain::{
         CardId, HazardKind, OperationFamily, Priority, ProofPath, ReviewCard, ReviewClass,
         UnsafeSiteKind, WitnessKind, WitnessRoute,
@@ -7406,7 +7050,7 @@ evidence = "test fixture"
     /// all files that were scanned.  With spread-aware selection all candidate
     /// files are scanned before the cap selection is applied, so timing data
     /// reflects every scanned file and must satisfy `timings.len() == files_scanned`.
-    /// Drift-lock: drop file_timings emission from repo_status_capped → RED.
+    /// Drift-lock: drop file_timings emission for a capped run → RED.
     #[test]
     fn per_file_timings_partial_when_scan_capped_at_max_cards() -> Result<(), String> {
         let root = unique_temp_dir("unsafe-review-timings-capped")?;
@@ -7479,7 +7123,7 @@ evidence = "test fixture"
     /// Old behaviour: file A gets both cards, file Z gets zero.
     /// New behaviour: file A gets one card, file Z gets one card.
     ///
-    /// Drift-lock: revert spread_select_cards → file_z card disappears → RED.
+    /// Drift-lock: revert spread-aware card selection → file_z card disappears → RED.
     #[test]
     fn spread_aware_cap_gives_representative_card_to_each_file() -> Result<(), String> {
         let root = unique_temp_dir("unsafe-review-spread-cap")?;

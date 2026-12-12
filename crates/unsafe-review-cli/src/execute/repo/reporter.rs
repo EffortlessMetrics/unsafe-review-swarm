@@ -85,13 +85,21 @@ impl RepoStatusReporter {
     }
 
     pub(super) fn record_event(&mut self, event: &RepoScanEvent) -> Result<(), String> {
-        let mut status = event.status.clone();
+        self.record_status(&event.status, event.partial_output.as_ref())
+    }
+
+    pub(super) fn record_status(
+        &mut self,
+        status: &RepoScanStatus,
+        output: Option<&AnalyzeOutput>,
+    ) -> Result<(), String> {
+        let mut status = status.clone();
         self.refresh_elapsed(&mut status);
         *self
             .last_status
             .lock()
             .map_err(|err| format!("repo status lock poisoned: {err}"))? = Some(status.clone());
-        if let Some(output) = &event.partial_output {
+        if let Some(output) = output {
             *self
                 .partial_output
                 .lock()

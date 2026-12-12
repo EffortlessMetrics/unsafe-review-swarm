@@ -19,8 +19,8 @@ use status::write_scan_start_stub;
 use std::fs;
 use std::path::{Path, PathBuf};
 use unsafe_review_core::{
-    AnalysisMode, AnalyzeInput, DiscoveryOptions, Scope, analyze_with_discovery_and_repo_events,
-    render_gate_manifest_repo,
+    AnalysisMode, AnalyzeInput, DiscoveryOptions, Scope, analyze_with_discovery_and_progress,
+    analyze_with_discovery_and_repo_events, render_gate_manifest_repo,
 };
 
 #[derive(Clone, Debug)]
@@ -87,19 +87,25 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     }
     maybe_pause_for_repo_interrupt_test();
     maybe_exit_for_repo_stub_test();
-    let output = match analyze_with_discovery_and_repo_events(
-        AnalyzeInput {
-            root: check.root,
-            scope: Scope::Repo,
-            diff,
-            mode: AnalysisMode::Repo,
-            policy,
-            include_unchanged_tests: true,
-            max_cards: check.max_cards,
-        },
-        options.discovery,
-        |event| reporter.record_event(event),
-    ) {
+    let input = AnalyzeInput {
+        root: check.root,
+        scope: Scope::Repo,
+        diff,
+        mode: AnalysisMode::Repo,
+        policy,
+        include_unchanged_tests: true,
+        max_cards: check.max_cards,
+    };
+    let result = if report_path.is_some() {
+        analyze_with_discovery_and_repo_events(input, options.discovery, |event| {
+            reporter.record_event(event)
+        })
+    } else {
+        analyze_with_discovery_and_progress(input, options.discovery, |status| {
+            reporter.record_status(status, None)
+        })
+    };
+    let output = match result {
         Ok(output) => output,
         Err(err) => {
             return Err(crate::RunFailure::Tool(repo_incomplete_error(

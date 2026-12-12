@@ -1,6 +1,6 @@
-use crate::api::{AnalyzeOutput, Scope};
+use crate::api::{AnalyzeOutput, Scope, Summary};
 use crate::domain::coverage::CoverageBlock;
-use crate::domain::{ReviewClass, SourceRole};
+use crate::domain::{ReviewCard, ReviewClass, SourceRole};
 use crate::policy::{PolicyState, SnapshotCoverage};
 use crate::util::slug;
 use std::collections::BTreeSet;
@@ -10,48 +10,7 @@ use std::collections::BTreeSet;
 pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_scoped: bool) {
     let can_resolve = output.can_confirm_absence();
     let summary = &mut output.summary;
-    summary.cards = output.cards.len();
-    for card in &output.cards {
-        // Source-role triage counts cover every emitted card: production
-        // first does not mean production only.
-        match card.site.role {
-            SourceRole::Production => summary.production_cards += 1,
-            SourceRole::Test => summary.test_cards += 1,
-            SourceRole::Generated => summary.generated_cards += 1,
-            SourceRole::Unknown => summary.unknown_cards += 1,
-        }
-        if card.class.is_actionable() {
-            summary.open_actionable_gaps += 1;
-            // diff-scoped: only count new gaps on changed lines; repo-mode: all new gaps count.
-            if output.scope != Scope::Diff || card.site.changed {
-                summary.new_gaps += 1;
-            }
-        }
-        if card.class == ReviewClass::BaselineKnown {
-            summary.inherited_gaps += 1;
-            // Worsened / improved detection: compare current coverage against the saved snapshot.
-            // Precedence: worsened > improved > inherited (unchanged).
-            if let Some(snapshot) = policy.snapshot_for(&card.id.0) {
-                let current_cov = SnapshotCoverage::from(&CoverageBlock::derive(card));
-                if snapshot.is_worsened_by(&current_cov) {
-                    summary.worsened_gaps += 1;
-                } else if snapshot.is_improved_by(&current_cov) {
-                    summary.improved_gaps += 1;
-                }
-                // else: inherited/unchanged — no counter change
-            }
-        }
-        match &card.class {
-            ReviewClass::ContractMissing => summary.contract_missing += 1,
-            ReviewClass::GuardMissing => summary.guard_missing += 1,
-            ReviewClass::GuardedUnwitnessed => summary.guarded_unwitnessed += 1,
-            ReviewClass::UnsafeUnreached => summary.unsafe_unreached += 1,
-            ReviewClass::RequiresLoom => summary.requires_loom += 1,
-            ReviewClass::MiriUnsupported => summary.miri_unsupported += 1,
-            ReviewClass::StaticUnknown => summary.static_unknown += 1,
-            _ => {}
-        }
-    }
+    record_cards(summary, &output.scope, &output.cards, policy);
     if policy.baseline_ids().is_empty() {
         return;
     }
@@ -78,4 +37,66 @@ pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_s
         }
     }
     summary.resolved_gaps = summary.resolved_baseline_ids.len();
+}
+
+/// Both cumulative checkpoints and the selected final inventory use the
+/// same evidence and classification counters.
+pub(super) fn record_cards(
+    summary: &mut Summary,
+    scope: &Scope,
+    cards: &[ReviewCard],
+    policy: &PolicyState,
+) {
+    summary.cards += cards.len();
+    for card in cards {
+        // Source-role triage counts cover every emitted card: production
+        // first does not mean production only.
+        match card.site.role {
+            SourceRole::Production => summary.production_cards += 1,
+            SourceRole::Test => summary.test_cards += 1,
+            SourceRole::Generated => summary.generated_cards += 1,
+            SourceRole::Unknown => summary.unknown_cards += 1,
+        }
+        if card.class.is_actionable() {
+            summary.open_actionable_gaps += 1;
+            // diff-scoped: only count new gaps on changed lines; repo-mode: all new gaps count.
+            if *scope != Scope::Diff || card.site.changed {
+                summary.new_gaps += 1;
+            }
+        }
+        // A checkpoint starts with all ledger debt inherited. Only
+        // discovered suppressions overlapping that ledger reduce the count.
+        if summary.scan_limitations.incomplete
+            && card.class == ReviewClass::Suppressed
+            && policy.is_baseline_known(&card.id)
+        {
+            summary.inherited_gaps -= 1;
+        }
+        if card.class == ReviewClass::BaselineKnown {
+            if !summary.scan_limitations.incomplete {
+                summary.inherited_gaps += 1;
+            }
+            // Worsened / improved detection: compare current coverage against the saved snapshot.
+            // Precedence: worsened > improved > inherited (unchanged).
+            if let Some(snapshot) = policy.snapshot_for(&card.id.0) {
+                let current_cov = SnapshotCoverage::from(&CoverageBlock::derive(card));
+                if snapshot.is_worsened_by(&current_cov) {
+                    summary.worsened_gaps += 1;
+                } else if snapshot.is_improved_by(&current_cov) {
+                    summary.improved_gaps += 1;
+                }
+                // else: inherited/unchanged — no counter change
+            }
+        }
+        match &card.class {
+            ReviewClass::ContractMissing => summary.contract_missing += 1,
+            ReviewClass::GuardMissing => summary.guard_missing += 1,
+            ReviewClass::GuardedUnwitnessed => summary.guarded_unwitnessed += 1,
+            ReviewClass::UnsafeUnreached => summary.unsafe_unreached += 1,
+            ReviewClass::RequiresLoom => summary.requires_loom += 1,
+            ReviewClass::MiriUnsupported => summary.miri_unsupported += 1,
+            ReviewClass::StaticUnknown => summary.static_unknown += 1,
+            _ => {}
+        }
+    }
 }
