@@ -131,6 +131,23 @@ impl ReceiptIndex {
         })
     }
 
+    /// Every parsed receipt has metadata, including expired and weak
+    /// entries whose explanation must survive even when nothing imports.
+    pub(crate) fn contains(&self, id: &CardId) -> bool {
+        self.metadata_by_card_id.contains_key(&id.0)
+    }
+
+    /// Only active subject-bound receipts compare the checkout identity.
+    pub(crate) fn needs_tree_facts(&self) -> bool {
+        self.by_card_id
+            .values()
+            .any(|receipt| receipt.subject.is_some())
+            || self
+                .reach_by_card_id
+                .values()
+                .any(|receipt| receipt.subject.is_some())
+    }
+
     pub(crate) fn reach_evidence_for(
         &self,
         id: &CardId,
@@ -166,11 +183,9 @@ impl ReceiptIndex {
         let Some(receipt) = self.by_card_id.get(&id.0) else {
             return false;
         };
-        let route_tools = routes
+        !routes
             .iter()
-            .map(|route| route.kind.as_str())
-            .collect::<Vec<_>>();
-        !route_tools.iter().any(|tool| *tool == receipt.tool)
+            .any(|route| route.kind.as_str() == receipt.tool)
     }
 
     pub(crate) fn witness_evidence_for(
@@ -179,12 +194,11 @@ impl ReceiptIndex {
         routes: &[WitnessRoute],
         current: &SubjectBinding,
     ) -> WitnessEvidence {
-        let route_tools = routes
-            .iter()
-            .map(|route| route.kind.as_str())
-            .collect::<Vec<_>>();
         if let Some(receipt) = self.by_card_id.get(&id.0) {
-            if route_tools.iter().any(|tool| *tool == receipt.tool) {
+            if routes
+                .iter()
+                .any(|route| route.kind.as_str() == receipt.tool)
+            {
                 // A stale or inapplicable receipt never upgrades witness
                 // coverage: report the reason as missing evidence so the card
                 // keeps its urgency and the explanation names the cause.
@@ -201,7 +215,11 @@ impl ReceiptIndex {
             return WitnessEvidence::missing_with(format!(
                 "Saved `{}` receipt for this card does not match routed witness tools: {}",
                 receipt.tool,
-                route_tools.join(", ")
+                routes
+                    .iter()
+                    .map(|route| route.kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
 
@@ -1100,6 +1118,8 @@ mod tests {
         )?;
 
         let index = ReceiptIndex::load(&root)?;
+        assert!(index.contains(&CardId(card_id.to_string())));
+        assert!(index.needs_tree_facts());
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp root failed: {err}"))?;
         let evidence = index.witness_evidence_for(
@@ -1126,6 +1146,8 @@ mod tests {
         write_receipt(&receipts, "miri.json", card_id, "miri", "ran", "2099-12-31")?;
 
         let index = ReceiptIndex::load(&root)?;
+        assert!(index.contains(&CardId(card_id.to_string())));
+        assert!(!index.needs_tree_facts());
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp root failed: {err}"))?;
         // A legacy receipt with no subject binding stays readable in audit
@@ -1243,6 +1265,8 @@ mod tests {
         )?;
 
         let index = ReceiptIndex::load_with_date(&root, "2026-05-18")?;
+        assert!(index.contains(&CardId(card_id.to_string())));
+        assert!(!index.needs_tree_facts());
         let validated = validate_receipts(&root)?;
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp root failed: {err}"))?;
@@ -1341,6 +1365,8 @@ mod tests {
         )?;
 
         let index = ReceiptIndex::load_with_date(&root, "2026-05-18")?;
+        assert!(index.contains(&CardId(card_id.to_string())));
+        assert!(index.needs_tree_facts());
         let validated = validate_receipts(&root)?;
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp root failed: {err}"))?;

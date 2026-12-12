@@ -125,7 +125,11 @@ fn analyze_with_receipts(
     // fails: missing facts carry no clean-tree or revision evidence, so
     // bound receipts compare Unknown instead of inventing applicability.
     let tree_facts = {
-        let (repo_head, repo_dirty) = current_repo_facts(&input.root);
+        let (repo_head, repo_dirty) = if receipt_index.needs_tree_facts() {
+            current_repo_facts(&input.root)
+        } else {
+            (None, None)
+        };
         receipts::CurrentTreeFacts {
             scope: input.scope.as_str().to_string(),
             head_commit: repo_head,
