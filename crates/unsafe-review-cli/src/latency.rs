@@ -293,19 +293,31 @@ pub(crate) fn digest_options(pairs: &[(&str, String)]) -> String {
 /// (`"fnv1a64:..."`), so the binding is explicit: build identity, not a
 /// tamper proof.
 pub(crate) fn running_binary_digest() -> String {
-    let bytes = std::env::current_exe()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok());
-    match bytes {
-        Some(bytes) => {
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for byte in &bytes {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            format!("fnv1a64:{hash:016x}")
+    std::env::current_exe()
+        .and_then(std::fs::File::open)
+        .and_then(hash_binary)
+        .map_or_else(
+            |_| "unknown".to_string(),
+            |hash| format!("fnv1a64:{hash:016x}"),
+        )
+}
+
+// Profiling a small review should not require a second copy of the
+// executable in memory. Keep the existing byte order and digest format.
+fn hash_binary(mut reader: impl std::io::Read) -> std::io::Result<u64> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(hash),
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        for &byte in &buffer[..count] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        None => "unknown".to_string(),
     }
 }
 
@@ -443,6 +455,36 @@ pub(crate) fn write_latency_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_hash_preserves_fnv_across_reads() -> std::io::Result<()> {
+        assert_eq!(hash_binary(&b""[..])?, 0xcbf2_9ce4_8422_2325);
+        assert_eq!(hash_binary(&b"hello"[..])?, 0xa430_d846_80aa_bd0b);
+        let mut bytes: Vec<u8> = (0..=255).cycle().take(256 * 257).collect();
+        bytes.extend_from_slice(&[0, 129, 255]);
+        assert_eq!(hash_binary(bytes.as_slice())?, 0xe342_5aff_b6bc_a23f);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_hash_retries_interruptions_and_rejects_partial_reads() -> std::io::Result<()> {
+        use std::io::{self, ErrorKind, Read};
+
+        struct FailOnce(Option<ErrorKind>);
+        impl Read for FailOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+
+        let split = b"he"
+            .chain(FailOnce(Some(ErrorKind::Interrupted)))
+            .chain(&b"llo"[..]);
+        assert_eq!(hash_binary(split)?, 0xa430_d846_80aa_bd0b);
+        let broken = b"he".chain(FailOnce(Some(ErrorKind::Other)));
+        assert!(matches!(hash_binary(broken), Err(err) if err.kind() == ErrorKind::Other));
+        Ok(())
+    }
 
     #[test]
     fn ticks_record_phases_in_emit_order() {
