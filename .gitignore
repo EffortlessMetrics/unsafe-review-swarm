@@ -1,6 +1,7 @@
 /target/
 /editors/vscode/node_modules/
 /editors/vscode/out/
+__pycache__/
 /.idea/
 /.vscode/.ropeproject/
 *.swp

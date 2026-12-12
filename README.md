@@ -292,14 +292,15 @@ cargo run --locked -p xtask -- check-dogfood
 
 ## Fuzzing
 
-The repository includes a manual `cargo-fuzz` harness for analyzer robustness.
-It is not part of the default PR gate. See [Fuzzing](docs/FUZZING.md) for the
-harness input contract.
+The manual `cargo-fuzz` harness exercises analyzer robustness. The workspace
+toolchain can check the harness and its separate lockfile.
 
 ```bash
-cargo install cargo-fuzz
-cargo fuzz run analyze
+cargo check --locked --manifest-path fuzz/Cargo.toml --bin analyze
 ```
+
+See [Fuzzing](docs/FUZZING.md) for the pinned nightly, a bounded run, and
+the input format. Fuzzing stays outside the default PR gate.
 
 ## License
 

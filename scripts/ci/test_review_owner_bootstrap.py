@@ -21,12 +21,26 @@ class OwnerBootstrap(unittest.TestCase):
             'check-pr-review-convergence-core': ('8ba2ef91c9100c78379332fececcedb49a3a92b3', 0o755),
             'test_check_pr_semantic_review_currentness.py': ('14c8b1dea6c1587434f2c5c40a767906ffaf1e28', 0o644),
         }
+        if (ROOT / '.git').exists():
+            staged = subprocess.check_output(
+                ['git', 'ls-files', '--stage', '--', *entries],
+                cwd=ROOT / 'scripts/ci', text=True, timeout=10,
+            )
+            self.assertCountEqual(staged.splitlines(), [
+                f'100{mode:o} {oid} 0\t{name}' for name, (oid, mode) in entries.items()
+            ])
+
         for name, (oid, mode) in entries.items():
-            path = ROOT/'scripts/ci'/name
-            raw = path.read_bytes()
+            path = ROOT / 'scripts/ci' / name
             with self.subTest(name=name):
+                # Git tracks the file type and owner execute bit. A checkout
+                # with umask 077 legitimately produces 0600 and 0700 files.
+                actual = path.lstat().st_mode
+                self.assertTrue(stat.S_ISREG(actual))
+                if os.name == 'posix':
+                    self.assertEqual(actual & stat.S_IXUSR, mode & stat.S_IXUSR)
+                raw = path.read_bytes()
                 self.assertEqual(hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest(), oid)
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
 
     def run_facts(self, metadata=None, reviews=None, threads=None, missing=False):
         with tempfile.TemporaryDirectory(prefix='unsafe-owner-facts-') as temporary:
