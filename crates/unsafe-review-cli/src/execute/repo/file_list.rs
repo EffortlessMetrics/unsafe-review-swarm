@@ -1,9 +1,9 @@
 //! Dry-run projections of the same discovery selection used by repo.
 
 use super::super::repo_path_display;
-use super::artifacts::replace;
 use super::{RepoScanScopeMetadata, status::repo_scan_scope_json};
 use crate::command::{Format, RepoOptions};
+use crate::output_file::replace;
 use std::path::{Path, PathBuf};
 use unsafe_review_core::discover_repo_files;
 

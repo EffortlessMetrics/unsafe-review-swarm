@@ -434,16 +434,9 @@ pub(crate) fn write_latency_receipt(
     path: &std::path::Path,
     receipt: &LatencyReceipt<'_>,
 ) -> Result<u64, String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("create {} failed: {err}", parent.display()))?;
-    }
     let rendered = serde_json::to_string_pretty(&receipt.to_json())
         .map_err(|err| format!("serialize latency receipt failed: {err}"))?;
-    std::fs::write(path, rendered.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+    crate::output_file::replace(path, &rendered)?;
     Ok(rendered.len() as u64)
 }
 

@@ -290,3 +290,74 @@ fn repo_replacements_never_broaden_existing_unix_permissions() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn latency_and_check_writes_replace_links_without_truncating_the_target() -> TestResult {
+    use std::os::unix::fs::symlink;
+    for command in ["repo", "check"] {
+        for hard_link in [true, false] {
+            let temp = TempDir::new("report-stale-links")?;
+            let root = temp.path();
+            let source = root.join("lib.rs");
+            let text = "pub fn read(p: *const u8) -> u8 { unsafe { *p } }\n";
+            fs::write(&source, text)?;
+            let report = root.join("cards.json");
+            let receipt = root.join("latency.json");
+            for (link, target) in [
+                (&receipt, source.clone()),
+                (&report, root.join("other.txt")),
+            ] {
+                fs::write(&target, text)?;
+                if hard_link {
+                    fs::hard_link(target, link)?;
+                } else {
+                    symlink(target, link)?;
+                }
+            }
+            super::run_success([
+                OsString::from(command),
+                "--root".into(),
+                root.into(),
+                "--format".into(),
+                "json".into(),
+                "--out".into(),
+                report.clone().into(),
+                "--latency-out".into(),
+                receipt.clone().into(),
+            ])?;
+            assert_eq!(fs::read_to_string(&source)?, text);
+            assert_eq!(fs::read_to_string(root.join("other.txt"))?, text);
+            assert!(!report.is_symlink() && !receipt.is_symlink());
+            assert_eq!(
+                parse_json(&fs::read_to_string(&receipt)?)?["command"],
+                command
+            );
+            assert_eq!(
+                parse_json(&fs::read_to_string(&report)?)?["summary"]["cards"],
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn latency_write_failure_leaves_no_staging_file() -> TestResult {
+    let temp = TempDir::new("latency-rename-failed")?;
+    let root = temp.path();
+    fs::write(root.join("lib.rs"), "fn quiet() {}\n")?;
+    let latency = root.join("latency.json");
+    fs::create_dir(&latency)?;
+    let result = run_failure([
+        OsString::from("repo"),
+        "--root".into(),
+        root.into(),
+        "--latency-out".into(),
+        latency.clone().into(),
+    ])?;
+    assert!(String::from_utf8(result.stderr)?.contains("latency.json"));
+    assert!(latency.is_dir());
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}

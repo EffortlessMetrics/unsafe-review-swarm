@@ -5,6 +5,7 @@ use crate::command::{
     ContextQuery, DiffInput, EnvFeatureSelect, ExternalPrSetupOptions, FirstPrOptions, Format,
     OutcomeOptions, ReceiptTemplateOptions, SavedOutputReceiptOptions, SubcommandHelpTarget,
 };
+use crate::output_file::{self, ensure_parent_dir};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Read};
@@ -577,10 +578,7 @@ fn run_check_with_diff(
     };
     let output_bytes = framed.len() as u64;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path).map_err(crate::RunFailure::Tool)?;
-        fs::write(&path, &framed).map_err(|err| {
-            crate::RunFailure::Tool(format!("write {} failed: {err}", path.display()))
-        })?;
+        output_file::replace(&path, &framed)?;
     } else {
         println!("{framed}");
     }
@@ -864,7 +862,7 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
     // performance guarantee.
     let mut output_bytes: u64 = 0;
     for (name, rendered) in &rendered_artifacts {
-        output_bytes += write_artifact(&options.out_dir.join(name), rendered.clone())?;
+        output_bytes += write_artifact(&options.out_dir.join(name), rendered)?;
     }
     // Build scan_cost for the telemetry injection.  elapsed_ms is measured here
     // (after all other artifacts are written); output_bytes at this point is the
@@ -979,18 +977,19 @@ fn enforce_policy(output: &unsafe_review_core::AnalyzeOutput) -> Result<(), crat
 /// The byte count contributes to the run's total output footprint telemetry —
 /// diagnostic only, not a coverage claim, proof, UB-free, Miri-clean,
 /// site-execution, or performance guarantee.
-fn write_artifact(path: &Path, rendered: String) -> Result<u64, String> {
-    ensure_parent_dir(path)
-        .map_err(|err| artifact_write_failure("prepare", path, std::io::Error::other(err)))?;
-    let byte_count = rendered.len() as u64;
-    fs::write(path, rendered).map_err(|err| artifact_write_failure("write", path, err))?;
-    Ok(byte_count)
+fn write_artifact(path: &Path, rendered: impl AsRef<str>) -> Result<u64, String> {
+    let text = rendered.as_ref();
+    output_file::replace(path, text).map_err(|message| artifact_recovery(path, message))?;
+    Ok(text.len() as u64)
 }
 
 fn artifact_write_failure(action: &str, path: &Path, err: impl std::fmt::Display) -> String {
+    artifact_recovery(path, format!("{action} {} failed: {err}", path.display()))
+}
+
+fn artifact_recovery(path: &Path, message: String) -> String {
     format!(
-        "{action} {} failed: {err}\nRecovery:\n  unsafe-review doctor --root .\n  choose a writable output directory or parent for {}",
-        path.display(),
+        "{message}\nRecovery:\n  unsafe-review doctor --root .\n  choose a writable output directory or parent for {}",
         path.display()
     )
 }
@@ -1253,16 +1252,6 @@ fn resolve_diff_path(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {} failed: {err}", parent.display()))?;
-    }
-    Ok(())
-}
-
 fn render_with_format(
     output: &unsafe_review_core::AnalyzeOutput,
     format: &Format,
@@ -1448,9 +1437,9 @@ fn badges(root: &Path, out: &Path) -> Result<(), String> {
         max_cards: None,
     })?;
     let (main, plus) = render_badge_jsons(&output);
-    fs::write(out.join("unsafe-review.json"), main)
+    output_file::replace(&out.join("unsafe-review.json"), &main)
         .map_err(|err| format!("write badge failed: {err}"))?;
-    fs::write(out.join("unsafe-review-plus.json"), plus)
+    output_file::replace(&out.join("unsafe-review-plus.json"), &plus)
         .map_err(|err| format!("write badge failed: {err}"))?;
     println!("wrote:");
     println!("  {}", out.join("unsafe-review.json").display());
@@ -1531,8 +1520,7 @@ fn candidate_new(options: CandidateNewOptions) -> Result<(), String> {
     let candidate = new_manual_candidate_skeleton(&options.class, &options.id)?;
     let rendered = candidate.to_pretty_json()?;
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered).map_err(|err| {
+        output_file::replace(&out, &rendered).map_err(|err| {
             format!(
                 "write manual candidate skeleton {} failed: {err}",
                 out.display()
@@ -1593,8 +1581,7 @@ fn candidate_import(options: CandidateImportOptions) -> Result<(), String> {
     let candidate = read_manual_candidate(&options.input)?;
     let rendered = candidate.to_pretty_json()?;
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered)
+        output_file::replace(&out, &rendered)
             .map_err(|err| format!("write manual candidate {} failed: {err}", out.display()))?;
         println!("wrote manual candidate: {}", out.display());
         println!("id: {}", candidate.id);
@@ -1966,8 +1953,7 @@ fn candidate_witness_plan(options: CandidateWitnessPlanOptions) -> Result<(), St
         .ok_or_else(|| format!("manual candidate `{}` not found", options.id))?;
     let rendered = render_manual_candidate_witness_plan(&candidate);
     if let Some(out) = options.out {
-        ensure_parent_dir(&out)?;
-        fs::write(&out, rendered).map_err(|err| {
+        output_file::replace(&out, &rendered).map_err(|err| {
             format!(
                 "write manual candidate witness plan {} failed: {err}",
                 out.display()
@@ -2010,9 +1996,7 @@ fn receipt_template(options: ReceiptTemplateOptions) -> Result<(), String> {
     receipt.validate()?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }
@@ -2054,9 +2038,7 @@ fn receipt_audit(options: CheckOptions) -> Result<(), String> {
         _ => return Err("receipt audit only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         println!("{rendered}");
     }
@@ -2075,9 +2057,7 @@ fn outcome(options: OutcomeOptions) -> Result<(), String> {
         _ => return Err("outcome only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         println!("{rendered}");
     }
@@ -2110,9 +2090,7 @@ fn policy_report(options: CheckOptions) -> Result<(), String> {
         _ => return Err("policy report only supports json or markdown output".to_string()),
     };
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         println!("{rendered}");
     }
@@ -2135,9 +2113,7 @@ fn receipt_import_miri(options: SavedOutputReceiptOptions) -> Result<(), String>
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }
@@ -2160,9 +2136,7 @@ fn receipt_import_careful(options: SavedOutputReceiptOptions) -> Result<(), Stri
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }
@@ -2189,9 +2163,7 @@ fn receipt_import_sanitizer(options: SavedOutputReceiptOptions) -> Result<(), St
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }
@@ -2217,9 +2189,7 @@ fn receipt_import_concurrency(options: SavedOutputReceiptOptions) -> Result<(), 
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }
@@ -2245,9 +2215,7 @@ fn receipt_import_proof(options: SavedOutputReceiptOptions) -> Result<(), String
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        output_file::replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }

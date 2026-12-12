@@ -1,9 +1,10 @@
 //! Dispatch progress, timeouts, report promotion and interruption recovery.
 
 use super::super::render_with_format;
-use super::artifacts::{ReportPaths, replace};
+use super::artifacts::ReportPaths;
 use super::{RepoScanScopeMetadata, signal, status};
 use crate::command::{Format, RepoOptions};
+use crate::output_file::replace;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

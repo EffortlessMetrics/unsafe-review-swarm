@@ -3,6 +3,7 @@ mod command;
 mod execute;
 mod latency;
 mod lsp;
+mod output_file;
 mod parse;
 
 /// A typed failure returned by [`run`].
