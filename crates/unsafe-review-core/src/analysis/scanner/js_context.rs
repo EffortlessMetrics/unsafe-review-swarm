@@ -17,6 +17,27 @@ pub(super) struct JsLine {
 
 pub(super) type OwnerLines = BTreeMap<String, Vec<JsLine>>;
 
+/// Keep nearby sites as review context. Only an added line contributing
+/// to this particular boundary can introduce debt.
+pub(super) fn signal_scope(
+    diff: Option<&DiffIndex>,
+    repo_mode: bool,
+    rel: &PathBuf,
+    signals: &[&JsLine],
+) -> (bool, bool) {
+    let Some(diff) = diff.filter(|_| !repo_mode) else {
+        return (true, true);
+    };
+    let changed = signals
+        .iter()
+        .any(|line| diff.contains_added_line(rel, line.line_no));
+    let included = changed
+        || signals
+            .iter()
+            .any(|line| diff.contains_near(rel, line.line_no));
+    (included, changed)
+}
+
 pub(super) fn sites(
     rel: &PathBuf,
     diff: Option<&DiffIndex>,

@@ -35,7 +35,8 @@ pub(super) fn detect_js_native_ffi_byte_sites(
         };
         let capture = &owner_lines[capture_idx];
         let handoff = &owner_lines[handoff_idx];
-        let in_scope = js_native_ffi_changed(diff, repo_mode, rel, capture, handoff);
+        let (in_scope, changed) =
+            super::js_context::signal_scope(diff, repo_mode, rel, &[capture, handoff]);
 
         let raw = lines[handoff.idx];
         let context_before = context_before_site(lines, handoff.idx);
@@ -56,7 +57,7 @@ pub(super) fn detect_js_native_ffi_byte_sites(
                 owner: Some(owner.clone()),
                 visibility: visibility_for_snippet(raw.trim()).to_string(),
                 public_api_surface: false,
-                changed: true,
+                changed,
                 snippet: handoff.text.clone(),
                 role: SourceRole::Unknown,
             },
@@ -91,20 +92,6 @@ fn native_ffi_handoff_after(
         }
     }
     None
-}
-
-fn js_native_ffi_changed(
-    diff: Option<&DiffIndex>,
-    repo_mode: bool,
-    rel: &PathBuf,
-    capture: &JsLine,
-    handoff: &JsLine,
-) -> bool {
-    diff.is_none_or(|diff| {
-        repo_mode
-            || diff.contains_near(rel, capture.line_no)
-            || diff.contains_near(rel, handoff.line_no)
-    })
 }
 
 fn is_zstd_native_ffi_handoff(line: &str) -> bool {

@@ -9,7 +9,7 @@ use crate::domain::{
     OperationFamily, SourceLocation, SourceRole, UnsafeOperation, UnsafeSite, UnsafeSiteKind,
 };
 use crate::input::diff::DiffIndex;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub(super) fn detect_panic_from_safe_js_sites(
@@ -21,24 +21,38 @@ pub(super) fn detect_panic_from_safe_js_sites(
 ) -> Vec<ScannedSite> {
     let mut sites = Vec::new();
     for (owner, owner_lines) in by_owner {
-        let signed_sources = js_signed_source_bindings(owner_lines);
+        let mut signed_sources = BTreeMap::new();
         for (sink_idx, sink) in owner_lines.iter().enumerate() {
             if !is_panicking_unsigned_conversion(&sink.text) {
+                if let Some(binding) = let_binding_name(&sink.text) {
+                    if is_js_signed_source(&sink.text)
+                        && !line_has_inline_nonnegative_guard(&sink.text)
+                    {
+                        signed_sources.insert(binding, sink);
+                    } else {
+                        signed_sources.remove(&binding);
+                    }
+                }
                 continue;
             }
             let source_binding = try_from_argument(&sink.text)
                 .and_then(|arg| simple_identifier_from_expression(&arg));
             let has_direct_source = is_js_signed_source(&sink.text);
-            let has_bound_source = source_binding
+            let source = source_binding
                 .as_deref()
-                .is_some_and(|binding| signed_sources.contains(binding));
-            if !(has_direct_source || has_bound_source) {
+                .and_then(|name| signed_sources.get(name).copied());
+            if !has_direct_source && source.is_none() {
                 continue;
             }
             if has_sign_or_range_guard(owner_lines, sink_idx, source_binding.as_deref(), sink) {
                 continue;
             }
-            let in_scope = panic_from_safe_js_changed(diff, repo_mode, rel, sink);
+            let (in_scope, changed) = super::js_context::signal_scope(
+                diff,
+                repo_mode,
+                rel,
+                &[source.unwrap_or(sink), sink],
+            );
 
             let raw = lines[sink.idx];
             let context_before = context_before_site(lines, sink.idx);
@@ -59,7 +73,7 @@ pub(super) fn detect_panic_from_safe_js_sites(
                     owner: Some(owner.clone()),
                     visibility: visibility_for_snippet(raw.trim()).to_string(),
                     public_api_surface: false,
-                    changed: true,
+                    changed,
                     snippet: sink.text.clone(),
                     role: SourceRole::Unknown,
                 },
@@ -75,16 +89,6 @@ pub(super) fn detect_panic_from_safe_js_sites(
         }
     }
     sites
-}
-
-fn js_signed_source_bindings(lines: &[JsLine]) -> BTreeSet<String> {
-    lines
-        .iter()
-        .filter(|line| {
-            is_js_signed_source(&line.text) && !line_has_inline_nonnegative_guard(&line.text)
-        })
-        .filter_map(|line| let_binding_name(&line.text))
-        .collect()
 }
 
 pub(super) fn is_panicking_unsigned_conversion(line: &str) -> bool {
@@ -204,15 +208,6 @@ fn try_from_argument(line: &str) -> Option<String> {
 
 fn simple_identifier_from_expression(expression: &str) -> Option<String> {
     is_simple_identifier(expression).then(|| expression.to_string())
-}
-
-fn panic_from_safe_js_changed(
-    diff: Option<&DiffIndex>,
-    repo_mode: bool,
-    rel: &PathBuf,
-    sink: &JsLine,
-) -> bool {
-    diff.is_none_or(|diff| repo_mode || diff.contains_near(rel, sink.line_no))
 }
 
 fn panic_from_safe_js_expression(sink: &JsLine, source_binding: Option<&str>) -> String {

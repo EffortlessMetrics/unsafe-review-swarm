@@ -31,7 +31,8 @@ pub(super) fn detect_js_shared_byte_sites(
         };
         let shared = &owner_lines[shared_idx];
         let materialize = &owner_lines[materialize_idx];
-        let in_scope = js_shared_byte_changed(diff, repo_mode, rel, shared, materialize);
+        let (in_scope, changed) =
+            super::js_context::signal_scope(diff, repo_mode, rel, &[shared, materialize]);
 
         let raw = lines[materialize.idx];
         let context_before = context_before_site(lines, materialize.idx);
@@ -52,7 +53,7 @@ pub(super) fn detect_js_shared_byte_sites(
                 owner: Some(owner.clone()),
                 visibility: visibility_for_snippet(raw.trim()).to_string(),
                 public_api_surface: false,
-                changed: true,
+                changed,
                 snippet: materialize.text.clone(),
                 role: SourceRole::Unknown,
             },
@@ -83,20 +84,6 @@ fn shared_borrowed_materialization_after(lines: &[JsLine], shared_idx: usize) ->
         }
     }
     None
-}
-
-fn js_shared_byte_changed(
-    diff: Option<&DiffIndex>,
-    repo_mode: bool,
-    rel: &PathBuf,
-    shared: &JsLine,
-    materialize: &JsLine,
-) -> bool {
-    diff.is_none_or(|diff| {
-        repo_mode
-            || diff.contains_near(rel, shared.line_no)
-            || diff.contains_near(rel, materialize.line_no)
-    })
 }
 
 pub(super) fn is_shared_backing_signal(line: &str) -> bool {

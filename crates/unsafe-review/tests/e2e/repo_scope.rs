@@ -472,3 +472,59 @@ fn first_pr_does_not_recommend_cap_retries_for_parse_errors() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn js_boundary_context_lines_do_not_create_new_debt() -> TestResult {
+    for (signals, family) in [
+        (
+            "let buf = StringOrBuffer::from_js(js);\nzstd_read(buf.as_ptr(), buf.len());",
+            "stable_byte_source_native_ffi_read",
+        ),
+        (
+            "let shared = js.is_shared();\nlet data = shared.byte_slice();",
+            "stable_byte_source_sab_race",
+        ),
+        (
+            "let buf = js.as_array_buffer(global)?;\nlet idx = offset.coerce_to_int64(global)?;\nlet data = buf.as_ptr();",
+            "stable_byte_source_getter_reentry",
+        ),
+        (
+            "let buf = ArrayBuffer::as_array_buffer(global, js)?;\nlet bytes = buf.byte_slice();\nlet idx = options.get(global, \"offset\")?;\nlet data = bytes[idx as usize];",
+            "stable_byte_source_getter_reentry",
+        ),
+        (
+            "let offset = usize::try_from(arguments[0].to_int32()).expect(\"offset\");",
+            "panic_from_safe_js",
+        ),
+        (
+            "let raw = arguments[0].to_int32();\nlet size = usize::try_from(raw).unwrap();",
+            "panic_from_safe_js",
+        ),
+    ] {
+        let temp = TempDir::new("js-boundary-scope")?;
+        let root = temp.path();
+        let code = format!(
+            "pub fn bridge(js: JSValue, arguments: &[JSValue]) {{\n{signals}\n// nearby edit\n}}\n"
+        );
+        fs::write(root.join("lib.rs"), &code)?;
+        let end = signals.lines().count() + 2;
+        for line in 2..=end {
+            let source_line = code.lines().nth(line - 1).ok_or("missing line")?;
+            fs::write(
+                root.join("change.diff"),
+                format!(
+                    "--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-// previous\n+{source_line}\n"
+                ),
+            )?;
+            let report = cli(root, &["check"], &["--diff", "change.diff"])?;
+            assert_eq!(report["summary"]["cards"], 1, "{family} line {line}");
+            assert_eq!(report["cards"][0]["operation_family"], family);
+            assert_eq!(
+                report["summary"]["new_gaps"],
+                usize::from(line < end),
+                "{family} line {line}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -86,7 +86,8 @@ fn js_buffer_materialize_after_reentry_site(
     )?;
     let reentry = &owner_lines[reentry_idx];
     let materialize = &owner_lines[materialize_idx];
-    let in_scope = js_buffer_reentry_changed(diff, repo_mode, rel, capture, reentry, materialize);
+    let (in_scope, changed) =
+        super::js_context::signal_scope(diff, repo_mode, rel, &[capture, reentry, materialize]);
 
     let raw = lines[materialize.idx];
     let context_before = context_before_site(lines, materialize.idx);
@@ -107,7 +108,7 @@ fn js_buffer_materialize_after_reentry_site(
             owner: Some(owner.to_string()),
             visibility: visibility_for_snippet(raw.trim()).to_string(),
             public_api_surface: false,
-            changed: true,
+            changed,
             snippet: materialize.text.clone(),
             role: SourceRole::Unknown,
         },
@@ -186,14 +187,8 @@ fn js_buffer_stale_span_use_site(
     let span = &owner_lines[span_idx];
     let reentry = &owner_lines[reentry_idx];
     let use_line = &owner_lines[use_idx];
-    let in_scope = diff.is_none_or(|diff| {
-        repo_mode
-            || diff.contains_near(rel, capture.line_no)
-            || diff.contains_near(rel, span.line_no)
-            || diff.contains_near(rel, reentry.line_no)
-            || diff.contains_near(rel, use_line.line_no)
-    });
-
+    let (in_scope, changed) =
+        super::js_context::signal_scope(diff, repo_mode, rel, &[capture, span, reentry, use_line]);
     let raw = lines[use_line.idx];
     let context_before = context_before_site(lines, use_line.idx);
     let context_after = context_slice(
@@ -209,7 +204,7 @@ fn js_buffer_stale_span_use_site(
             owner: Some(owner.to_string()),
             visibility: visibility_for_snippet(raw.trim()).to_string(),
             public_api_surface: false,
-            changed: true,
+            changed,
             snippet: use_line.text.clone(),
             role: SourceRole::Unknown,
         },
@@ -260,22 +255,6 @@ fn calls_js_buffer_materializer_helper(
         .iter()
         .filter(|helper| helper.as_str() != owner)
         .any(|helper| contains_call_name(line, helper))
-}
-
-fn js_buffer_reentry_changed(
-    diff: Option<&DiffIndex>,
-    repo_mode: bool,
-    rel: &PathBuf,
-    capture: &JsLine,
-    reentry: &JsLine,
-    materialize: &JsLine,
-) -> bool {
-    diff.is_none_or(|diff| {
-        repo_mode
-            || diff.contains_near(rel, capture.line_no)
-            || diff.contains_near(rel, reentry.line_no)
-            || diff.contains_near(rel, materialize.line_no)
-    })
 }
 
 pub(super) fn is_js_buffer_descriptor_capture(line: &str) -> bool {
