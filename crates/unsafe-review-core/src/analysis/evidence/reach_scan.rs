@@ -105,9 +105,9 @@ fn visit_test_calls(
             continue;
         }
 
-        // Split at braces so a call just before a closing brace still
+        // Split at item boundaries so a call just before a closing brace still
         // belongs to the test, but production code after it cannot count.
-        for part in code.split_inclusive(['{', '}']) {
+        for part in code.split_inclusive(['{', '}', ';']) {
             let test_attr = part.contains("#[test]");
             pending_test_attr |= test_attr || part.contains("#[cfg(test)]");
             pending_test_name |= test_attr;
@@ -131,7 +131,7 @@ fn visit_test_calls(
                         last_test = None;
                     }
                 }
-            } else if part.contains(';') {
+            } else if part.ends_with(';') {
                 // A gated item without a body (e.g. mod tests;) must not
                 // leak its attribute to the next production function.
                 pending_test_attr = false;
@@ -462,6 +462,13 @@ mod tests {
         assert_eq!(reach_in_mixed_file(text, "outside"), None);
         let no_body = "#[cfg(test)] mod tests;\nfn f() { outside(); }\n";
         assert_eq!(reach_in_mixed_file(no_body, "outside"), None);
+        let same_line =
+            "#[cfg(test)] mod other; fn normal() { outside(); } #[test] fn t() { inside(); }";
+        assert_eq!(reach_in_mixed_file(same_line, "outside"), None);
+        assert_eq!(
+            reach_in_mixed_file(same_line, "inside"),
+            Some(("t".into(), 1))
+        );
     }
 
     #[test]
