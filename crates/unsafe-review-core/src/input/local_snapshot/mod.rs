@@ -105,11 +105,12 @@ impl LocalSourceSnapshot {
             if !is_rust_path(&file.path) {
                 continue;
             }
-            let from = match &file.kind {
-                FileChangeKind::Renamed { from } => from,
-                _ => &file.path,
+            let previous = match &file.kind {
+                FileChangeKind::Added => None,
+                FileChangeKind::Renamed { from } => old.get(from),
+                _ => old.get(&file.path),
             };
-            if let Some(Entry::Blob(id)) = old.get(from) {
+            if let Some(Entry::Blob(id)) = previous {
                 reader.load(&mut before, &file.path, id)?;
             }
             let present = current.files.contains_key(&file.path);

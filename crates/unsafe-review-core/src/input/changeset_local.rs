@@ -290,6 +290,13 @@ pub(crate) fn capture_worktree(
     };
     let untracked = untracked_files(toplevel)?;
 
+    // Git pairs a staged move before it sees untracked files. If its
+    // source is present again, the original path owns the preimage and
+    // the destination is a copy, just as after staging the source again.
+    let restored: BTreeSet<_> = untracked
+        .iter()
+        .filter(|path| options.include_untracked && is_rust_path(path))
+        .collect();
     let staged_paths: BTreeSet<PathBuf> = staged_rows
         .iter()
         .map(|row| effective_path(row).clone())
@@ -304,12 +311,20 @@ pub(crate) fn capture_worktree(
     let mut combined: BTreeMap<PathBuf, (FileChangeKind, FileProvenance)> = BTreeMap::new();
     let mut renames = Vec::new();
     for row in &net_rows {
-        let (path, kind, rename) = rename_mapping(row);
+        let (path, mut kind, rename) = rename_mapping(row);
         if is_rejected_path(&path) {
             continue;
         }
         if let Some(rename) = rename {
-            renames.push(rename);
+            if restored.contains(&rename.from) {
+                combined.insert(
+                    rename.from,
+                    (FileChangeKind::Modified, FileProvenance::StagedAndUnstaged),
+                );
+                kind = FileChangeKind::Added;
+            } else {
+                renames.push(rename);
+            }
         }
         let provenance = match (staged_paths.contains(&path), unstaged_paths.contains(&path)) {
             (true, true) => FileProvenance::StagedAndUnstaged,

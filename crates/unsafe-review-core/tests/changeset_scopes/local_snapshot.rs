@@ -479,3 +479,159 @@ fn link_placeholder_bytes_cannot_supply_source_or_supporting_tests() -> Result<(
     assert!(modified.analyze(None)?.cards.is_empty());
     Ok(())
 }
+
+#[test]
+fn stale_stat_metadata_is_never_refreshed_by_review() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-stat-cache")?;
+    let blob = git(&dir, &["rev-parse", "HEAD:src/lib.rs"])?;
+    let index = dir.join(".git/index");
+    for scope in [
+        LocalScope::Staged,
+        LocalScope::Unstaged,
+        LocalScope::Worktree,
+    ] {
+        // Clear stat information without modifying any blob or relying on
+        // timestamp granularity. A normal git diff may now rewrite the index.
+        git(
+            &dir,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("100644,{blob},{SRC}"),
+            ],
+        )?;
+        let before = fs::read(&index).map_err(|err| err.to_string())?;
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        assert_eq!(snapshot.change_set().included_count(), 0);
+        assert!(snapshot.change_set().completeness.is_complete());
+        assert_eq!(snapshot.current_text(Path::new(SRC)), Some(ORIGINAL));
+        assert!(snapshot.analyze(None)?.cards.is_empty());
+        assert!(
+            before == fs::read(&index).map_err(|err| err.to_string())?,
+            "review rewrote the index"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_staged_edit_neither_replaces_the_index_nor_adds_a_change() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-stat-cancelled")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, SRC, ORIGINAL)?;
+    #[cfg(unix)]
+    let inode = || {
+        fs::metadata(dir.join(".git/index"))
+            .map(|meta| std::os::unix::fs::MetadataExt::ino(&meta))
+            .map_err(|err| err.to_string())
+    };
+    #[cfg(unix)]
+    let before = inode()?;
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(combined.change_set().included_count(), 0);
+    assert_eq!(combined.current_text(Path::new(SRC)), Some(ORIGINAL));
+    assert!(combined.analyze(None)?.cards.is_empty());
+    #[cfg(unix)]
+    assert_eq!(before, inode()?);
+    let unstaged = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    assert_eq!(unstaged.previous_text(Path::new(SRC)), Some(FIRST));
+    assert_eq!(unstaged.current_text(Path::new(SRC)), Some(ORIGINAL));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verifying_modified_paths_preserves_tabs_modes_and_crlf_changes() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_repo("snapshot-stat-real")?;
+    git(&dir, &["config", "core.autocrlf", "false"])?;
+    git(&dir, &["config", "core.filemode", "true"])?;
+    let tab = "tabs\tin\nname.rs";
+    write(&dir, tab, ORIGINAL)?;
+    write(&dir, "mode.rs", ORIGINAL)?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "more files"])?;
+    write(&dir, tab, FIRST)?;
+    write(&dir, SRC, &ORIGINAL.replace('\n', "\r\n"))?;
+    fs::set_permissions(dir.join("mode.rs"), fs::Permissions::from_mode(0o755))
+        .map_err(|err| err.to_string())?;
+    for scope in [LocalScope::Unstaged, LocalScope::Worktree] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let included = &snapshot.change_set().included_files;
+        assert_eq!(included.len(), 3);
+        for path in [SRC, tab, "mode.rs"] {
+            assert!(has_path(included, path));
+        }
+        assert_eq!(snapshot.current_text(Path::new(tab)), Some(FIRST));
+        assert!(!snapshot.analyze(None)?.cards.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn restoring_a_rename_source_reviews_the_copy_exactly_once() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-rename-copy")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["commit", "-qam", "unsafe operation"])?;
+    let moved = "src/moved.rs";
+    git(&dir, &["mv", SRC, moved])?;
+    write(&dir, SRC, FIRST)?;
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(combined.previous_text(Path::new(moved)), None);
+    assert_eq!(combined.current_text(Path::new(moved)), Some(FIRST));
+    assert_eq!(combined.previous_text(Path::new(SRC)), Some(FIRST));
+    assert!(combined.change_set().renames.is_empty());
+    let cards = combined.analyze(None)?.cards;
+    assert!(!cards.is_empty());
+    assert!(
+        cards
+            .iter()
+            .all(|card| card.site.location.file == Path::new(moved))
+    );
+    git(&dir, &["add", SRC])?;
+    let tracked = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(
+        combined.change_set().identities.source_digest,
+        tracked.change_set().identities.source_digest
+    );
+    let ids = |cards: &[unsafe_review_core::ReviewCard]| {
+        cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&cards), ids(&tracked.analyze(None)?.cards));
+    Ok(())
+}
+
+#[test]
+fn outer_edit_excludes_nested_unsafe_owner() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-owner")?;
+    let text = format!("fn outer() {{\n    let n = 1;\n    {FIRST}    let m = 1;\n}}\n");
+    write(&dir, SRC, &text)?;
+    git(&dir, &["commit", "-qam", "nested"])?;
+    write(&dir, SRC, &text.replace("= 1;", "= 2;"))?;
+    let edited = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    assert!(edited.analyze(None)?.cards.is_empty());
+    write(&dir, SRC, &text.replace("first", "renamed"))?;
+    let nested = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    assert!(!nested.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn files_marked_binary_preserve_real_edits_but_skip_cancelled_ones() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-binary-diff")?;
+    write(&dir, ".gitattributes", "*.rs -diff\n")?;
+    write(&dir, "other.rs", ORIGINAL)?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "binary diff driver"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, SRC, ORIGINAL)?;
+    write(&dir, "other.rs", OTHER)?;
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    let files = &combined.change_set().included_files;
+    assert_eq!(files.len(), 1);
+    assert!(has_path(files, "other.rs"));
+    assert!(!combined.analyze(None)?.cards.is_empty());
+    Ok(())
+}

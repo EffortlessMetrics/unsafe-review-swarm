@@ -37,6 +37,9 @@ pub(crate) fn git_command(root: &Path) -> Command {
     cmd.arg("-C")
         .arg(root)
         .args(["-c", "core.fsmonitor=false"])
+        // Some Git versions refresh stat records after diff even with
+        // GIT_OPTIONAL_LOCKS=0. Keep even the on-disk index bytes intact.
+        .args(["-c", "diff.autoRefreshIndex=false"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         // Older Git versions may not recognize GIT_NO_LAZY_FETCH.
@@ -213,7 +216,11 @@ pub(crate) fn diff_name_status(
             .args(&args),
         "git diff --name-status",
     )?;
-    parse_name_status_nul(&bytes)
+    let mut rows = parse_name_status_nul(&bytes)?;
+    if !cached && extra.len() < 2 && rows.iter().any(|row| row.status == 'M') {
+        index::verify_modifications(toplevel, extra, &mut rows)?;
+    }
+    Ok(rows)
 }
 
 /// Parse NUL-delimited `--name-status` rows. Rename rows carry the source
@@ -516,7 +523,7 @@ pub fn worktree_dirty(start: &Path) -> Option<bool> {
 
 // Enforce the metadata bound while reading, including for an oversized
 // untracked inventory. Drop the pipe before waiting on a stopped read.
-fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
+fn bounded_output(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
     let mut child = cmd
@@ -544,6 +551,11 @@ fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
             "{step} failed ({status}); no snapshot was acquired"
         ));
     }
+    Ok(bytes)
+}
+
+fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
+    let bytes = bounded_output(cmd, step)?;
     if !bytes.is_empty() && bytes.last() != Some(&0) {
         return Err(format!("truncated {step} listing"));
     }
