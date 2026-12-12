@@ -1,186 +1,113 @@
-//! JSON status sidecars and terminal progress formatting.
+//! Project the scan state onto the operational sidecar and stderr.
 
-use super::super::{ensure_parent_dir, repo_path_display};
+use super::super::repo_path_display;
 use super::RepoScanScopeMetadata;
-use std::fs;
+use serde_json::{Value, json};
 use std::path::Path;
-use unsafe_review_core::{RepoScanStatus, RepoStopReason};
+use unsafe_review_core::{RepoScanPhase, RepoScanStatus, RepoStopReason, ScanLimitations};
 
-pub(super) fn render_repo_scan_status(
-    status: &RepoScanStatus,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    let (operator_state, partial, stop_reason) = if status.partial {
-        // max-cards cap: successful but bounded — not failure, not signal.
-        ("capped", true, status.stop_reason.as_str())
-    } else {
-        ("complete", false, status.stop_reason.as_str())
-    };
-    // Render per-file timings when present.  The field is absent (null) for
-    // large scans (>= FILE_TIMINGS_CAP files) — truncation honesty: we do not
-    // silently emit a partial list.  Diagnostic only; not a proof, coverage
-    // claim, UB-free, Miri-clean, site-execution, or performance guarantee.
-    let file_timings_json = status.file_timings.as_ref().map(|timings| {
-        timings
-            .iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "file": repo_path_display(&entry.file),
-                    "scan_ms": entry.scan_ms,
-                    "bytes": entry.bytes,
-                    "lines": entry.lines,
-                    "sites": entry.sites,
-                })
-            })
-            .collect::<Vec<_>>()
-    });
-    let value = serde_json::json!({
-        "schema_version": status.schema_version.as_str(),
-        "phase": status.phase.as_str(),
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.elapsed_ms,
-        "files_discovered": status.files_discovered,
-        "files_scanned": status.files_scanned,
-        "files_remaining": files_remaining(status),
-        "cards_found": status.cards_found,
-        "last_path": status.last_path.as_ref().map(|path| repo_path_display(path)),
-        "completed": status.completed,
-        "partial": partial,
-        "stop_reason": stop_reason,
-        "cap": status.cap,
-        "file_timings": file_timings_json,
-        // Total bytes written to the output artifact for this run.  Present only
-        // when the final report was successfully written; null otherwise.
-        // Diagnostic aperture only — not a coverage claim, proof, UB-free,
-        // Miri-clean, site-execution, or performance guarantee.
-        "output_bytes": status.output_bytes,
+/// A single envelope for the start stub, progress, successful promotion and
+/// interruptions. Only a promoted report has byte counts or final timings.
+fn envelope(status: Option<&RepoScanStatus>, scope: &RepoScanScopeMetadata) -> Value {
+    json!({
+        "schema_version": "repo-scan-status/v1",
+        "phase": status.map_or("discovering", |s| s.phase.as_str()),
+        "scan_scope": repo_scan_scope_json(scope),
+        "elapsed_ms": status.map_or(0, |s| s.elapsed_ms),
+        "files_discovered": status.map_or(0, |s| s.files_discovered),
+        "files_scanned": status.map_or(0, |s| s.files_scanned),
+        "files_remaining": status.map_or(0, files_remaining),
+        "cards_found": status.map_or(0, |s| s.cards_found),
+        "last_path": status.and_then(|s| s.last_path.as_deref()).map(repo_path_display),
+        "completed": false,
+        "partial": false,
+        "stop_reason": "none",
+        "cap": null,
+        "file_timings": null,
+        "output_bytes": null,
         "error": null,
         "signal": null,
         "partial_path": null,
-        "operator": repo_status_operator_json(operator_state, None, status.cap),
-    });
+    })
+}
+
+fn render(value: Value) -> Result<String, String> {
     let mut rendered = serde_json::to_string_pretty(&value)
         .map_err(|err| format!("render repo status JSON failed: {err}"))?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+pub(super) fn in_progress(
+    status: Option<&RepoScanStatus>,
+    scope: &RepoScanScopeMetadata,
+) -> Result<String, String> {
+    let mut value = envelope(status, scope);
+    value["operator"] = repo_status_operator_json("in_progress", None, None);
+    render(value)
+}
+
+pub(super) fn render_repo_scan_status(
+    status: &RepoScanStatus,
+    scope: &RepoScanScopeMetadata,
+    limits: ScanLimitations,
+) -> Result<String, String> {
+    if status.phase != RepoScanPhase::Complete || status.output_bytes.is_none() {
+        return in_progress(Some(status), scope);
+    }
+    let mut value = envelope(Some(status), scope);
+    value["completed"] = json!(status.completed);
+    value["partial"] = json!(status.partial);
+    value["stop_reason"] = json!(status.stop_reason.as_str());
+    value["cap"] = json!(status.cap);
+    value["output_bytes"] = json!(status.output_bytes);
+    if let Some(timings) = &status.file_timings {
+        value["file_timings"] = Value::Array(
+            timings
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "file": repo_path_display(&entry.file),
+                        "scan_ms": entry.scan_ms,
+                        "bytes": entry.bytes,
+                        "lines": entry.lines,
+                        "sites": entry.sites,
+                    })
+                })
+                .collect(),
+        );
+    }
+    let state = if status.partial { "capped" } else { "complete" };
+    value["operator"] = repo_status_operator_json(state, None, status.cap);
+    if let Some(notice) = limits.notice() {
+        value["scan_limitations"] = json!(limits);
+        value["operator"]["scope_note"] = json!(notice);
+    }
+    render(value)
 }
 
 pub(super) fn render_repo_scan_incomplete_status(
     status: Option<&RepoScanStatus>,
     error: &str,
     partial_path: Option<&Path>,
-    scan_scope: &RepoScanScopeMetadata,
+    scope: &RepoScanScopeMetadata,
     stop_reason: RepoStopReason,
+    signal: Option<&str>,
 ) -> Result<String, String> {
-    let value = serde_json::json!({
-        "schema_version": status
-            .map(|status| status.schema_version.as_str())
-            .unwrap_or("repo-scan-status/v1"),
-        "phase": "failed",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.map_or(0, |status| status.elapsed_ms),
-        "files_discovered": status.map_or(0, |status| status.files_discovered),
-        "files_scanned": status.map_or(0, |status| status.files_scanned),
-        "files_remaining": status.map_or(0, files_remaining),
-        "cards_found": status.map_or(0, |status| status.cards_found),
-        "last_path": status
-            .and_then(|status| status.last_path.as_ref())
-            .map(|path| repo_path_display(path)),
-        "completed": false,
-        "partial": true,
-        "stop_reason": stop_reason.as_str(),
-        "cap": null,
-        // Per-file timings are not available in incomplete/error states; the field
-        // is null rather than a partial list (truncation honesty).
-        "file_timings": serde_json::Value::Null,
-        // No output artifact was produced for an incomplete scan.
-        "output_bytes": serde_json::Value::Null,
-        "error": error,
-        "signal": null,
-        "partial_path": partial_path.map(|path| path.display().to_string()),
-        "operator": repo_status_operator_json("failed", partial_path, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-#[cfg(unix)]
-pub(super) fn render_repo_scan_interrupted_status(
-    status: Option<&RepoScanStatus>,
-    signal_name: &str,
-    partial_path: Option<&Path>,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<String, String> {
-    let value = serde_json::json!({
-        "schema_version": status
-            .map(|status| status.schema_version.as_str())
-            .unwrap_or("repo-scan-status/v1"),
-        "phase": "terminated",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": status.map_or(0, |status| status.elapsed_ms),
-        "files_discovered": status.map_or(0, |status| status.files_discovered),
-        "files_scanned": status.map_or(0, |status| status.files_scanned),
-        "files_remaining": status.map_or(0, files_remaining),
-        "cards_found": status.map_or(0, |status| status.cards_found),
-        "last_path": status
-            .and_then(|status| status.last_path.as_ref())
-            .map(|path| repo_path_display(path)),
-        "completed": false,
-        "partial": true,
-        "stop_reason": RepoStopReason::Terminated.as_str(),
-        "cap": null,
-        // Per-file timings are not available in signal-interrupted states; the field
-        // is null rather than a partial list (truncation honesty).
-        "file_timings": serde_json::Value::Null,
-        // No output artifact was produced for a signal-interrupted scan.
-        "output_bytes": serde_json::Value::Null,
-        "error": format!("repo scan interrupted by {signal_name}"),
-        "signal": signal_name,
-        "partial_path": partial_path.map(|path| path.display().to_string()),
-        "operator": repo_status_operator_json("terminated", partial_path, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status JSON failed: {err}"))?;
-    rendered.push('\n');
-    Ok(rendered)
-}
-
-pub(super) fn write_scan_start_stub(
-    status_path: &Path,
-    scan_scope: &RepoScanScopeMetadata,
-) -> Result<(), String> {
-    ensure_parent_dir(status_path)?;
-    let value = serde_json::json!({
-        "schema_version": "repo-scan-status/v1",
-        "phase": "discovering",
-        "scan_scope": repo_scan_scope_json(scan_scope),
-        "elapsed_ms": 0u64,
-        "files_discovered": 0u64,
-        "files_scanned": 0u64,
-        "files_remaining": 0u64,
-        "cards_found": 0u64,
-        "last_path": serde_json::Value::Null,
-        "completed": false,
-        "partial": false,
-        "stop_reason": "none",
-        "cap": serde_json::Value::Null,
-        // Per-file timings are not available in the pre-discovery start stub.
-        "file_timings": serde_json::Value::Null,
-        // No output artifact has been produced yet at start-stub time.
-        "output_bytes": serde_json::Value::Null,
-        "error": serde_json::Value::Null,
-        "signal": serde_json::Value::Null,
-        "partial_path": serde_json::Value::Null,
-        "operator": repo_status_operator_json("in_progress", None, None),
-    });
-    let mut rendered = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("render repo status stub JSON failed: {err}"))?;
-    rendered.push('\n');
-    fs::write(status_path, rendered)
-        .map_err(|err| format!("write {} failed: {err}", status_path.display()))?;
-    Ok(())
+    let mut value = envelope(status, scope);
+    let phase = if signal.is_some() {
+        "terminated"
+    } else {
+        "failed"
+    };
+    value["phase"] = json!(phase);
+    value["partial"] = json!(true);
+    value["stop_reason"] = json!(stop_reason.as_str());
+    value["signal"] = json!(signal);
+    value["error"] = json!(error);
+    value["partial_path"] = json!(partial_path.map(|path| path.display().to_string()));
+    value["operator"] = repo_status_operator_json(phase, partial_path, None);
+    render(value)
 }
 
 fn repo_status_operator_json(
@@ -225,10 +152,10 @@ fn repo_status_operator_json(
             "Use the promoted final report for the recorded scan_scope; rerun with adjusted include/exclude filters if the scope is not the intended review lane."
         }
         ("capped", _) => {
-            "Inspect the capped report for completed-file findings, then narrow include/exclude filters or raise --max-cards to scan the remaining files; rerun with the same scan_scope to reproduce."
+            "Inspect the retained cards. Raise --max-cards or narrow the include/exclude filters to see more findings."
         }
         ("in_progress", _) => {
-            "Scan has not yet produced output; if this sidecar persists the process was likely killed before the scan started. Rerun with the same scan_scope to reproduce."
+            "Wait for the final report. If the process has stopped, rerun with the recorded scan_scope."
         }
         ("failed", true) => {
             "Inspect partial_path for completed-file findings, then rerun repo with the recorded scan_scope after fixing the error, narrowing scope, or increasing timeout."
@@ -319,6 +246,7 @@ mod tests {
             None,
             &scope,
             RepoStopReason::Timeout,
+            None,
         )?;
         let timeout: serde_json::Value = serde_json::from_str(&timeout_json)
             .map_err(|err| format!("parse timeout status failed: {err}"))?;
@@ -336,6 +264,7 @@ mod tests {
             None,
             &scope,
             RepoStopReason::Error,
+            None,
         )?;
         let error: serde_json::Value = serde_json::from_str(&error_json)
             .map_err(|err| format!("parse error status failed: {err}"))?;
@@ -405,9 +334,18 @@ mod tests {
             stop_reason: RepoStopReason::MaxCards,
             cap: Some(1),
             file_timings: None,
-            output_bytes: None,
+            output_bytes: Some(1024),
         };
-        let rendered = render_repo_scan_status(&status, &scope)?;
+        let mut unpromoted = status.clone();
+        unpromoted.output_bytes = None;
+        let waiting = render_repo_scan_status(&unpromoted, &scope, Default::default())?;
+        let waiting: serde_json::Value =
+            serde_json::from_str(&waiting).map_err(|err| err.to_string())?;
+        assert_eq!(waiting["operator"]["state"], "in_progress");
+        assert_eq!(waiting["operator"]["downstream_consumable"], false);
+        assert_eq!(waiting["completed"], false);
+
+        let rendered = render_repo_scan_status(&status, &scope, Default::default())?;
         let value: serde_json::Value = serde_json::from_str(&rendered)
             .map_err(|err| format!("parse capped status failed: {err}"))?;
         assert_eq!(
@@ -450,9 +388,9 @@ mod tests {
             stop_reason: RepoStopReason::MaxCards,
             cap: Some(7),
             file_timings: Some(Vec::<PerFileScanStats>::new()),
-            output_bytes: None,
+            output_bytes: Some(1024),
         };
-        let rendered = render_repo_scan_status(&status, &scope)?;
+        let rendered = render_repo_scan_status(&status, &scope, Default::default())?;
         let value: serde_json::Value = serde_json::from_str(&rendered)
             .map_err(|err| format!("parse capped status failed: {err}"))?;
         let limitation = value["operator"]["partial_report_limitation"]

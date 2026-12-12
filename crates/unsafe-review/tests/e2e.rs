@@ -12,6 +12,8 @@ use unsafe_review_core::{
     WitnessReceipt, evaluate_base_head_movement, parse_command_line,
 };
 
+#[path = "e2e/repo_recovery.rs"]
+mod repo_recovery;
 #[path = "e2e/repo_scope.rs"]
 mod repo_scope;
 
@@ -6475,6 +6477,8 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
         .spawn()?;
 
     wait_for_pause_ready(&ready_path)?;
+    // Read while the process is parked, but always reap it before assertions.
+    let live_status = fs::read_to_string(&status_path);
     let kill_status = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
@@ -6482,6 +6486,10 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
     assert!(kill_status.success(), "kill -TERM should succeed");
 
     let output = child.wait_with_output()?;
+    let live = parse_json(&live_status?)?;
+    assert_eq!(live["phase"], "scanning");
+    assert_eq!(live["operator"]["state"], "in_progress");
+    assert_eq!(live["operator"]["downstream_consumable"], false);
     assert_eq!(output.status.code(), Some(143));
     assert_eq!(stdout_text(&output)?.trim(), "");
     let stderr = String::from_utf8_lossy(&output.stderr);

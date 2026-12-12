@@ -1,9 +1,9 @@
 //! Dry-run projections of the same discovery selection used by repo.
 
-use super::super::{ensure_parent_dir, repo_path_display};
+use super::super::repo_path_display;
+use super::artifacts::replace;
 use super::{RepoScanScopeMetadata, status::repo_scan_scope_json};
 use crate::command::{Format, RepoOptions};
-use std::fs;
 use std::path::{Path, PathBuf};
 use unsafe_review_core::discover_repo_files;
 
@@ -13,9 +13,7 @@ pub(super) fn repo_list_files(options: RepoOptions) -> Result<(), String> {
     let files = discover_repo_files(root.clone(), options.discovery)?;
     let rendered = render_repo_file_list(&root, &files, &options.check.format, &scan_scope)?;
     if let Some(path) = options.check.out {
-        ensure_parent_dir(&path)?;
-        fs::write(&path, rendered)
-            .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        replace(&path, &rendered)?;
     } else {
         print!("{rendered}");
     }

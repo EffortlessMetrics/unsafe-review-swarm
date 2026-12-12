@@ -1,26 +1,26 @@
 //! Repository inventory, progress, and recoverable report output.
 
+mod artifacts;
 mod file_list;
 mod reporter;
+mod signal;
 mod status;
 
+pub(crate) use artifacts::repo_protected_outputs;
+
 use super::{
-    FIRST_RUN_TRUST_BOUNDARY, GATE_MANIFEST_ARTIFACT, build_provenance, diff_source,
-    enforce_policy, ensure_parent_dir, print_exit_code_footer, render_with_format_and_provenance,
-    write_artifact,
+    FIRST_RUN_TRUST_BOUNDARY, build_provenance, diff_source, enforce_policy,
+    print_exit_code_footer, render_with_format_and_provenance,
 };
 use crate::command::RepoOptions;
 use file_list::repo_list_files;
 use reporter::{
     RepoStatusReporter, maybe_exit_for_repo_stub_test, maybe_pause_for_repo_interrupt_test,
-    repo_incomplete_error,
 };
-use status::write_scan_start_stub;
-use std::fs;
 use std::path::{Path, PathBuf};
 use unsafe_review_core::{
     AnalysisMode, AnalyzeInput, DiscoveryOptions, Scope, analyze_with_discovery_and_progress,
-    analyze_with_discovery_and_repo_events, render_gate_manifest_repo,
+    analyze_with_discovery_and_repo_events,
 };
 
 #[derive(Clone, Debug)]
@@ -63,28 +63,11 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         &options.discovery,
         options.timeout_seconds,
     );
-    let check = options.check;
-    let provenance = build_provenance(&check);
-    let diff = diff_source(&check).map_err(crate::RunFailure::Tool)?;
+    let provenance = build_provenance(&options.check);
+    let diff = diff_source(&options.check).map_err(crate::RunFailure::Tool)?;
     clock.tick(crate::latency::PHASE_INPUT);
-    let policy = check.policy.clone();
-    let report_path = check.out.clone();
-    let partial_path = report_path.as_deref().map(repo_partial_path);
-    let status_path = report_path.as_deref().map(repo_status_path);
-    let scan_scope = RepoScanScopeMetadata::new(&check.root, &options.discovery);
-    let mut reporter = RepoStatusReporter::new(
-        status_path,
-        partial_path.clone(),
-        options.progress,
-        check.format.clone(),
-        check.short,
-        options.timeout_seconds,
-        scan_scope,
-    )
-    .map_err(crate::RunFailure::Tool)?;
-    if let Some(path) = reporter.status_path.as_deref() {
-        write_scan_start_stub(path, &reporter.scan_scope).map_err(crate::RunFailure::Tool)?;
-    }
+    let mut reporter = RepoStatusReporter::new(&options).map_err(crate::RunFailure::Tool)?;
+    let check = options.check;
     maybe_pause_for_repo_interrupt_test();
     maybe_exit_for_repo_stub_test();
     let input = AnalyzeInput {
@@ -92,11 +75,11 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         scope: Scope::Repo,
         diff,
         mode: AnalysisMode::Repo,
-        policy,
+        policy: check.policy,
         include_unchanged_tests: true,
         max_cards: check.max_cards,
     };
-    let result = if report_path.is_some() {
+    let result = if check.out.is_some() {
         analyze_with_discovery_and_repo_events(input, options.discovery, |event| {
             reporter.record_event(event)
         })
@@ -105,17 +88,8 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
             reporter.record_status(status, None)
         })
     };
-    let output = match result {
-        Ok(output) => output,
-        Err(err) => {
-            return Err(crate::RunFailure::Tool(repo_incomplete_error(
-                &mut reporter,
-                &err,
-                partial_path.as_deref(),
-            )));
-        }
-    };
-    if reporter.files_discovered() == 0 {
+    let output = result.map_err(|error| reporter.failure(error))?;
+    if output.summary.rust_files == 0 {
         eprintln!(
             "unsafe-review repo: no Rust files selected after include/exclude/ignores; check --root, --include, --exclude, --[no-]large-repo-ignores, and --[no-]respect-gitignore"
         );
@@ -125,54 +99,9 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         render_with_format_and_provenance(&output, &check.format, check.short, Some(&provenance));
     clock.tick(crate::latency::PHASE_PROJECTIONS);
     let rendered_bytes = rendered.len() as u64;
-    if let Some(path) = report_path {
-        let partial = repo_partial_path(&path);
-        let output_bytes = match write_repo_report(&path, &partial, rendered) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Err(crate::RunFailure::Tool(repo_incomplete_error(
-                    &mut reporter,
-                    &err,
-                    Some(&partial),
-                )));
-            }
-        };
-        // Stamp the output byte count into the status sidecar now that the final
-        // report has been written.  Errors here are non-fatal — the report is
-        // already safely written; we surface the warning but do not fail the run.
-        if let Err(err) = reporter.record_final_output_bytes(output_bytes) {
-            eprintln!(
-                "unsafe-review repo: warning: failed to update output_bytes in status sidecar: {err}"
-            );
-        }
-        // Emit the gate manifest (SPEC-0034 parity with first-pr).
-        // The manifest goes in the same directory as the main report, named
-        // `unsafe-review-gate.json`.  The `cards` artifact pointer is the
-        // basename of the report file so consumers can locate the ReviewCard
-        // dataset relative to the manifest.  Errors are non-fatal: the report
-        // is already written; we surface the warning but do not fail the run.
-        // The manifest is advisory posture only — not a merge verdict, not
-        // proof, not UB-free/Miri-clean/site-execution.
-        let report_filename = path
-            .file_name()
-            .map(|n| n.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
-        let gate_manifest_path = path
-            .parent()
-            .map(|dir| dir.join(GATE_MANIFEST_ARTIFACT))
-            .unwrap_or_else(|| std::path::PathBuf::from(GATE_MANIFEST_ARTIFACT));
-        if let Err(err) = write_artifact(
-            &gate_manifest_path,
-            render_gate_manifest_repo(&output, &report_filename),
-        ) {
-            eprintln!(
-                "unsafe-review repo: warning: failed to write {}: {err}",
-                gate_manifest_path.display()
-            );
-        }
-    } else {
-        println!("{rendered}");
-    }
+    reporter
+        .finish(&output, &rendered)
+        .map_err(|error| reporter.failure(error))?;
     clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
     let policy_result = enforce_policy(&output);
     clock.tick(crate::latency::PHASE_POLICY_EVAL);
@@ -201,63 +130,6 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     .map_err(crate::RunFailure::Tool)?;
     policy_result?;
     Ok(())
-}
-
-fn repo_status_path(out: &Path) -> PathBuf {
-    out_with_suffix(out, ".status.json")
-}
-
-fn repo_partial_path(out: &Path) -> PathBuf {
-    out_with_suffix(out, ".partial")
-}
-
-/// Every filesystem output a `repo --out <report>` run owns, so argument
-/// parsing can reject a `--latency-out` destination that would overwrite
-/// one of them: the report itself, its status sidecar and partial file,
-/// and the gate manifest written beside the report.
-pub(crate) fn repo_protected_outputs(report: &Path) -> Vec<(&'static str, PathBuf)> {
-    let gate_manifest = report
-        .parent()
-        .map(|dir| dir.join(GATE_MANIFEST_ARTIFACT))
-        .unwrap_or_else(|| PathBuf::from(GATE_MANIFEST_ARTIFACT));
-    vec![
-        ("--out", report.to_path_buf()),
-        ("status sidecar", repo_status_path(report)),
-        ("partial report", repo_partial_path(report)),
-        ("gate manifest", gate_manifest),
-    ]
-}
-
-fn out_with_suffix(out: &Path, suffix: &str) -> PathBuf {
-    if let Some(file_name) = out.file_name() {
-        let mut suffixed_file_name = file_name.to_os_string();
-        suffixed_file_name.push(suffix);
-        out.with_file_name(suffixed_file_name)
-    } else {
-        PathBuf::from(format!("{}{}", out.display(), suffix))
-    }
-}
-
-/// Write the final repo report via write-then-rename, returning the number of
-/// bytes written.  The byte count is the disk footprint of this run's output
-/// artifact — diagnostic only, not a coverage or safety claim.
-fn write_repo_report(path: &Path, partial_path: &Path, rendered: String) -> Result<u64, String> {
-    ensure_parent_dir(partial_path)?;
-    let byte_count = rendered.len() as u64;
-    fs::write(partial_path, rendered).map_err(|err| {
-        format!(
-            "write partial repo report {} failed: {err}",
-            partial_path.display()
-        )
-    })?;
-    fs::rename(partial_path, path).map_err(|err| {
-        format!(
-            "rename partial repo report {} to {} failed: {err}",
-            partial_path.display(),
-            path.display()
-        )
-    })?;
-    Ok(byte_count)
 }
 
 pub(super) fn print_help() {
@@ -310,7 +182,7 @@ pub(super) fn print_help() {
         "- --policy advisory is the default; --policy no-new-debt exits 1 for new or worsened coverage gaps."
     );
     println!("- --out <file> writes the rendered report to a file instead of stdout.");
-    println!("- --max-cards <N> stops after N cards are collected; it does not limit discovery.");
+    println!("- --max-cards <N> selects up to N cards after scanning all selected files.");
     println!(
         "- --latency-out <file> writes a machine-readable phase-latency receipt (diagnostic only)."
     );
@@ -334,7 +206,7 @@ pub(super) fn print_help() {
         "- <out>.status.json records scan scope, phase, elapsed time, discovered/scanned/remaining files, cards found, last path, completion, normal errors, Unix interruption signals, and operator next-step diagnostics."
     );
     println!(
-        "- On normal errors, incomplete status is kept; if a rendered partial report exists, it is left at <out>.partial."
+        "- On normal errors, incomplete status is kept. Check partial_path for a snapshot from this run."
     );
     println!(
         "- On Unix SIGTERM/SIGINT, repo records phase=terminated and the signal in <out>.status.json when --out is set; after completed files it also keeps the latest partial report at <out>.partial."
