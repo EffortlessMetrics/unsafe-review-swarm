@@ -598,8 +598,9 @@ In JSON, `summary.unsafe_sites` counts sites before card selection.
 `summary.scan_capped` is true only if cards were dropped. A nonbinding limit
 leaves the inventory intact. The optional `summary.scan_limitations` records
 explicit path filters (`filtered`), files omitted by a file limit
-(`omitted_files`), files with parser errors (`parse_error_files`), and
-interrupted checkpoints (`incomplete`). The same limitations appear in the
+(`omitted_files`), files with parser errors (`parse_error_files`), baseline
+files that could not be verified (`unverified_baseline_files`, omitted when
+zero), and interrupted checkpoints (`incomplete`). The same limitations appear in the
 gate manifest, the final status sidecar, and the timing receipt's `outcome`.
 An operationally complete run can have a limited scope. Rerun without filters
 or binding limits and address parse errors before using absence as evidence
@@ -629,8 +630,12 @@ missing evidence, next actions, and saved witness receipts. For a one-sided
 card, the opposite snapshot must support the absence claim. A cap, explicit
 file filters, omitted files, parse errors, or a partial checkpoint make that
 absence inconclusive. The report puts the card in `unknown` and gives a reason.
-Older snapshots may lack scope metadata. Regenerate them before relying on a
-comparison of filtered runs.
+A filter can hide a related test even when both snapshots include the card.
+An apparent improvement or regression involving a limited scan is therefore
+also `unknown`. A card cap is applied after analysis, so shared cards remain
+comparable. The same counted ID attached to two different analyzer source
+paths is ambiguous. Older snapshots may lack scope metadata. Regenerate them
+before relying on a comparison of filtered runs.
 
 Proof-path movement is reviewability posture only. It does not rerun analysis,
 run witnesses, post policy decisions, or claim repository safety. It is not
@@ -651,6 +656,19 @@ An empty supplied diff leaves existing debt inherited. If two paths map to
 the same card ID prefix, the diff retains that debt for review. A complete
 repository scan can also confirm the removal of a deleted file. When parsing
 fails, `baseline refresh --dry-run` flags missing entries for review.
+
+New entries record the package and relative file path alongside the exact
+counted ID. For example, `src/lib.rs` and `src-lib.rs` can share an ID prefix.
+A counter recorded for one path stays reserved for that path. Old ledgers
+still load. When a legacy entry could refer to either file, review the
+ambiguity before accepting new debt. An ignored file still present on disk
+also prevents confirming its removal.
+
+Repeating `baseline init` keeps coverage already recorded for existing debt.
+Use `baseline add` to update an individual entry and its coverage. Both files
+are prepared before the first rename. Each rename is atomic on its own. If
+the process stops between renames, inspect both files with `baseline status`
+before committing them.
 
 Preview the ledger and snapshot plan without writing anything:
 

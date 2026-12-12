@@ -81,11 +81,13 @@ summary
 cards
 ```
 
-The optional `summary.scan_limitations` object has four fields. `filtered`
+The optional `summary.scan_limitations` object describes scope. `filtered`
 records explicit include/exclude patterns, `omitted_files` counts files
 excluded by a binding file limit, `parse_error_files` counts scanned files
-with parser errors, and `incomplete` identifies a checkpoint. The object is
-omitted when both flags are false and both counts are zero. Any of these
+with parser errors, and `incomplete` identifies a checkpoint.
+`unverified_baseline_files` counts unverifiable baseline sources and ambiguous
+legacy file markers. Its default is zero and writers omit it at zero. Writers
+omit the entire object when all flags are false and all counts are zero. Any of these
 limitations prevents missing cards from establishing repository-wide
 resolution. The gate manifest and promoted status sidecar carry the same
 object at the top level.
