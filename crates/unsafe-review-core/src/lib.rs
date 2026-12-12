@@ -30,7 +30,9 @@ pub use output::lsp::{
     EditorPosition, EditorProjection, EditorRange, EditorReachEvidence, EditorSafetyCondition,
     EditorSimpleEvidence, EditorWitnessRoute, actions_for_card,
 };
-pub use output::markdown::{GITHUB_SUMMARY_WORD_LIMIT, render_compact_github_summary};
+pub use output::markdown::{
+    GITHUB_SUMMARY_WORD_LIMIT, github_operation_preview, render_compact_github_summary,
+};
 pub use policy::baseline_ledger_path;
 
 pub use api::{

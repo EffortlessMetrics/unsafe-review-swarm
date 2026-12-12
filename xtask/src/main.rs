@@ -17800,6 +17800,82 @@ Snapshot reports:
     }
 
     #[test]
+    fn top_card_operation_preserves_quoted_binding_and_checks_the_suffix() -> Result<(), String> {
+        let dir = first_pr_identity_fixture("unsafe-review-operation-quoted-binding")?;
+        let original = "unsafe { ptr.cast::<Header>().read() }";
+        let quoted = "unsafe { `ptr`.cast::<Header>().read() }";
+        for entry in fs::read_dir(&dir).map_err(|err| err.to_string())? {
+            let path = entry.map_err(|err| err.to_string())?.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("md" | "json" | "sarif")
+            ) {
+                let text = read_to_string(&path)?;
+                if text.contains(original) {
+                    fs::write(&path, text.replace(original, quoted))
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+        }
+        check_first_pr_artifacts(&dir)?;
+        let path = dir.join("github-summary.md");
+        let text = read_to_string(&path)?;
+        let changed = text.replacen(
+            &format!("- Operation: `{quoted}`"),
+            "- Operation: `unsafe { `ptr`.cast::<Other>().read() }`",
+            1,
+        );
+        assert_ne!(text, changed);
+        fs::write(&path, changed).map_err(|err| err.to_string())?;
+        let err = finish_first_pr_identity_error(&dir)?;
+        assert!(err.contains("top card `card-1` operation"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn compact_manual_guidance_requires_matching_full_instructions() -> Result<(), String> {
+        let dir = unique_temp_dir("unsafe-review-compact-manual-guidance")?;
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        write_one_manual_candidate_first_pr_artifacts(&dir)?;
+        let path = dir.join("github-summary.md");
+        let mut text = read_to_string(&path)?;
+        let start = text.find("- Oracle map:").ok_or("missing oracle map")?;
+        let end = text
+            .find("- Evidence refs:")
+            .ok_or("missing evidence count")?;
+        let link =
+            "- Before editing: see `pr-summary.md` for guidance and scope limits for `R4R2-S001`.";
+        text.replace_range(
+            start..end,
+            &format!(
+                "- Guidance: 1 fix option(s), 1 test target(s), 1 do-not-touch note(s)\n{link}\n"
+            ),
+        );
+        let write =
+            |file: &Path, contents: &str| fs::write(file, contents).map_err(|err| err.to_string());
+        write(&path, &text)?;
+        check_first_pr_artifacts(&dir)?;
+        for replacement in [
+            link.replace("R4R2-S001", "R4R2-S002"),
+            link.replace("pr-summary.md", "other.md"),
+            format!("{link}\n- First fix option: conflicting instruction"),
+            format!("{link}\n{link}"),
+        ] {
+            write(&path, &text.replace(link, &replacement))?;
+            assert!(check_first_pr_artifacts(&dir).is_err());
+        }
+        write(&path, &text)?;
+        let full_path = dir.join("pr-summary.md");
+        let full = read_to_string(&full_path)?;
+        write(
+            &full_path,
+            &full.replace("- First fix option:", "- Omitted:"),
+        )?;
+        assert!(finish_first_pr_identity_error(&dir)?.contains("First fix option"));
+        Ok(())
+    }
+
+    #[test]
     fn compact_github_summary_requires_matching_full_repro() -> Result<(), String> {
         let dir = first_pr_identity_fixture("unsafe-review-compact-repro")?;
         let path = dir.join("github-summary.md");
@@ -17825,6 +17901,16 @@ Snapshot reports:
         write(&path, &text)?;
         let full_path = dir.join("pr-summary.md");
         let full = read_to_string(&full_path)?;
+        for (file, original) in [(&path, &text), (&full_path, &full)] {
+            let duplicate =
+                original.replacen("- ID: `card-1`", "- Top card: `card-1`\n- ID: `card-1`", 1);
+            write(file, &duplicate)?;
+            let error = check_first_pr_artifacts(&dir)
+                .err()
+                .ok_or("duplicate ID accepted")?;
+            assert!(error.contains("exactly one top ReviewCard id"), "{error}");
+            write(file, original)?;
+        }
         write(
             &full_path,
             &full.replacen("- ID: `card-1`", "- ID: `card-2`", 1),
@@ -23912,6 +23998,9 @@ review_after = "2026-08-01"
         let path = dir.join("review-kit.json");
         let mut review_kit = parse_json_file(&path)?;
         let handoff = manual_candidate_handoff_fixture();
+        let queue = &mut review_kit["handoff"]["repair_queues"]["manual_candidate"];
+        queue["manual_candidates"] = serde_json::json!(1);
+        queue["queued_candidates"] = serde_json::json!(1);
         review_kit["handoff"]["manual_candidates"] = serde_json::json!({
             "artifact": "manual-candidates.json",
             "manual_candidates": 1,

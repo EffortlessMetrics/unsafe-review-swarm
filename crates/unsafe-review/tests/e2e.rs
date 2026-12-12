@@ -2021,6 +2021,50 @@ fn first_pr_retains_the_recipe_and_manual_guidance_in_large_bundles() -> Result<
 }
 
 #[test]
+fn first_pr_links_oversized_manual_guidance_without_truncating_instructions()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-guidance")?;
+    let root = temp.path().join("fixture");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &root)?;
+    let candidates = root.join(".unsafe-review/candidates");
+    fs::create_dir_all(&candidates)?;
+    let mut candidate: serde_json::Value = serde_json::from_str(mysql_manual_candidate_json())?;
+    let option = format!(
+        "{}Stop before extending the contract.",
+        "Check the lifetime. ".repeat(300)
+    );
+    candidate["fix_options"][0] = serde_json::json!(option);
+    let path = candidates.join("R4R2-S002.json");
+    fs::write(&path, candidate.to_string())?;
+    let args = [
+        "first-pr",
+        "--root",
+        "fixture",
+        "--diff",
+        "fixture/change.diff",
+        "--out-dir",
+        "out",
+    ];
+    run_success_in_dir(args.map(os), temp.path())?;
+    let out = temp.path().join("out");
+    let summary = fs::read_to_string(out.join("github-summary.md"))?;
+    assert!(summary.split_whitespace().count() <= 750);
+    assert!(summary.contains("see `pr-summary.md` for guidance and scope limits for `R4R2-S002`"));
+    assert!(summary.contains("- Proof mode:") && summary.contains("- Guidance:"));
+    assert!(!summary.contains("Check the lifetime."));
+    assert!(fs::read_to_string(out.join("pr-summary.md"))?.contains(&option));
+
+    // Refuse to replace any part of an existing bundle if essential metadata
+    // cannot fit, even after moving the complete instructions to the full report.
+    candidate["stable_byte"]["source"] = serde_json::json!("source ".repeat(900).trim());
+    fs::write(&path, candidate.to_string())?;
+    let result = run_failure_in_dir(args.map(os), temp.path())?;
+    assert_failure_contains(&result, "github-summary.md still needs");
+    assert_eq!(summary, fs::read_to_string(out.join("github-summary.md"))?);
+    Ok(())
+}
+
+#[test]
 fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new("unsafe-review-first-pr-long-root")?;
     let fixture = temp

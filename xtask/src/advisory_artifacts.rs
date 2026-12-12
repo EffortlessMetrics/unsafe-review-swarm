@@ -859,26 +859,56 @@ fn check_manual_candidate_front_door_guidance_text(
 ) -> Result<(), String> {
     let guidance_count =
         candidate.fix_options.len() + candidate.test_targets.len() + candidate.do_not_touch.len();
-    if guidance_count == 0 {
-        check_manual_candidate_front_door_stable_byte_text(text, path, candidate, compact)?;
-        check_manual_candidate_front_door_proof_mode_text(text, path, candidate)?;
-        check_manual_candidate_front_door_boundary_text(text, path, candidate)?;
-        return Ok(());
-    }
-
     check_manual_candidate_front_door_stable_byte_text(text, path, candidate, compact)?;
     check_manual_candidate_front_door_proof_mode_text(text, path, candidate)?;
+    if guidance_count != 0 {
+        super::require_text_contains(
+            text,
+            &format!(
+                "- Guidance: {} fix option(s), {} test target(s), {} do-not-touch note(s)",
+                candidate.fix_options.len(),
+                candidate.test_targets.len(),
+                candidate.do_not_touch.len()
+            ),
+            path,
+        )?;
+    }
+    // The full report is checked against this same first candidate above.
+    // A link cannot stand in for its guidance or excuse conflicting inline advice.
+    let mut links = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- Before editing:"));
+    if compact && let Some(link) = links.next() {
+        let expected = format!(
+            "- Before editing: see `pr-summary.md` for guidance and scope limits for `{}`.",
+            candidate.id
+        );
+        if link != expected
+            || links.next().is_some()
+            || text.lines().any(|line| {
+                [
+                    "- First fix option:",
+                    "- First test target:",
+                    "- First do-not-touch note:",
+                    "- Fix boundary:",
+                    "- PR aperture:",
+                    "- Stop line:",
+                    "- Oracle map:",
+                ]
+                .iter()
+                .any(|prefix| line.trim_start().starts_with(prefix))
+            })
+        {
+            return Err(format!(
+                "{} has conflicting or invalid manual guidance for `{}`",
+                path.display(),
+                candidate.id
+            ));
+        }
+        return Ok(());
+    }
     check_manual_candidate_front_door_boundary_text(text, path, candidate)?;
-    super::require_text_contains(
-        text,
-        &format!(
-            "- Guidance: {} fix option(s), {} test target(s), {} do-not-touch note(s)",
-            candidate.fix_options.len(),
-            candidate.test_targets.len(),
-            candidate.do_not_touch.len()
-        ),
-        path,
-    )?;
     if let Some(option) = candidate.fix_options.first() {
         super::require_text_contains(text, &format!("- First fix option: {option}"), path)?;
     }
@@ -5924,7 +5954,7 @@ fn require_markdown_top_card_projection(
         return Ok(());
     }
 
-    let mut top_card_id = None;
+    let card_id = markdown_top_card_id(text, path)?;
     let mut top_card_class = None;
     let mut top_card_location = None;
     let mut top_card_operation = None;
@@ -5942,21 +5972,7 @@ fn require_markdown_top_card_projection(
     let top_card_text = markdown_top_card_section(text);
     for line in top_card_text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("- ID: `")
-            .or_else(|| trimmed.strip_prefix("- Top card: `"))
-        {
-            let Some((card_id, _)) = rest.split_once('`') else {
-                continue;
-            };
-            if !card_projections.contains_key(card_id) {
-                return Err(format!(
-                    "{} top card id `{card_id}` is not present in cards.json",
-                    path.display()
-                ));
-            }
-            top_card_id = Some(card_id.to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("- Class: `") {
+        if let Some(rest) = trimmed.strip_prefix("- Class: `") {
             let Some((class_name, _)) = rest.split_once('`') else {
                 continue;
             };
@@ -5964,7 +5980,8 @@ fn require_markdown_top_card_projection(
         } else if let Some(location) = trimmed.strip_prefix("- Location: ") {
             top_card_location = Some(location.to_string());
         } else if let Some(rest) = trimmed.strip_prefix("- Operation: `") {
-            let Some((operation, _)) = rest.split_once('`') else {
+            // Operation text can quote bindings with its own backticks.
+            let Some(operation) = rest.strip_suffix('`') else {
                 continue;
             };
             top_card_operation = Some(operation.to_string());
@@ -6018,12 +6035,6 @@ fn require_markdown_top_card_projection(
         }
     }
 
-    let Some(card_id) = top_card_id else {
-        return Err(format!(
-            "{} must include a top ReviewCard id line",
-            path.display()
-        ));
-    };
     let card = card_projections.get(&card_id).ok_or_else(|| {
         format!(
             "{} top card id `{card_id}` is not present in cards.json",
@@ -6062,9 +6073,15 @@ fn require_markdown_top_card_projection(
             path.display()
         ));
     };
+    let compact = path.ends_with("github-summary.md") && top_card_build_this_first.is_none();
+    let expected_operation = if compact {
+        unsafe_review_core::github_operation_preview(&card.operation)
+    } else {
+        card.operation.clone()
+    };
     require_expected_value(
         &actual_operation,
-        &card.operation,
+        &expected_operation,
         &format!("{} top card `{card_id}` operation", path.display()),
     )?;
 
@@ -6122,13 +6139,9 @@ fn require_markdown_top_card_projection(
         )?;
         let full_path = path.with_file_name("pr-summary.md");
         let full = super::read_to_string(&full_path)?;
-        let linked_id = markdown_top_card_section(&full).lines().find_map(|line| {
-            line.strip_prefix("- Top card: ")
-                .or_else(|| line.strip_prefix("- ID: "))
-        });
         require_expected_value(
-            linked_id.unwrap_or_default(),
-            &format!("`{card_id}`"),
+            &markdown_top_card_id(&full, &full_path)?,
+            &card_id,
             "pr-summary.md top card referenced by github-summary.md",
         )?;
     } else {
@@ -9798,7 +9811,7 @@ fn require_pr_summary_top_card_repair_queue_projection(
     if card_ids.is_empty() {
         return Ok(());
     }
-    let top_card_id = markdown_top_card_id(text, path, card_ids)?;
+    let top_card_id = markdown_top_card_id(text, path)?;
     let projection = repair_queue_projections.get(&top_card_id).ok_or_else(|| {
         format!(
             "repair-queue.json does not include top card `{top_card_id}` for {}",
@@ -9816,34 +9829,25 @@ fn require_pr_summary_top_card_repair_queue_projection(
     }
 }
 
-fn markdown_top_card_id(
-    text: &str,
-    path: &Path,
-    card_ids: &BTreeSet<String>,
-) -> Result<String, String> {
-    for line in text.lines() {
+fn markdown_top_card_id(text: &str, path: &Path) -> Result<String, String> {
+    let mut ids = markdown_top_card_section(text).lines().filter_map(|line| {
         let trimmed = line.trim();
-        let Some(rest) = trimmed
+        trimmed
             .strip_prefix("- ID: `")
             .or_else(|| trimmed.strip_prefix("- Top card: `"))
-        else {
-            continue;
-        };
-        let Some((card_id, _)) = rest.split_once('`') else {
-            continue;
-        };
-        if !card_ids.contains(card_id) {
-            return Err(format!(
-                "{} top card id `{card_id}` is not present in cards.json",
-                path.display()
-            ));
-        }
-        return Ok(card_id.to_string());
+    });
+    let id = ids
+        .next()
+        .and_then(|value| value.strip_suffix('`'))
+        .filter(|id| !id.is_empty() && !id.contains('`'))
+        .ok_or_else(|| format!("{} must include a top ReviewCard id line", path.display()))?;
+    if ids.next().is_some() {
+        return Err(format!(
+            "{} must include exactly one top ReviewCard id line",
+            path.display()
+        ));
     }
-    Err(format!(
-        "{} must include a top ReviewCard id line",
-        path.display()
-    ))
+    Ok(id.to_string())
 }
 
 fn expected_agent_handoff_summary(projection: &RepairQueueProjection) -> String {

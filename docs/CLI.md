@@ -235,9 +235,18 @@ run them or observe runtime behavior.
 When the top card and manual handoff would exceed the GitHub summary's
 750-word budget, `github-summary.md` points to the same card in
 `pr-summary.md` for the full build and reproduction steps. It keeps the
-operation, next action and first confirmation step. Run commands without
-`--root` from the reviewed repository root. The full report retains
-explicit paths for manual candidates.
+next action and first confirmation step. A long expression shows its
+beginning and end, with the full operation in the same report. Large
+lists of unscanned paths show counts. For standalone `check` or `repo`
+output, rerun the same command with `--format pr-summary` to see the full
+recipe. If the handoff still exceeds the limit, read the linked manual
+guidance and scope limits before editing.
+Run commands without `--root` from the reviewed repository root. The full
+report retains explicit paths for manual candidates.
+
+If even the required fields cannot fit, `first-pr` reports the word count
+and stops before writing the bundle. Shorten long input paths or manual
+metadata before retrying.
 
 When imported manual candidates are present, the terminal handoff and
 `review-kit.json` also point to `manual-candidates.json`,

@@ -1377,11 +1377,17 @@ pub(super) fn render_first_pr_front_door_artifact(
             }
             // Preserve the manual evidence. The short top card refers to the
             // full reproduction steps, and all commands use the reviewed root.
-            insert_before_section(
-                render_compact_github_summary(output),
-                "## Open next",
-                &panel(ManualPanel::FromRoot),
-            )
+            let compact = render_compact_github_summary(output);
+            let handoff = panel(ManualPanel::FromRoot);
+            // Do not truncate a fix instruction or safety boundary mid-sentence.
+            let handoff = if compact.split_whitespace().count() + handoff.split_whitespace().count()
+                > GITHUB_SUMMARY_WORD_LIMIT
+            {
+                panel(ManualPanel::GuidanceLink)
+            } else {
+                handoff
+            };
+            insert_before_section(compact, "## Open next", &handoff)
         }
         "witness-plan.md" => insert_before_section(
             rendered,
@@ -1421,6 +1427,7 @@ enum ManualPanel {
     Full,
     GitHub,
     FromRoot,
+    GuidanceLink,
 }
 
 fn render_manual_candidate_front_panel(
@@ -1449,6 +1456,7 @@ fn render_manual_candidate_front_panel(
                 &mut out,
                 candidate,
                 stable_byte_seed_ledger.by_candidate_id.get(&candidate.id),
+                style,
             );
         } else {
             out.push_str(&format!("- Safe caller route: {}\n", candidate.safe_caller));
@@ -1461,14 +1469,14 @@ fn render_manual_candidate_front_panel(
                 &mut out,
                 candidate,
                 stable_byte_seed_ledger.by_candidate_id.get(&candidate.id),
-                true,
+                ManualPanel::Full,
             );
             out.push_str(&format!(
                 "- Explain: `{}`\n",
                 explain_command(root, &candidate.id)
             ));
         }
-        if matches!(style, ManualPanel::FromRoot) {
+        if matches!(style, ManualPanel::FromRoot | ManualPanel::GuidanceLink) {
             let id = shell_arg(&candidate.id);
             out.push_str(&format!(
                 "- Agent context: `unsafe-review context {id} --json`\n- Witness plan: `unsafe-review candidate witness-plan {id}`\n"
@@ -1507,8 +1515,9 @@ fn append_manual_candidate_compact_lines(
     out: &mut String,
     candidate: &ManualCandidate,
     stable_byte_seed: Option<&StableByteSeed>,
+    style: ManualPanel,
 ) {
-    append_manual_candidate_guidance_lines(out, candidate, stable_byte_seed, false);
+    append_manual_candidate_guidance_lines(out, candidate, stable_byte_seed, style);
     let _ = writeln!(
         out,
         "- Evidence refs: {}; full route and evidence packet in sidecars.",
@@ -1548,7 +1557,7 @@ fn render_manual_candidate_witness_follow_up(
             &mut out,
             candidate,
             stable_byte_seed_ledger.by_candidate_id.get(&candidate.id),
-            true,
+            ManualPanel::Full,
         );
         let _ = writeln!(
             &mut out,
@@ -1579,8 +1588,9 @@ fn append_manual_candidate_guidance_lines(
     out: &mut String,
     candidate: &ManualCandidate,
     stable_byte_seed: Option<&StableByteSeed>,
-    include_details: bool,
+    style: ManualPanel,
 ) {
+    let include_details = matches!(style, ManualPanel::Full);
     if let Some(stable_byte) = &candidate.stable_byte {
         if include_details {
             let _ = writeln!(
@@ -1621,6 +1631,17 @@ fn append_manual_candidate_guidance_lines(
             proof_mode.mutation_required,
             proof_mode.miri_required
         );
+    }
+    if matches!(style, ManualPanel::GuidanceLink) {
+        if let Some(summary) = manual_candidate_guidance_summary(candidate) {
+            let _ = writeln!(out, "- Guidance: {summary}");
+        }
+        let _ = writeln!(
+            out,
+            "- Before editing: see `pr-summary.md` for guidance and scope limits for `{}`.",
+            candidate.id
+        );
+        return;
     }
     if let Some(oracle_map) = &candidate.oracle_map {
         if include_details {

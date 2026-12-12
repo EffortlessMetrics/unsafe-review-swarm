@@ -1989,6 +1989,15 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
             &root,
             &manual_candidates,
         );
+        if name == "github-summary.md" {
+            let words = rendered.split_whitespace().count();
+            let limit = unsafe_review_core::GITHUB_SUMMARY_WORD_LIMIT;
+            if words > limit {
+                return Err(format!(
+                    "github-summary.md still needs {words} words after compaction (limit {limit}). Shorten the input paths or manual metadata. No bundle was written."
+                ));
+            }
+        }
         if name == "comment-plan.json" {
             comment_plan_artifact = Some(rendered.clone());
         }
