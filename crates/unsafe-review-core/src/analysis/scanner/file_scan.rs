@@ -15,6 +15,8 @@ use std::time::Instant;
 /// milliseconds spent on parse + site detection.
 #[derive(Debug)]
 pub(crate) struct FileScanResult {
+    /// Source-ordered candidates, including identities outside the diff.
+    /// Use in_scope() when counting the sites selected for review.
     pub(crate) sites: Vec<ScannedSite>,
     pub(crate) parse_errors: bool,
     /// Wall-clock milliseconds for parse + all detection passes on this file.
@@ -30,6 +32,12 @@ pub(crate) struct FileScanResult {
     /// tests in PR1; canonical card/coverage projection follows in PR3.
     #[allow(dead_code, reason = "read by focused tests in PR1; projected in PR3")]
     pub(crate) fallback_entries: Vec<disposition::FallbackEntry>,
+}
+
+impl FileScanResult {
+    pub(crate) fn in_scope(&self) -> impl Iterator<Item = &ScannedSite> {
+        self.sites.iter().filter(|site| site.in_scope)
+    }
 }
 
 pub(crate) fn scan_file(

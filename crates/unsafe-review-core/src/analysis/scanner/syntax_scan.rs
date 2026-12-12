@@ -59,9 +59,9 @@ pub(super) fn backfill_sites(
         if !seen.insert(site_key(detected.line, &detected.kind, &detected.family)) {
             continue;
         }
-        if let Some(site) = scan_site::syntax_site(rel, diff, repo_mode, lines, detected) {
-            out.push(site);
-        }
+        out.push(scan_site::syntax_site(
+            rel, diff, repo_mode, lines, detected,
+        ));
     }
     out
 }

@@ -38,9 +38,7 @@ pub(super) fn detect_panic_from_safe_js_sites(
             if has_sign_or_range_guard(owner_lines, sink_idx, source_binding.as_deref(), sink) {
                 continue;
             }
-            if !panic_from_safe_js_changed(diff, repo_mode, rel, sink) {
-                continue;
-            }
+            let in_scope = panic_from_safe_js_changed(diff, repo_mode, rel, sink);
 
             let raw = lines[sink.idx];
             let context_before = context_before_site(lines, sink.idx);
@@ -50,6 +48,7 @@ pub(super) fn detect_panic_from_safe_js_sites(
                 (sink.idx + 8).min(lines.len()),
             );
             sites.push(ScannedSite {
+                in_scope,
                 site: UnsafeSite {
                     location: SourceLocation::new(
                         rel.clone(),

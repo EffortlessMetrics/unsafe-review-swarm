@@ -67,9 +67,12 @@ impl DiffIndex {
     }
 
     pub(crate) fn contains_near(&self, path: &PathBuf, line: usize) -> bool {
-        self.changed_lines
-            .get(path)
-            .is_some_and(|lines| lines.iter().any(|changed| changed.abs_diff(line) <= 6))
+        self.changed_lines.get(path).is_some_and(|lines| {
+            lines
+                .range(line.saturating_sub(6)..=line.saturating_add(6))
+                .next()
+                .is_some()
+        })
     }
 
     /// Exact membership: the line itself was added by the diff (new-file
@@ -83,11 +86,9 @@ impl DiffIndex {
     }
 
     pub(crate) fn contains_in_range(&self, path: &PathBuf, start: usize, end: usize) -> bool {
-        self.changed_lines.get(path).is_some_and(|lines| {
-            lines
-                .iter()
-                .any(|changed| start <= *changed && *changed <= end)
-        })
+        self.changed_lines
+            .get(path)
+            .is_some_and(|lines| start <= end && lines.range(start..=end).next().is_some())
     }
 }
 

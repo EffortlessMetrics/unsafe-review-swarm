@@ -50,6 +50,8 @@ use self::text_detection::{LineCommentState, line_for_text_detection};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScannedSite {
+    /// Separate window membership from exact added-line attribution.
+    pub(crate) in_scope: bool,
     pub(crate) site: UnsafeSite,
     pub(crate) operation: UnsafeOperation,
     pub(crate) context_before: Vec<String>,
@@ -1761,7 +1763,8 @@ mod tests {
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
@@ -1829,7 +1832,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    unsafe { ERRNO }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
         assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
@@ -1852,7 +1856,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    unsafe { COUNTER += 1; COUNTER }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
         assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
@@ -1874,7 +1879,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -8,1 +8,1 @@\n+    unsafe { ERRNO }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -1900,7 +1906,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n+unsafe extern \"C\" {\n+    static ERRNO: i32;\n+    static mut COUNTER: u32;\n+}\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -1931,7 +1938,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    { ERRNO }\n@@ -11,1 +11,1 @@\n+    { COUNTER += 1; }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -1978,7 +1986,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,1 +6,1 @@\n+    unsafe { COUNTER += 1; COUNTER }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
         assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
@@ -2001,7 +2010,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,1 @@\n+    unsafe { VALUE }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -2027,7 +2037,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,1 +6,1 @@\n+    unsafe { COUNTER }\n@@ -10,1 +10,1 @@\n+    unsafe { COUNTER }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -2050,7 +2061,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n+static mut COUNTER: u32 = 0;\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -2081,7 +2093,8 @@ mod tests {
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,1 @@\n+    { COUNTER += 1; }\n",
         );
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(
             sites
@@ -2109,7 +2122,8 @@ mod tests {
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
@@ -2135,7 +2149,8 @@ mod tests {
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
@@ -2161,7 +2176,8 @@ mod tests {
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
@@ -2188,7 +2204,8 @@ mod tests {
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().collect();
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
@@ -3122,7 +3139,9 @@ impl<T> Tagged<T> {\n\
         );
 
         let rel = PathBuf::from("src/lib.rs");
-        let diff_sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scanned = scan_file(&root, &rel, Some(&diff), false)?;
+        let diff_sites: Vec<_> = scanned.in_scope().collect();
+        assert_eq!(scanned.sites.len(), 2);
         let repo_sites = scan_file(&root, &rel, Some(&diff), true)?.sites;
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
@@ -3339,7 +3358,8 @@ impl<T> Tagged<T> {\n\
         );
         let diff = crate::input::diff::parse_unified_diff(&diff_text);
         let rel = PathBuf::from("src/lib.rs");
-        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        let scan = scan_file(&root, &rel, Some(&diff), false)?;
+        let sites: Vec<_> = scan.in_scope().cloned().collect();
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         Ok(sites)
     }

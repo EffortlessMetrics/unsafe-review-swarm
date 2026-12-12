@@ -31,9 +31,7 @@ pub(super) fn detect_js_shared_byte_sites(
         };
         let shared = &owner_lines[shared_idx];
         let materialize = &owner_lines[materialize_idx];
-        if !js_shared_byte_changed(diff, repo_mode, rel, shared, materialize) {
-            continue;
-        }
+        let in_scope = js_shared_byte_changed(diff, repo_mode, rel, shared, materialize);
 
         let raw = lines[materialize.idx];
         let context_before = context_before_site(lines, materialize.idx);
@@ -43,6 +41,7 @@ pub(super) fn detect_js_shared_byte_sites(
             (materialize.idx + 8).min(lines.len()),
         );
         sites.push(ScannedSite {
+            in_scope,
             site: UnsafeSite {
                 location: SourceLocation::new(
                     rel.clone(),

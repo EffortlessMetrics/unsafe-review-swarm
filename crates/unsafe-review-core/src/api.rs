@@ -275,6 +275,9 @@ pub struct Summary {
     pub inherited_gaps: usize,
     /// IDs underlying resolved_gaps. Policy ledger rows use this exact set.
     pub resolved_baseline_ids: BTreeSet<String>,
+    /// Detected in a candidate file but outside the diff window. These
+    /// identities prevent false resolutions without emitting extra cards.
+    pub outside_diff_ids: BTreeSet<String>,
     /// Scope and parser facts that affect absence-based decisions.
     pub scan_limitations: ScanLimitations,
     /// True when the scan emitted fewer cards than it discovered because the

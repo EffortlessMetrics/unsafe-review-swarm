@@ -12,7 +12,7 @@
 use crate::api::{AnalyzeOutput, Scope};
 use crate::domain::ReviewCard;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Base/head movement verdict for one canonical subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -99,13 +99,6 @@ fn subject_base(id: &str) -> &str {
     }
 }
 
-/// Whether one analysis side is complete enough to trust absence.
-/// A capped scan or unresolved/rejected diff files mean the scan may have
-/// missed cards; absence there proves nothing.
-fn side_complete(output: &AnalyzeOutput) -> bool {
-    output.can_confirm_absence()
-}
-
 /// Whether an analysis side covered `file`: a repo-scope analysis scans
 /// everything; a diff-scoped analysis covers only its candidate files.
 /// Both disappearance directions consult this so a narrow scan can neither
@@ -115,6 +108,15 @@ fn side_covers_file(side: &AnalyzeOutput, file: &std::path::Path) -> bool {
         return true;
     }
     side.diff_scoped_files.contains(file)
+}
+
+fn outside_subjects(output: &AnalyzeOutput) -> BTreeSet<&str> {
+    output
+        .summary
+        .outside_diff_ids
+        .iter()
+        .map(|id| subject_base(id))
+        .collect()
 }
 
 /// Evidence movement between two cards for the same subject.
@@ -209,8 +211,10 @@ fn obligation_keys_match(before: &ReviewCard, after: &ReviewCard) -> bool {
 /// subjects and obligation-set drift yield Unknown, never a forced
 /// introduced/resolved pair.
 pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -> MovementReport {
-    let base_complete = side_complete(base);
-    let head_complete = side_complete(head);
+    let base_complete = base.can_confirm_absence();
+    let head_complete = head.can_confirm_absence();
+    let outside_base = outside_subjects(base);
+    let outside_head = outside_subjects(head);
     let mut base_by_subject: BTreeMap<String, Vec<&ReviewCard>> = BTreeMap::new();
     for card in &base.cards {
         base_by_subject
@@ -245,6 +249,10 @@ pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -
         let head_cards: Vec<&ReviewCard> =
             head_by_subject.get(&subject).cloned().unwrap_or_default();
         let entry = match (base_cards.as_slice(), head_cards.as_slice()) {
+            _ if outside_base.contains(subject.as_str()) || outside_head.contains(subject.as_str()) => unknown_entry(
+                &subject, base_cards.as_slice(), head_cards.as_slice(),
+                "at least one occurrence is outside the diff window, so movement is unknown",
+            ),
             ([base_card], [head_card]) => compare_subject(&subject, base_card, head_card),
             ([], [head_card]) if base_complete
                 && side_covers_file(base, &head_card.site.location.file) =>

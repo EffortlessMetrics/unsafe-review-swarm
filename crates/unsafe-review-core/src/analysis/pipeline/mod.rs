@@ -284,7 +284,7 @@ fn analyze_with_receipts(
                 scan_ms: file_result.scan_ms,
                 bytes: file_result.bytes,
                 lines: file_result.lines,
-                sites: file_result.sites.len() as u64,
+                sites: file_result.in_scope().count() as u64,
             });
         }
         files_scanned += 1;
@@ -294,11 +294,15 @@ fn analyze_with_receipts(
             receipt_index: &receipt_index,
             policy_state: &policy_state,
             identity_counts: &mut identity_counts,
+            outside_diff_ids: &mut output.summary.outside_diff_ids,
             tree_facts: &tree_facts,
         };
-        for scanned_site in file_result.sites {
-            cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
-        }
+        cards.extend(
+            file_result
+                .sites
+                .into_iter()
+                .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
+        );
         let checkpoint = events.is_some();
         emit_repo_event(
             &mut events,

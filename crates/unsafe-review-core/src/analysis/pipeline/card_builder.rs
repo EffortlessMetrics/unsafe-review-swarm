@@ -55,14 +55,24 @@ pub(super) struct CardBuildContext<'a> {
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
     pub identity_counts: &'a mut std::collections::BTreeMap<String, usize>,
+    pub outside_diff_ids: &'a mut std::collections::BTreeSet<String>,
     pub tree_facts: &'a receipts::CurrentTreeFacts,
 }
 
 pub(super) fn build_card(
     ctx: &mut CardBuildContext<'_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
-) -> ReviewCard {
+) -> Option<ReviewCard> {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);
+    // Count identities in the same source order as a full scan. A site
+    // outside the hunk can still establish presence, including when it
+    // precedes an otherwise identical site in the diff.
+    let id =
+        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
+    if !scanned_site.in_scope {
+        ctx.outside_diff_ids.insert(id.0);
+        return None;
+    }
     let mut obligations = obligations::obligations_for(&scanned_site.operation.family);
     if scanned_site.operation.family == OperationFamily::Ffi {
         obligations.extend(obligations::ffi_return_value_obligation(
@@ -73,8 +83,6 @@ pub(super) fn build_card(
     let contract_for_classification = operation_contract_override(&scanned_site.operation.family)
         .unwrap_or_else(|| contract.clone());
     let (static_reach, related_tests) = ctx.test_reach.evidence(scanned_site.site.owner.as_deref());
-    let id =
-        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
     // Probe routes from static reach carry the same commands as the final
     // routes (`reached` only adjusts reason text), so the invocation digest
     // re-derived here is stable regardless of receipt-augmented reach.
@@ -240,7 +248,7 @@ pub(super) fn build_card(
         ));
     }
 
-    ReviewCard {
+    Some(ReviewCard {
         id,
         class,
         priority,
@@ -259,7 +267,7 @@ pub(super) fn build_card(
         routes,
         next_action,
         related_tests,
-    }
+    })
 }
 
 fn proof_path_for(class: &ReviewClass, routes: &[WitnessRoute]) -> ProofPath {

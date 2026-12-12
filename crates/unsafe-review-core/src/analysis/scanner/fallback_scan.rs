@@ -125,7 +125,7 @@ pub(super) fn sites(
             continue;
         }
         seen.insert(site_key(line_no, &kind, &family));
-        if let Some(site) = scan_site::fallback_site(scan_site::FallbackSiteInput {
+        out.push(scan_site::fallback_site(scan_site::FallbackSiteInput {
             rel,
             diff,
             repo_mode,
@@ -136,9 +136,7 @@ pub(super) fn sites(
             detection_trimmed,
             kind,
             family,
-        }) {
-            out.push(site);
-        }
+        }));
     }
     out
 }

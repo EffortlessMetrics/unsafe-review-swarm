@@ -35,9 +35,7 @@ pub(super) fn detect_js_native_ffi_byte_sites(
         };
         let capture = &owner_lines[capture_idx];
         let handoff = &owner_lines[handoff_idx];
-        if !js_native_ffi_changed(diff, repo_mode, rel, capture, handoff) {
-            continue;
-        }
+        let in_scope = js_native_ffi_changed(diff, repo_mode, rel, capture, handoff);
 
         let raw = lines[handoff.idx];
         let context_before = context_before_site(lines, handoff.idx);
@@ -47,6 +45,7 @@ pub(super) fn detect_js_native_ffi_byte_sites(
             (handoff.idx + 8).min(lines.len()),
         );
         sites.push(ScannedSite {
+            in_scope,
             site: UnsafeSite {
                 location: SourceLocation::new(
                     rel.clone(),

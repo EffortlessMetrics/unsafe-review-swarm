@@ -68,7 +68,10 @@ pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_s
         if current.contains(id.as_str()) {
             continue;
         }
-        if can_resolve && (!diff_scoped || file_markers.iter().any(|marker| id.contains(marker))) {
+        if can_resolve
+            && !summary.outside_diff_ids.contains(id)
+            && (!diff_scoped || file_markers.iter().any(|marker| id.contains(marker)))
+        {
             summary.resolved_baseline_ids.insert(id.clone());
         } else {
             summary.inherited_gaps += 1;

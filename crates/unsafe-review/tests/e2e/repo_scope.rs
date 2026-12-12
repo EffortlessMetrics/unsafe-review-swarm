@@ -247,3 +247,38 @@ fn sdk_default_scans_without_an_explicit_diff() -> TestResult {
     assert_eq!(quiet.summary.resolved_gaps, 0);
     Ok(())
 }
+#[test]
+fn mixed_removal_in_a_single_file_only_resolves_the_missing_site() -> TestResult {
+    let temp = TempDir::new("unsafe-review-two-hunks")?;
+    let root = temp.path();
+    let source = root.join("lib.rs");
+    let original =
+        "pub fn first(v: &[u8], i: usize) -> u8 {\n    unsafe { *v.get_unchecked(i) }\n}\n";
+    let gap = "\n".repeat(10);
+    let untouched = original.replace("first", "second");
+    fs::write(&source, format!("{original}{gap}{untouched}"))?;
+    init(root)?;
+    let full = cli(root, &["repo"], &[])?;
+    let repaired = original.replace("unsafe { *v.get_unchecked(i) }", "v[i]");
+    fs::write(&source, format!("{repaired}{gap}{untouched}"))?;
+    fs::write(
+        root.join("change.diff"),
+        "--- a/lib.rs\n+++ b/lib.rs\n@@ -2 +2 @@\n-    unsafe { *v.get_unchecked(i) }\n+    v[i]\n",
+    )?;
+    let flags = &["--diff", "change.diff"];
+    let check = cli(root, &["check"], flags)?;
+    assert_eq!(check["summary"]["cards"], 0);
+    assert_eq!(check["summary"]["resolved_gaps"], 1);
+    assert_eq!(check["summary"]["inherited_gaps"], 1);
+    let policy = cli(root, &["policy", "report"], flags)?;
+    assert_eq!(policy["summary"]["resolved_baseline"], 1);
+    assert_eq!(
+        policy["resolved_baseline"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        policy["resolved_baseline"][0]["card_id"],
+        full["cards"][0]["id"]
+    );
+    Ok(())
+}
