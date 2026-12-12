@@ -358,3 +358,117 @@ fn diff_cannot_resolve_a_different_packages_debt() -> TestResult {
     assert_eq!(report["summary"]["inherited_gaps"], 2);
     Ok(())
 }
+
+#[test]
+fn empty_and_capped_reports_disclose_their_scope_across_formats() -> TestResult {
+    let temp = baselined_pair()?;
+    let root = temp.path();
+    for (flag, value, notice) in [
+        ("--include", "nothing.rs", "explicit file filters"),
+        ("--max-cards", "1", "--max-cards 1"),
+    ] {
+        for format in [
+            "human",
+            "markdown",
+            "pr-summary",
+            "github-summary",
+            "witness-plan",
+            "comment-plan",
+            "lsp",
+            "sarif",
+        ] {
+            let output = run_success_in_dir(
+                [
+                    OsString::from("repo"),
+                    "--root".into(),
+                    root.into(),
+                    "--format".into(),
+                    format.into(),
+                    flag.into(),
+                    value.into(),
+                ],
+                root,
+            )?;
+            let text = stdout_text(&output)?;
+            let warning = match format {
+                "comment-plan" => parse_json(&text)?["scan_notice"].clone(),
+                "sarif" => parse_json(&text)?["runs"][0]["properties"]["scanNotice"].clone(),
+                "lsp" => parse_json(&text)?["status"]["message"].clone(),
+                _ => Value::String(text),
+            };
+            assert!(
+                warning.as_str().is_some_and(|s| s.contains(notice)),
+                "{format} must disclose {notice}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_limits_follow_the_report_into_status_gate_and_latency_receipts() -> TestResult {
+    let temp = baselined_pair()?;
+    let root = temp.path();
+    let report = cli(
+        root,
+        &["repo"],
+        &[
+            "--max-files",
+            "1",
+            "--out",
+            "limited.json",
+            "--latency-out",
+            "latency.json",
+        ],
+    )?;
+    let limits = &report["summary"]["scan_limitations"];
+    let read =
+        |name: &str| -> TestResult<Value> { parse_json(&fs::read_to_string(root.join(name))?) };
+    let status = read("limited.json.status.json")?;
+    assert_eq!(limits["omitted_files"], 1);
+    assert_eq!(status["scan_limitations"], *limits);
+    assert!(
+        status["operator"]["scope_note"]
+            .as_str()
+            .is_some_and(|s| s.contains("--max-files"))
+    );
+    assert_eq!(
+        read("unsafe-review-gate.json")?["scan_limitations"],
+        *limits
+    );
+    assert_eq!(
+        read("latency.json")?["outcome"]["scan_limitations"],
+        *limits
+    );
+    Ok(())
+}
+
+#[test]
+fn first_pr_does_not_recommend_cap_retries_for_parse_errors() -> TestResult {
+    let temp = baselined_pair()?;
+    let root = temp.path();
+    fs::write(root.join("src/b.rs"), "pub fn broken( {\n")?;
+    fs::write(
+        root.join("change.diff"),
+        "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -0,0 +1 @@\n+pub fn broken( {\n",
+    )?;
+    for command in ["first-pr", "pr"] {
+        let output = run_success_in_dir(
+            [
+                OsString::from(command),
+                "--root".into(),
+                root.into(),
+                "--diff".into(),
+                "change.diff".into(),
+                "--out-dir".into(),
+                command.into(),
+            ],
+            root,
+        )?;
+        let text = stdout_text(&output)?;
+        assert!(text.contains("parse errors"), "{command}");
+        assert!(text.contains("scan status: partial"), "{command}");
+        assert!(!text.contains("Retry without cap"), "{command}");
+    }
+    Ok(())
+}

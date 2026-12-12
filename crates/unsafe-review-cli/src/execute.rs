@@ -593,17 +593,14 @@ fn run_check_with_diff(
         &format!("{:?}", options.format),
         options.short,
     );
-    let outcome = crate::latency::LatencyOutcome {
-        policy: if policy_result.is_ok() {
+    let outcome = crate::latency::LatencyOutcome::from_output(
+        &output,
+        if policy_result.is_ok() {
             crate::latency::PolicyOutcome::Pass
         } else {
             crate::latency::PolicyOutcome::Fail
         },
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
+    );
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: options.latency_out.as_deref(),
         command: frame.command_name,
@@ -886,13 +883,10 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
     clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
     let options_digest =
         crate::latency::digest_check_options("advisory", check.max_cards, "bundle", false);
-    let outcome = crate::latency::LatencyOutcome {
-        policy: crate::latency::PolicyOutcome::NotEvaluated,
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
+    let outcome = crate::latency::LatencyOutcome::from_output(
+        &output,
+        crate::latency::PolicyOutcome::NotEvaluated,
+    );
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: latency_out.as_deref(),
         command: "first-pr",
@@ -2598,7 +2592,7 @@ fn print_check_help() {
         "- --policy <name>  advisory (default, exit 0) or no-new-debt (exit 1 for new/worsened gaps)"
     );
     println!("- --out <file>     write rendered output to a file instead of stdout");
-    println!("- --max-cards <N>  stop collecting after N cards");
+    println!("- --max-cards <N>  select at most N cards after scanning");
     println!(
         "- --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)"
     );
@@ -2642,7 +2636,7 @@ fn print_first_pr_help() {
     );
     println!("- --diff <file|-> read diff from a file or stdin instead of --base");
     println!("- --out-dir <dir> directory for all artifacts (default: target/unsafe-review)");
-    println!("- --max-cards <N> stop collecting after N cards");
+    println!("- --max-cards <N> select at most N cards after scanning");
     println!(
         "- --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)"
     );
@@ -2952,7 +2946,7 @@ fn print_policy_help() {
     println!("- --diff <file>   read diff from a file");
     println!("- --format <name> json (default) or markdown");
     println!("- --out <file>    write rendered output to a file instead of stdout");
-    println!("- --max-cards <N> stop collecting after N cards");
+    println!("- --max-cards <N> select at most N cards after scanning");
     println!();
     println!("Examples:");
     println!("  unsafe-review policy report --base origin/main");

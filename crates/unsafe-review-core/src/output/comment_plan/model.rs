@@ -32,6 +32,8 @@ pub(super) struct CommentPlan {
     pub(super) mode: &'static str,
     pub(super) policy: &'static str,
     pub(super) summary: CommentPlanSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scan_notice: Option<String>,
     pub(super) comments: Vec<PlannedComment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) not_selected: Vec<NotSelectedCard>,
@@ -133,6 +135,7 @@ impl From<&AnalyzeOutput> for CommentPlan {
                 reason: REVIEW_BUDGET_REASON.message,
                 reason_code: REVIEW_BUDGET_REASON.code,
             },
+            scan_notice: output.summary.scan_notice(),
             comments,
             not_selected,
             no_changed_gaps,

@@ -105,17 +105,14 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
     let policy_result = enforce_policy(&output);
     clock.tick(crate::latency::PHASE_POLICY_EVAL);
-    let outcome = crate::latency::LatencyOutcome {
-        policy: if policy_result.is_ok() {
+    let outcome = crate::latency::LatencyOutcome::from_output(
+        &output,
+        if policy_result.is_ok() {
             crate::latency::PolicyOutcome::Pass
         } else {
             crate::latency::PolicyOutcome::Fail
         },
-        scan_capped: output.summary.scan_capped,
-        card_cap: output.summary.card_cap,
-        unresolved_diff_files: output.unresolved_diff_files.len(),
-        rejected_diff_files: output.rejected_diff_files.len(),
-    };
+    );
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: check.latency_out.as_deref(),
         command: "repo",

@@ -34,6 +34,7 @@ pub(crate) fn render(output: &AnalyzeOutput) -> String {
         "{} changed/repo unsafe seam card(s) found.\n\n",
         output.summary.cards
     ));
+    render_scan_notice(&mut out, output);
     out.push_str("## Recommended next action\n\n");
     if let Some(card) = output.cards.first() {
         out.push_str(&card.next_action.summary);
@@ -76,6 +77,12 @@ pub(crate) fn render(output: &AnalyzeOutput) -> String {
     out
 }
 
+fn render_scan_notice(out: &mut String, output: &AnalyzeOutput) {
+    if let Some(notice) = output.summary.scan_notice() {
+        out.push_str(&format!("> {notice}\n\n"));
+    }
+}
+
 fn render_repo_posture(output: &AnalyzeOutput) -> String {
     let mut out = String::new();
     out.push_str("# unsafe-review repo posture\n\n");
@@ -94,6 +101,7 @@ fn render_repo_posture(output: &AnalyzeOutput) -> String {
         output.summary.miri_unsupported,
         output.summary.static_unknown
     ));
+    render_scan_notice(&mut out, output);
     if output.summary.open_actionable_gaps == 0 {
         render_no_changed_gaps(&mut out);
     }

@@ -16,6 +16,7 @@
 //! site-execution, or performance guarantee.
 
 use std::time::Instant;
+use unsafe_review_core::{AnalyzeOutput, ScanLimitations};
 
 /// Phase names emitted in fixed order by the review commands. New phases
 /// append at the end; existing names are never renamed so baseline receipts
@@ -96,6 +97,7 @@ impl PolicyOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LatencyOutcome {
     pub policy: PolicyOutcome,
+    pub scan_limitations: ScanLimitations,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded. Every count in the receipt is
     /// understated while this is true.
@@ -105,6 +107,19 @@ pub(crate) struct LatencyOutcome {
     /// means the run reviewed less than the diff names.
     pub unresolved_diff_files: usize,
     pub rejected_diff_files: usize,
+}
+
+impl LatencyOutcome {
+    pub(crate) fn from_output(output: &AnalyzeOutput, policy: PolicyOutcome) -> Self {
+        Self {
+            policy,
+            scan_capped: output.summary.scan_capped,
+            card_cap: output.summary.card_cap,
+            scan_limitations: output.summary.scan_limitations,
+            unresolved_diff_files: output.unresolved_diff_files.len(),
+            rejected_diff_files: output.rejected_diff_files.len(),
+        }
+    }
 }
 
 /// Machine-readable latency receipt for one completed review command.
@@ -138,7 +153,7 @@ pub(crate) struct LatencyReceipt<'a> {
 
 impl LatencyReceipt<'_> {
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut receipt = serde_json::json!({
             "schema_version": LATENCY_RECEIPT_SCHEMA_VERSION,
             "tool": "unsafe-review",
             "tool_version": self.tool_version,
@@ -165,7 +180,12 @@ impl LatencyReceipt<'_> {
             "total_ms": self.phases.iter().map(|phase| phase.elapsed_ms).sum::<u64>(),
             "cards": self.cards,
             "output_bytes_total": self.output_bytes_total,
-        })
+        });
+        if !self.outcome.scan_limitations.is_empty() {
+            receipt["outcome"]["scan_limitations"] =
+                serde_json::json!(self.outcome.scan_limitations);
+        }
+        receipt
     }
 }
 
@@ -417,6 +437,7 @@ mod tests {
     fn test_outcome() -> LatencyOutcome {
         LatencyOutcome {
             policy: PolicyOutcome::Pass,
+            scan_limitations: ScanLimitations::default(),
             scan_capped: false,
             card_cap: None,
             unresolved_diff_files: 0,

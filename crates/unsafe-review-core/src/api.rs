@@ -94,16 +94,14 @@ impl RepoScanPhase {
     }
 }
 
-/// Why a repo scan stopped short of scanning every discovered file.
-///
-/// A `Complete` scan has `stop_reason: None` (or equivalently `"none"`
-/// in the JSON sidecar).  Every other variant indicates a bounded-but-partial
-/// run; `completed` stays `false` for all partial variants.
+/// Why a report is partial. A card limit can truncate the inventory even
+/// after all selected files have been scanned. File selection and parse
+/// recovery are reported separately in the summary's scan limitations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepoStopReason {
     /// Scan ran to completion — every in-scope file was read.
     None,
-    /// `--max-cards N` was reached; scanning stopped after `N` cards were emitted.
+    /// `--max-cards N` limited the selection to `N` cards after scanning.
     MaxCards,
     /// `--timeout-seconds N` elapsed while the scan was in progress.
     Timeout,

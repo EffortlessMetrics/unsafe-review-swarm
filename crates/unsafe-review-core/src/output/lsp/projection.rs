@@ -512,13 +512,17 @@ fn status_for(output: &AnalyzeOutput) -> LspStatus {
     } else {
         "informational"
     };
-    let message = match state {
+    let mut message = match state {
         "quiet" => "No unsafe-review cards for this scope".to_string(),
         _ => format!(
             "{} unsafe-review card(s), {} open actionable gap(s)",
             output.summary.cards, output.summary.open_actionable_gaps
         ),
     };
+    if let Some(notice) = output.summary.scan_notice() {
+        message.push_str(". ");
+        message.push_str(&notice);
+    }
     LspStatus {
         state,
         cards: output.summary.cards,
