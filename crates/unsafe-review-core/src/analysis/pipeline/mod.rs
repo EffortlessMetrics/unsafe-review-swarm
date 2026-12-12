@@ -2,12 +2,14 @@ mod action_summary;
 mod card_builder;
 mod card_identity;
 mod input_loading;
+mod observer;
 mod summary;
 
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
 use self::input_loading::{load_diff_index, package_name};
+use self::observer::Observer;
 use self::summary::summarize;
 use super::{receipts, scanner};
 use crate::api::{
@@ -23,18 +25,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-type RepoEventFn<'a> = &'a mut dyn FnMut(&RepoScanEvent) -> Result<(), String>;
-
 pub(crate) fn analyze(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery(
     input: AnalyzeInput,
     discovery: DiscoveryOptions,
 ) -> Result<AnalyzeOutput, String> {
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery_and_progress<F>(
@@ -45,8 +45,7 @@ pub(crate) fn analyze_with_discovery_and_progress<F>(
 where
     F: FnMut(&RepoScanStatus) -> Result<(), String>,
 {
-    let mut events = |event: &RepoScanEvent| progress(&event.status);
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Progress(&mut progress))
 }
 
 pub(crate) fn analyze_with_discovery_and_repo_events<F>(
@@ -57,12 +56,12 @@ pub(crate) fn analyze_with_discovery_and_repo_events<F>(
 where
     F: FnMut(&RepoScanEvent) -> Result<(), String>,
 {
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Events(&mut events))
 }
 
 pub(crate) fn analyze_without_receipts(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, false, discovery, None)
+    analyze_with_receipts(input, false, discovery, Observer::Silent)
 }
 
 fn default_discovery_for(input: &AnalyzeInput) -> DiscoveryOptions {
@@ -90,43 +89,37 @@ fn analyze_with_receipts(
     input: AnalyzeInput,
     import_receipts: bool,
     discovery: DiscoveryOptions,
-    mut events: Option<RepoEventFn<'_>>,
+    mut observer: Observer<'_>,
 ) -> Result<AnalyzeOutput, String> {
     let started = Instant::now();
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
     let diff_index = load_diff_index(&input.diff)?;
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
-    emit_repo_status(
-        &mut events,
-        repo_status(
-            RepoScanPhase::Discovering,
-            &started,
-            0,
-            0,
-            0,
-            None,
-            false,
-            None,
-        ),
-    )?;
+    observer.status(repo_status(
+        RepoScanPhase::Discovering,
+        &started,
+        0,
+        0,
+        0,
+        None,
+        false,
+        None,
+    ))?;
     let mut discovered_files = 0usize;
     let all_rust_files = {
         let mut discovery_progress = |count: usize, path: &Path| {
             discovered_files = count;
-            emit_repo_status(
-                &mut events,
-                repo_status(
-                    RepoScanPhase::Discovering,
-                    &started,
-                    discovered_files,
-                    0,
-                    0,
-                    Some(path.to_path_buf()),
-                    false,
-                    None,
-                ),
-            )
+            observer.status(repo_status(
+                RepoScanPhase::Discovering,
+                &started,
+                discovered_files,
+                0,
+                0,
+                Some(path.to_path_buf()),
+                false,
+                None,
+            ))
         };
         workspace::discover_rust_files_with_progress(
             &input.root,
@@ -188,6 +181,7 @@ fn analyze_with_receipts(
     };
 
     let mut cards = Vec::new();
+    let reach_sources = super::evidence::ReachSources::new(&input.root);
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
     let mut files_scanned = 0usize;
@@ -204,33 +198,27 @@ fn analyze_with_receipts(
     } else {
         Vec::new()
     };
-    emit_repo_status(
-        &mut events,
-        repo_status(
+    observer.status(repo_status(
+        RepoScanPhase::Scanning,
+        &started,
+        discovered_files,
+        files_scanned,
+        cards.len(),
+        None,
+        false,
+        None,
+    ))?;
+    for rel in &candidate_files {
+        observer.status(repo_status(
             RepoScanPhase::Scanning,
             &started,
             discovered_files,
             files_scanned,
             cards.len(),
-            None,
+            Some(rel.clone()),
             false,
             None,
-        ),
-    )?;
-    for rel in &candidate_files {
-        emit_repo_status(
-            &mut events,
-            repo_status(
-                RepoScanPhase::Scanning,
-                &started,
-                discovered_files,
-                files_scanned,
-                cards.len(),
-                Some(rel.clone()),
-                false,
-                None,
-            ),
-        )?;
+        ))?;
         let file_result = scanner::scan_file(&input.root, rel, Some(&diff_index), repo_mode)?;
         if collect_timings {
             file_timings.push(PerFileScanStats {
@@ -243,7 +231,7 @@ fn analyze_with_receipts(
         }
         files_scanned += 1;
         let mut build_ctx = card_builder::CardBuildContext {
-            root: &input.root,
+            reach_sources: &reach_sources,
             package: &package,
             receipt_index: &receipt_index,
             policy_state: &policy_state,
@@ -253,8 +241,7 @@ fn analyze_with_receipts(
         for scanned_site in file_result.sites {
             cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
         }
-        emit_repo_event(
-            &mut events,
+        observer.emit(
             repo_status(
                 RepoScanPhase::Scanning,
                 &started,
@@ -265,19 +252,21 @@ fn analyze_with_receipts(
                 false,
                 None,
             ),
-            Some(partial_analyze_output(
-                &input,
-                all_rust_files.len(),
-                changed_files,
-                changed_rust_files,
-                changed_non_rust_files,
-                &cards,
-                policy_state.baseline_ids(),
-                &policy_state,
-                &candidate_files,
-                &unresolved_diff_files_set,
-                &rejected_diff_files_set,
-            )),
+            || {
+                Some(partial_analyze_output(
+                    &input,
+                    all_rust_files.len(),
+                    changed_files,
+                    changed_rust_files,
+                    changed_non_rust_files,
+                    &cards,
+                    policy_state.baseline_ids(),
+                    &policy_state,
+                    &candidate_files,
+                    &unresolved_diff_files_set,
+                    &rejected_diff_files_set,
+                ))
+            },
         )?;
         last_scanned_path = Some(rel.clone());
     }
@@ -369,7 +358,7 @@ fn analyze_with_receipts(
             final_file_timings,
         )
     };
-    emit_repo_event(&mut events, final_status, Some(output.clone()))?;
+    observer.emit(final_status, || Some(output.clone()))?;
     Ok(output)
 }
 
@@ -581,27 +570,6 @@ fn partial_analyze_output(
         rejected_diff_files: rejected_diff_files.clone(),
         coverage_snapshot: policy_state.coverage_snapshot.clone(),
     }
-}
-
-fn emit_repo_status(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-) -> Result<(), String> {
-    emit_repo_event(events, status, None)
-}
-
-fn emit_repo_event(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-    partial_output: Option<AnalyzeOutput>,
-) -> Result<(), String> {
-    if let Some(events) = events.as_deref_mut() {
-        events(&RepoScanEvent {
-            status,
-            partial_output,
-        })?;
-    }
-    Ok(())
 }
 
 #[allow(

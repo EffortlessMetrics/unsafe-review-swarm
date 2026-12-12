@@ -1,7 +1,9 @@
+mod sources;
+
 use crate::analysis::scanner::text_detection::{LineCommentState, split_code_and_comment};
 use crate::domain::{ReachEvidence, RelatedTest};
-use std::fs;
-use std::path::{Path, PathBuf};
+pub(crate) use sources::ReachSources;
+use std::path::Path;
 
 /// Returns true when `line` contains the owner in a **call or use shape**.
 ///
@@ -20,42 +22,14 @@ use std::path::{Path, PathBuf};
 /// does NOT count, because the owner appears only as the function's own name,
 /// not as a call site.
 fn line_has_owner_call_shape(line: &str, owner: &str) -> bool {
-    if owner.is_empty() {
-        return false;
-    }
-    let owner_bytes = owner.as_bytes();
-    let line_bytes = line.as_bytes();
-    let owner_len = owner_bytes.len();
-    let mut start = 0usize;
-    while start + owner_len <= line_bytes.len() {
-        let Some(pos) = line[start..].find(owner) else {
-            break;
-        };
-        let abs = start + pos;
-        if is_ident_boundary(line_bytes, abs, owner_len) {
-            // Check what immediately follows the owner identifier (skip whitespace).
-            let after_pos = abs + owner_len;
-            // Find the first non-whitespace byte at or after after_pos.
-            let next_non_ws = line_bytes[after_pos..]
-                .iter()
-                .position(|&b| b != b' ' && b != b'\t')
-                .map(|p| after_pos + p);
-            let call_suffix = next_non_ws.map(|p| line_bytes[p]);
-            // `(` — free/tuple/qualified call, `!` — macro, `{` — struct literal.
-            if matches!(call_suffix, Some(b'(' | b'!' | b'{')) {
-                // Self-reach exclusion: `fn owner(` / `fn owner {` is a function
-                // definition, not a call site.  The keyword `fn` must not appear
-                // immediately before the owner (with only whitespace between).
-                if is_fn_definition(line_bytes, abs) {
-                    start = abs + 1;
-                    continue;
-                }
-                return true;
-            }
-        }
-        start = abs + 1;
-    }
-    false
+    let bytes = line.as_bytes();
+    owner_positions(line, owner).any(|pos| {
+        let suffix = &line[pos + owner.len()..];
+        suffix
+            .trim_start_matches([' ', '\t'])
+            .starts_with(['(', '!', '{'])
+            && !is_fn_definition(bytes, pos)
+    })
 }
 
 /// Returns true when `owner` at byte position `abs` in `line_bytes` is
@@ -85,25 +59,14 @@ fn is_fn_definition(line_bytes: &[u8], abs: usize) -> bool {
 /// occurrence is bounded on both sides by a non-identifier character (or the
 /// start/end of the text).  Used as a cheap prefilter before the per-line check.
 fn text_contains_owner_as_ident(text: &str, owner: &str) -> bool {
-    let owner_bytes = owner.as_bytes();
-    let text_bytes = text.as_bytes();
-    let owner_len = owner_bytes.len();
-    if owner_len == 0 {
-        return false;
-    }
-    let mut start = 0usize;
-    while start + owner_len <= text_bytes.len() {
-        if let Some(pos) = text[start..].find(owner) {
-            let abs = start + pos;
-            if is_ident_boundary(text_bytes, abs, owner_len) {
-                return true;
-            }
-            start = abs + 1;
-        } else {
-            break;
-        }
-    }
-    false
+    owner_positions(text, owner).next().is_some()
+}
+
+// Advancing a byte after a rejected match can split a UTF-8 code point.
+fn owner_positions<'a>(text: &'a str, owner: &'a str) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(owner).filter_map(move |(pos, _)| {
+        (!owner.is_empty() && is_ident_boundary(text.as_bytes(), pos, owner.len())).then_some(pos)
+    })
 }
 
 /// Returns true when the slice `bytes[pos..pos+len]` is surrounded by
@@ -251,90 +214,92 @@ fn test_fn_name(code: &str) -> Option<String> {
     parse_test_name(code[after_attr + 1..].trim_start())
 }
 
+#[cfg(test)]
 pub(crate) fn reach_evidence(
     root: &Path,
     owner: Option<&String>,
 ) -> (ReachEvidence, Vec<RelatedTest>) {
-    let Some(owner) = owner else {
-        return (
-            ReachEvidence {
-                state: "unknown".to_string(),
-                summary: "No owner function could be inferred".to_string(),
-            },
-            Vec::new(),
-        );
-    };
-    let mut tests = Vec::new();
-    let test_files = collect_test_files(root).unwrap_or_default();
-    for rel in test_files {
-        let abs = root.join(&rel);
-        let Ok(text) = fs::read_to_string(&abs) else {
-            continue;
-        };
-        // Cheap whole-file prefilter: skip files that do not mention owner at all.
-        if !text_contains_owner_as_ident(&text, owner) {
-            continue;
-        }
+    ReachSources::new(root).lookup(owner.map(String::as_str))
+}
 
-        let found = if is_pure_test_file(&rel) {
-            // Pure test file (lives under a `tests/` directory): the entire file
-            // is test code.  Any owner mention anywhere counts as test reach.
-            // Preserve the existing per-line scan so we can capture a test name.
-            // Lines are masked first so comment/string call shapes cannot supply
-            // evidence and `#[test]` text in prose cannot fabricate a name.
-            let mut mask_state = LineCommentState::default();
-            let mut last_test: Option<(String, usize)> = None;
-            let mut result = None;
-            for (idx, line) in text.lines().enumerate() {
-                let line_no = idx + 1;
-                let code = split_code_and_comment(line, &mut mask_state).0;
-                if let Some(name) = test_fn_name(&code) {
-                    last_test = Some((name, line_no));
-                }
-                if line_has_owner_call_shape(&code, owner) {
-                    let (name, ln) = last_test
-                        .clone()
-                        .unwrap_or_else(|| (format!("calls {owner}"), line_no));
-                    result = Some((name, ln));
-                    break;
-                }
+impl ReachSources<'_> {
+    pub(crate) fn lookup(&self, owner: Option<&str>) -> (ReachEvidence, Vec<RelatedTest>) {
+        let Some(owner) = owner else {
+            return (
+                ReachEvidence {
+                    state: "unknown".to_string(),
+                    summary: "No owner function could be inferred".to_string(),
+                },
+                Vec::new(),
+            );
+        };
+        let mut tests = Vec::new();
+        for (rel, text) in self.iter() {
+            // Cheap whole-file prefilter: skip files that do not mention owner at all.
+            if !text_contains_owner_as_ident(&text, owner) {
+                continue;
             }
-            result
-        } else {
-            // Mixed file (src/ file with an inline `#[cfg(test)] mod tests` block):
-            // only credit the mention if it is inside a test-gated scope.
-            reach_in_mixed_file(&text, owner)
-        };
 
-        if let Some((name, line_no)) = found {
-            tests.push(RelatedTest {
-                name,
-                file: rel.to_string_lossy().replace('\\', "/"),
-                line: line_no,
-            });
+            let found = if is_pure_test_file(rel) {
+                // Pure test file (lives under a `tests/` directory): the entire file
+                // is test code.  Any owner mention anywhere counts as test reach.
+                // Preserve the existing per-line scan so we can capture a test name.
+                // Lines are masked first so comment/string call shapes cannot supply
+                // evidence and `#[test]` text in prose cannot fabricate a name.
+                let mut mask_state = LineCommentState::default();
+                let mut last_test: Option<(String, usize)> = None;
+                let mut result = None;
+                for (idx, line) in text.lines().enumerate() {
+                    let line_no = idx + 1;
+                    let code = split_code_and_comment(line, &mut mask_state).0;
+                    if let Some(name) = test_fn_name(&code) {
+                        last_test = Some((name, line_no));
+                    }
+                    if line_has_owner_call_shape(&code, owner) {
+                        let (name, ln) = last_test
+                            .clone()
+                            .unwrap_or_else(|| (format!("calls {owner}"), line_no));
+                        result = Some((name, ln));
+                        break;
+                    }
+                }
+                result
+            } else {
+                // Mixed file (src/ file with an inline `#[cfg(test)] mod tests` block):
+                // only credit the mention if it is inside a test-gated scope.
+                reach_in_mixed_file(&text, owner)
+            };
+
+            if let Some((name, line_no)) = found {
+                tests.push(RelatedTest {
+                    name,
+                    file: rel.to_string_lossy().replace('\\', "/"),
+                    line: line_no,
+                });
+            }
         }
-    }
-    if tests.is_empty() {
-        (
-            ReachEvidence {
-                state: "unreached".to_string(),
-                summary: format!("No static test mention of owner `{owner}` was found"),
-            },
-            tests,
-        )
-    } else {
-        let summary = if tests.len() == 1 {
-            format!("1 related test file mentions owner `{owner}`")
+        if tests.is_empty() {
+            (
+                ReachEvidence {
+                    state: "unreached".to_string(),
+                    summary: format!("No static test mention of owner `{owner}` was found"),
+                },
+                tests,
+            )
         } else {
-            format!("{} related test files mention owner `{owner}`", tests.len())
-        };
-        (
-            ReachEvidence {
-                state: "owner_reached".to_string(),
-                summary,
-            },
-            tests,
-        )
+            let summary = if tests.len() == 1 {
+                format!("1 related test file mentions owner `{owner}`")
+            } else {
+                format!("{} related test files mention owner `{owner}`", tests.len())
+            };
+            (
+                ReachEvidence {
+                    state: "owner_reached".to_string(),
+                    summary,
+                },
+                tests,
+            )
+        }
     }
 }
 
@@ -356,49 +321,21 @@ fn parse_test_name(line: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn collect_test_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    visit(root, root, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
-fn visit(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|err| format!("read {} failed: {err}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("read_dir entry failed: {err}"))?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
-            if matches!(
-                name.as_str(),
-                ".git" | "target" | ".unsafe-review" | ".rails" | "node_modules"
-            ) {
-                continue;
-            }
-            visit(root, &path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-            let rel_text = rel.to_string_lossy();
-            if rel_text.contains("tests")
-                || rel_text.contains("test")
-                || fs::read_to_string(&path).is_ok_and(|text| text.contains("#[test]"))
-            {
-                out.push(rel);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{fs, path::PathBuf};
 
     fn mixed_case(body: &str) -> String {
         format!("#[cfg(test)]\nmod tests {{\n{body}\n}}\n")
+    }
+
+    #[test]
+    fn unicode_matches_resume_on_a_character_boundary() {
+        assert!(!text_contains_owner_as_ident("runλ loadλ", "λ"));
+        assert!(!line_has_owner_call_shape("fn λ() {}", "λ"));
+        assert!(line_has_owner_call_shape("fn λ() { λ() }", "λ"));
     }
 
     #[test]
@@ -538,7 +475,10 @@ mod tests {
         );
     }
 
-    fn write_temp_source(prefix: &str, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+    pub(super) fn write_temp_source(
+        prefix: &str,
+        files: &[(&str, &str)],
+    ) -> Result<PathBuf, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| format!("system clock before UNIX_EPOCH: {err}"))?
