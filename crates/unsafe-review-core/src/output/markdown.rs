@@ -545,6 +545,9 @@ fn render_pr_summary_build_this_first_lead(out: &mut String, card: Option<&Revie
     ));
 }
 
+/// Maximum words in the completed GitHub job summary, including CLI handoffs.
+pub const GITHUB_SUMMARY_WORD_LIMIT: usize = 750;
+
 /// Bounded summary fragment suitable for `GITHUB_STEP_SUMMARY`.
 ///
 /// Renders the same scope/cards/policy bullets and top-card section as
@@ -556,11 +559,25 @@ fn render_pr_summary_build_this_first_lead(out: &mut String, card: Option<&Revie
 /// The top-card selection uses the same `confirmation_ranked_cards` ordering as
 /// `render_pr_summary` so both surfaces always name the same headline card.
 pub(crate) fn render_github_summary(output: &AnalyzeOutput) -> String {
+    let summary = github_summary(output, false);
+    if summary.split_whitespace().count() > GITHUB_SUMMARY_WORD_LIMIT {
+        return render_compact_github_summary(output);
+    }
+    summary
+}
+
+/// Leave room for handoffs by referring to the same card in `pr-summary.md`
+/// instead of repeating its operation and reproduction steps.
+pub fn render_compact_github_summary(output: &AnalyzeOutput) -> String {
+    github_summary(output, true)
+}
+
+fn github_summary(output: &AnalyzeOutput, compact: bool) -> String {
     let ranked = confirmation_ranked_cards(output);
     let mut out = String::new();
     out.push_str("## unsafe-review advisory summary\n\n");
-    render_pr_summary_header_bullets(&mut out, output);
-    render_pr_summary_top_card(&mut out, ranked.first().copied());
+    render_pr_summary_header_bullets(&mut out, output, compact);
+    render_pr_summary_top_card(&mut out, ranked.first().copied(), compact);
     render_github_summary_open_next(&mut out);
     out.push_str("---\n\n");
     out.push_str(
@@ -593,7 +610,7 @@ fn render_github_summary_open_next(out: &mut String) {
     );
 }
 
-fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
+fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput, compact: bool) {
     out.push_str(&format!(
         "- Scope: `{}`\n",
         match output.scope {
@@ -601,7 +618,7 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
             crate::api::Scope::Repo => "repo",
         }
     ));
-    render_diff_scope_bullet(out, output);
+    render_diff_scope_bullet(out, output, compact);
     out.push_str(&format!("- Review cards: {}\n", output.summary.cards));
     out.push_str(&format!(
         "- Open actionable gaps: {}\n",
@@ -626,7 +643,10 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
         ));
     }
     out.push_str(&format!("- Policy mode: `{}`\n\n", output.policy.as_str()));
-    if !output.cards.is_empty() {
+    if compact {
+        // Manual candidates can supply commands even without any ReviewCards.
+        out.push_str("Run commands without `--root` from the reviewed repository root. Rerun standalone commands with `--format pr-summary` for details.\n\n");
+    } else if !output.cards.is_empty() {
         // Saved summaries travel between checkouts. Keep machine-specific paths
         // out of the commands, but make the working directory explicit.
         out.push_str(
@@ -635,7 +655,7 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
     }
 }
 
-fn render_diff_scope_bullet(out: &mut String, output: &AnalyzeOutput) {
+fn render_diff_scope_bullet(out: &mut String, output: &AnalyzeOutput, compact: bool) {
     if output.summary.changed_files == 0 {
         return;
     }
@@ -650,25 +670,30 @@ fn render_diff_scope_bullet(out: &mut String, output: &AnalyzeOutput) {
     // Changed files the run could not resolve under the analysis root were
     // not scanned at all. Name them adjacent to the scope counts so a quiet
     // review is never mistaken for a fully-scoped one.
-    if !output.unresolved_diff_files.is_empty() {
-        let names = output
-            .unresolved_diff_files
+    let files = |paths: &BTreeSet<std::path::PathBuf>| {
+        if compact && paths.len() > 3 {
+            return format!("{} (paths in `pr-summary.md`)", paths.len());
+        }
+        let names = paths
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
+        if compact && names.split_whitespace().count() > 24 {
+            format!("{} (paths in `pr-summary.md`)", paths.len())
+        } else {
+            names
+        }
+    };
+    if !output.unresolved_diff_files.is_empty() {
+        let names = files(&output.unresolved_diff_files);
         out.push_str(&format!(
             "- Unresolved changed files (not scanned; check `--root`): {}\n",
             names
         ));
     }
     if !output.rejected_diff_files.is_empty() {
-        let names = output
-            .rejected_diff_files
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = files(&output.rejected_diff_files);
         out.push_str(&format!(
             "- Refused changed files (never resolved by design): {}\n",
             names
@@ -682,7 +707,7 @@ fn file_word(count: usize) -> &'static str {
 
 fn render_pr_summary_header(out: &mut String, output: &AnalyzeOutput) {
     out.push_str("# unsafe-review PR summary\n\n");
-    render_pr_summary_header_bullets(out, output);
+    render_pr_summary_header_bullets(out, output, false);
 }
 
 /// Capped related-test exemplars behind a reach count, so a reviewer can judge
@@ -805,34 +830,58 @@ fn render_pr_summary_reviewer_cockpit(out: &mut String, top_card: Option<&Review
     }
 }
 
-fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>) {
+/// A long expression or file path can exhaust the GitHub budget by itself.
+/// Show both ends and mark the omitted middle. Preserve short paths verbatim.
+pub fn github_summary_preview(value: &str, field: &str) -> String {
+    let words = value.split_whitespace().collect::<Vec<_>>();
+    if words.len() <= 64 {
+        return value.to_owned();
+    }
+    format!(
+        "{} … [full {field} in pr-summary.md] … {}",
+        words[..24].join(" "),
+        words[words.len() - 24..].join(" ")
+    )
+}
+
+fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>, compact: bool) {
     out.push_str("## Top card\n\n");
     if let Some(card) = top_card {
         out.push_str(&format!("- ID: `{}`\n", card.id));
         out.push_str(&format!("- Class: `{}`\n", card.class.as_str()));
-        out.push_str(&format!(
-            "- Location: {}:{}\n",
-            path_display(&card.site.location.file),
-            card.site.location.line
-        ));
-        out.push_str(&format!(
-            "- Operation: `{}`\n",
-            one_line(&card.operation.expression)
-        ));
+        let mut path = path_display(&card.site.location.file);
+        let mut operation = one_line(&card.operation.expression);
+        if compact {
+            path = github_summary_preview(&path, "path");
+            operation = github_summary_preview(&operation, "operation");
+        }
+        out.push_str(&format!("- Location: {path}:{}\n", card.site.location.line));
+        out.push_str(&format!("- Operation: `{operation}`\n"));
         out.push_str(&format!(
             "- Operation family: `{}`\n",
             card.operation.family.as_str()
         ));
         out.push_str(&format!("- Proof path: `{}`\n", card.proof_path.as_str()));
-        out.push_str(&format!(
-            "- Hypothesis to confirm: {}\n",
-            top_card_hypothesis(card)
-        ));
-        out.push_str(&format!(
-            "- Build/run this first: {}\n",
-            top_card_build_this_first(card)
-        ));
-        render_minimal_repro_cue(out, card, "- Minimal repro cue:", "  ");
+        if compact {
+            out.push_str(&format!(
+                "- Hypothesis to confirm: static `{}` ReviewCard. Confirm with external evidence before claiming observed runtime behavior.\n",
+                card.class.as_str()
+            ));
+            out.push_str(&format!(
+                "- Minimal repro cue: See `pr-summary.md` for build steps and limitations for `{}`.\n",
+                card.id
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Hypothesis to confirm: {}\n",
+                top_card_hypothesis(card)
+            ));
+            out.push_str(&format!(
+                "- Build/run this first: {}\n",
+                top_card_build_this_first(card)
+            ));
+            render_minimal_repro_cue(out, card, "- Minimal repro cue:", "  ");
+        }
         out.push_str(&format!("- Missing evidence: {}\n", missing_summary(card)));
         if let Some(route) = card.routes.first() {
             out.push_str(&format!(
@@ -1459,6 +1508,70 @@ mod tests {
         assert!(rendered.contains("no witness was run"));
         assert!(rendered.contains("not UB-free status"));
         assert!(!rendered.contains("All clear"));
+        Ok(())
+    }
+
+    #[test]
+    fn github_summary_bounds_long_operations_and_unscanned_file_lists() -> Result<(), String> {
+        let mut output = fixture_output("raw_pointer_alignment")?;
+        let expression = format!(
+            "unsafe {{ ptr.{}read() }}",
+            "wrapping_add(0 + 0).".repeat(500)
+        );
+        output
+            .cards
+            .first_mut()
+            .ok_or("expected a card")?
+            .operation
+            .expression = expression.clone();
+        let summary = render_github_summary(&output);
+        assert!(summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT);
+        assert!(summary.contains("- Operation: `unsafe { ptr.wrapping_add"));
+        assert!(summary.contains("[full operation in pr-summary.md]"));
+        assert!(summary.contains("read() }`"));
+        assert!(render_pr_summary(&output).contains(&expression));
+
+        let mut output = fixture_output("raw_pointer_alignment")?;
+        output.unresolved_diff_files = (0..900)
+            .map(|i| PathBuf::from(format!("file-{i}.rs")))
+            .collect();
+        output
+            .rejected_diff_files
+            .insert(PathBuf::from("../outside.rs"));
+        let summary = render_github_summary(&output);
+        assert!(summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT);
+        assert!(summary.contains("not scanned; check `--root`): 900 (paths in `pr-summary.md`)"));
+        assert!(summary.contains("never resolved by design): ../outside.rs"));
+        assert!(summary.contains("Rerun standalone commands with `--format pr-summary`"));
+        let full = render_pr_summary(&output);
+        assert!(full.contains("file-899.rs") && full.contains("../outside.rs"));
+        Ok(())
+    }
+
+    #[test]
+    fn github_summary_keeps_the_filename_and_line_for_long_paths() -> Result<(), String> {
+        let mut output = fixture_output("raw_pointer_alignment")?;
+        let path = format!("src/{}lib.rs", "directory with spaces/".repeat(300));
+        output
+            .cards
+            .first_mut()
+            .ok_or("expected a card")?
+            .site
+            .location
+            .file = path.clone().into();
+        let summary = render_github_summary(&output);
+        assert!(summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT);
+        let location = summary
+            .lines()
+            .find(|line| line.starts_with("- Location:"))
+            .ok_or("missing location")?;
+        assert!(location.contains("[full path in pr-summary.md]"));
+        assert!(location.ends_with("lib.rs:8"));
+        assert!(render_pr_summary(&output).contains(&path));
+        assert_eq!(
+            github_summary_preview("src/two  spaces.rs", "path"),
+            "src/two  spaces.rs"
+        );
         Ok(())
     }
 

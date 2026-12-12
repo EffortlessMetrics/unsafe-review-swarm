@@ -1944,12 +1944,8 @@ fn manual_candidate_receipts_audit_as_manual_advisory_targets() -> Result<(), Bo
     Ok(())
 }
 
-#[test]
-fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
-    let source_fixture = fixture_root("raw_pointer_alignment");
-    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
-    let fixture = temp.path().join("fixture");
-    copy_dir_all(&source_fixture, &fixture)?;
+fn prepare_first_pr_fixture(fixture: &Path) -> Result<(), Box<dyn Error>> {
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), fixture)?;
     let candidate_dir = fixture.join(".unsafe-review").join("candidates");
     fs::create_dir_all(&candidate_dir)?;
     fs::write(
@@ -1960,9 +1956,123 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         candidate_dir.join("R4R2-S002.json"),
         mysql_manual_candidate_json(),
     )?;
-    let out_dir = temp.path().join("unsafe-review");
+    Ok(())
+}
 
-    let output = run_success([
+#[test]
+fn first_pr_retains_the_recipe_and_manual_guidance_in_large_bundles() -> Result<(), Box<dyn Error>>
+{
+    for (name, seeded) in [
+        ("raw_pointer_alignment", false),
+        ("box_from_raw", true),
+        ("js_buffer_stale_span_stale_detached_check", true),
+    ] {
+        let temp = TempDir::new("unsafe-review-first-pr-large")?;
+        let root = temp.path().join("fixture");
+        copy_dir_all(&fixture_root(name), &root)?;
+        let candidates = root.join(".unsafe-review/candidates");
+        fs::create_dir_all(&candidates)?;
+        fs::write(
+            candidates.join("R4R2-S002.json"),
+            mysql_manual_candidate_json(),
+        )?;
+        if seeded {
+            fs::write(candidates.join("R4R2-S001.json"), manual_candidate_json())?;
+            write_textdecoder_stable_byte_seed_ledger(&root)?;
+        }
+        run_success_in_dir(
+            [
+                "first-pr",
+                "--root",
+                "fixture",
+                "--diff",
+                "fixture/change.diff",
+                "--out-dir",
+                "out",
+            ]
+            .map(os),
+            temp.path(),
+        )?;
+        let out = temp.path().join("out");
+        let compact = fs::read_to_string(out.join("github-summary.md"))?;
+        let full = fs::read_to_string(out.join("pr-summary.md"))?;
+        let words = compact.split_whitespace().count();
+        assert!(words <= 750, "{name}: {words} words");
+        let id = compact
+            .lines()
+            .find_map(|line| line.strip_prefix("- ID: "))
+            .ok_or("missing top card")?;
+        assert!(compact.contains(&format!(
+            "See `pr-summary.md` for build steps and limitations for {id}."
+        )));
+        assert!(compact.contains("- Confirmation step: "));
+        assert!(compact.contains("- First fix option: "));
+        assert!(compact.contains("manual-repair-queue.json"));
+        if seeded {
+            assert!(compact.contains("bun-stable-byte-textdecoder-sab"));
+        } else {
+            assert!(compact.contains("R4R2-S002"));
+        }
+        assert!(full.contains(&format!("- Top card: {id}")));
+        assert!(full.contains("- Build/run this first: "));
+        assert!(full.contains("Limitation: Minimal repro cue only"));
+    }
+    Ok(())
+}
+
+#[test]
+fn first_pr_links_oversized_manual_guidance_without_truncating_instructions()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-guidance")?;
+    let root = temp.path().join("fixture");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &root)?;
+    let candidates = root.join(".unsafe-review/candidates");
+    fs::create_dir_all(&candidates)?;
+    let mut candidate: serde_json::Value = serde_json::from_str(mysql_manual_candidate_json())?;
+    let option = format!(
+        "{}Stop before extending the contract.",
+        "Check the lifetime. ".repeat(300)
+    );
+    candidate["fix_options"][0] = serde_json::json!(option);
+    let path = candidates.join("R4R2-S002.json");
+    fs::write(&path, candidate.to_string())?;
+    let args = [
+        "first-pr",
+        "--root",
+        "fixture",
+        "--diff",
+        "fixture/change.diff",
+        "--out-dir",
+        "out",
+    ];
+    run_success_in_dir(args.map(os), temp.path())?;
+    let out = temp.path().join("out");
+    let summary = fs::read_to_string(out.join("github-summary.md"))?;
+    assert!(summary.split_whitespace().count() <= 750);
+    assert!(summary.contains("see `pr-summary.md` for guidance and scope limits for `R4R2-S002`"));
+    assert!(summary.contains("- Proof mode:") && summary.contains("- Guidance:"));
+    assert!(!summary.contains("Check the lifetime."));
+    assert!(fs::read_to_string(out.join("pr-summary.md"))?.contains(&option));
+
+    // Refuse to replace any part of an existing bundle if essential metadata
+    // cannot fit, even after moving the complete instructions to the full report.
+    candidate["stable_byte"]["source"] = serde_json::json!("source ".repeat(900).trim());
+    fs::write(&path, candidate.to_string())?;
+    let result = run_failure_in_dir(args.map(os), temp.path())?;
+    assert_failure_contains(&result, "github-summary.md still needs");
+    assert_eq!(summary, fs::read_to_string(out.join("github-summary.md"))?);
+    Ok(())
+}
+
+#[test]
+fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-long-root")?;
+    let fixture = temp
+        .path()
+        .join("a repository with many separate words in its name");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    run_success([
         os("first-pr"),
         os("--root"),
         fixture.as_os_str().to_os_string(),
@@ -1971,6 +2081,42 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         os("--out-dir"),
         out_dir.as_os_str().to_os_string(),
     ])?;
+    let compact = fs::read_to_string(out_dir.join("github-summary.md"))?;
+    assert!(compact.split_whitespace().count() <= 750);
+    assert!(compact.contains("commands without `--root` from the reviewed repository root"));
+    for args in [
+        ["context", "R4R2-S001", "--json"],
+        ["candidate", "witness-plan", "R4R2-S001"],
+    ] {
+        assert!(compact.contains(&format!("`unsafe-review {}`", args.join(" "))));
+        let output = run_success_in_dir(args.map(os), &fixture)?;
+        assert!(stdout_text(&output)?.contains("R4R2-S001"));
+    }
+    let full = fs::read_to_string(out_dir.join("pr-summary.md"))?;
+    assert!(full.contains("unsafe-review context --root "));
+    assert!(full.contains("unsafe-review candidate witness-plan --root "));
+    assert!(full.contains("a repository with many separate words in its name"));
+    Ok(())
+}
+
+#[test]
+fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
+    let fixture = temp.path().join("fixture");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    let output = run_success_in_dir(
+        [
+            os("first-pr"),
+            os("--root"),
+            os("fixture"),
+            os("--diff"),
+            os("fixture/change.diff"),
+            os("--out-dir"),
+            out_dir.as_os_str().to_os_string(),
+        ],
+        temp.path(),
+    )?;
     let stdout = stdout_text(&output)?;
 
     assert!(stdout.contains("unsafe-review first-pr"));
@@ -2769,6 +2915,7 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(github_summary.contains("enforce blocking policy"));
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
+    assert!(github_summary.split_whitespace().count() <= 750);
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
     // Manual commands include --root while card commands rely on the cwd.
     for report in [&summary, &github_summary] {

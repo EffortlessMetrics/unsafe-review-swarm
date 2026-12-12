@@ -40,6 +40,8 @@ pre-publish #2250); not in the published 0.5.0 crates.
   the pipe. An explicit `confirm` run stops if it cannot display the command
   before execution. Local builds refresh the recorded Git commit when a
   branch advances.
+- Long GitHub summaries link to the full reproduction steps for the same
+  card and keep manual handoff commands usable from the reviewed root.
 - Repository and diff scans reuse a bounded inventory of test source within
   each request and skip partial reports when only progress is needed.
   Linked files and directories no longer contribute static test evidence.
