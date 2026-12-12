@@ -2,6 +2,7 @@
 //! see the completed files after each scan, then the final, possibly capped,
 //! output. A callback can abort at any of these boundaries.
 
+use super::observer::Observer;
 use super::summary;
 use crate::api::{
     AnalyzeOutput, PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason,
@@ -10,12 +11,6 @@ use crate::domain::ReviewCard;
 use crate::policy::PolicyState;
 use std::path::Path;
 use std::time::Instant;
-
-pub(super) enum Observer<'a> {
-    Silent,
-    Status(&'a mut dyn FnMut(&RepoScanStatus) -> Result<(), String>),
-    Events(&'a mut dyn FnMut(&RepoScanEvent) -> Result<(), String>),
-}
 
 pub(super) struct Progress<'a> {
     observer: Observer<'a>,
@@ -54,17 +49,20 @@ impl<'a> Progress<'a> {
     }
 
     fn emit(&mut self) -> Result<(), String> {
+        self.emit_with(|_| {})
+    }
+
+    fn emit_with(
+        &mut self,
+        snapshot: impl FnOnce(&mut Option<AnalyzeOutput>),
+    ) -> Result<(), String> {
         self.event.status.elapsed_ms = self
             .started
             .elapsed()
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        match &mut self.observer {
-            Observer::Silent => Ok(()),
-            Observer::Status(callback) => callback(&self.event.status),
-            Observer::Events(callback) => callback(&self.event),
-        }
+        self.observer.emit(&mut self.event, snapshot)
     }
 
     pub(super) fn discovering(&mut self, count: usize, path: Option<&Path>) -> Result<(), String> {
@@ -104,10 +102,10 @@ impl<'a> Progress<'a> {
         }
         self.event.status.files_scanned += 1;
         self.event.status.cards_found += new_cards.len();
-        if matches!(self.observer, Observer::Events(_)) {
+        self.emit_with(|checkpoint| {
             // The template has no cards. All subsequent events update the
             // same checkpoint, even when a file contributed zero cards.
-            let partial = self.event.partial_output.get_or_insert_with(|| {
+            let partial = checkpoint.get_or_insert_with(|| {
                 let mut partial = output.clone();
                 partial.summary.inherited_gaps = policy.baseline_ids().len();
                 partial
@@ -122,8 +120,7 @@ impl<'a> Progress<'a> {
             summary::record_cards(&mut partial.summary, &partial.scope, new_cards, policy);
             partial.summary.unsafe_sites = partial.summary.cards;
             insert_file(&mut partial.cards, new_cards);
-        }
-        self.emit()
+        })
     }
 
     pub(super) fn finish(
@@ -165,4 +162,25 @@ fn insert_file(cards: &mut Vec<ReviewCard>, file: &[ReviewCard]) {
     let position = cards.partition_point(|card| card.site.location.file < first.site.location.file);
     cards.extend_from_slice(file);
     cards[position..].rotate_right(file.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_full_events_materialize_snapshots() -> Result<(), String> {
+        let mut built = 0;
+        let mut build = |_: &mut Option<AnalyzeOutput>| built += 1;
+        Progress::new(Observer::Silent).emit_with(&mut build)?;
+        let stopped = Progress::new(Observer::Progress(&mut |s| {
+            Err(format!("stop at {}", s.files_scanned))
+        }))
+        .emit_with(&mut build);
+        assert_eq!(stopped.err().as_deref(), Some("stop at 0"));
+        assert_eq!(built, 0);
+        Progress::new(Observer::Events(&mut |_| Ok(()))).emit_with(|_| built += 1)?;
+        assert_eq!(built, 1);
+        Ok(())
+    }
 }

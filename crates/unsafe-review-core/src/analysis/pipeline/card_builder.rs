@@ -49,8 +49,8 @@ fn guard_missing_message(evidence: &[ObligationEvidence]) -> String {
     }
 }
 
-pub(super) struct CardBuildContext<'a> {
-    pub test_reach: &'a evidence::TestReach<'a>,
+pub(super) struct CardBuildContext<'a, 'source> {
+    pub reach_sources: &'a evidence::ReachSources<'source>,
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
@@ -60,7 +60,7 @@ pub(super) struct CardBuildContext<'a> {
 }
 
 pub(super) fn build_card(
-    ctx: &mut CardBuildContext<'_>,
+    ctx: &mut CardBuildContext<'_, '_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
 ) -> Option<ReviewCard> {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);
@@ -82,7 +82,8 @@ pub(super) fn build_card(
     let contract = evidence::contract_evidence(&scanned_site);
     let contract_for_classification = operation_contract_override(&scanned_site.operation.family)
         .unwrap_or_else(|| contract.clone());
-    let (static_reach, related_tests) = ctx.test_reach.evidence(scanned_site.site.owner.as_deref());
+    let (static_reach, related_tests) =
+        ctx.reach_sources.lookup(scanned_site.site.owner.as_deref());
     let owner = scanned_site.site.owner.as_ref();
     let reached = static_reach.state != "unreached";
     let mut routes = witness::routes_for(&hazards, owner, reached);

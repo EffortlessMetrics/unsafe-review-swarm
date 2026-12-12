@@ -2,6 +2,7 @@ mod action_summary;
 mod card_builder;
 mod card_identity;
 mod input_loading;
+mod observer;
 mod progress;
 mod selection;
 mod summary;
@@ -10,7 +11,8 @@ use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
 use self::input_loading::{load_diff_index, package_name};
-use self::progress::{Observer, Progress};
+use self::observer::Observer;
+use self::progress::Progress;
 use self::summary::summarize;
 use super::{evidence, receipts, scanner};
 use crate::api::{
@@ -44,7 +46,7 @@ pub(crate) fn analyze_with_discovery_and_progress<F>(
 where
     F: FnMut(&RepoScanStatus) -> Result<(), String>,
 {
-    analyze_with_receipts(input, true, discovery, Observer::Status(&mut progress))
+    analyze_with_receipts(input, true, discovery, Observer::Progress(&mut progress))
 }
 
 pub(crate) fn analyze_with_discovery_and_repo_events<F>(
@@ -204,7 +206,7 @@ fn analyze_with_receipts(
     } else {
         candidate_files
     };
-    let test_reach = evidence::TestReach::new(&input.root, test_files);
+    let reach_sources = evidence::ReachSources::new(&input.root, test_files);
     let mut cards = Vec::new();
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
@@ -232,7 +234,7 @@ fn analyze_with_receipts(
         }
         let first_card = cards.len();
         let mut build_ctx = card_builder::CardBuildContext {
-            test_reach: &test_reach,
+            reach_sources: &reach_sources,
             package: &package,
             receipt_index: &receipt_index,
             policy_state: &policy_state,

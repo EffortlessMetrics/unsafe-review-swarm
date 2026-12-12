@@ -1,0 +1,41 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2100"
+kind = "correctness"
+objective = "Serialize the existing core failure envelope as valid JSON for both CI command variants."
+user_outcome = "A reader can parse metadata.json and recover the same quoted command, failed step and exit code as the human summary."
+claim_boundary = "Local execution of the shipped verdict step covers serialization and output selection. It does not qualify runner identity retention or a hosted artifact download."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0024"]
+affected_files = [".github/workflows/ci.yml", "xtask/src/ci_routing_contract.rs", "xtask/src/ci_routing_contract/failure_evidence_tests.rs", "docs/specs/UNSAFE-REVIEW-SPEC-0024-ci-design.md"]
+
+[scope]
+included = ["Base 155b15e99070490ee9f201ea4fe20e4c13e102b5", "Failure-envelope regression from PR #2251 reported on 2026-09-17", "Shipped Bash verdict block and execution-backed Linux tests"]
+excluded = ["Test identity schema, runner and routing changes", "New artifacts, actions or permissions", "Changes to native admission or the migration in PR 2380"]
+
+[[invariant]]
+id = "INV-1"
+text = "The run-keyed verdict remains authoritative. A successful gate never stages diagnostics and a failed gate cannot pass through an encoder failure."
+
+[[invariant]]
+id = "INV-2"
+text = "Only fixed commands, validated status fields and the original metadata fields reach the envelope. Optional structured diagnostics retain their separate validation."
+
+[[acceptance]]
+id = "AC-1"
+text = "Parse both variants from the real verdict script and compare all fields, including quotes in commands and paths, to expected values and summary text."
+proof = ["cargo test --locked -p xtask ci_routing_contract"]
+
+[[acceptance]]
+id = "AC-2"
+text = "Exercise success, skipped tests, unavailable mode and failed serialization without exposing raw logs or partial output paths."
+proof = ["cargo test --locked -p xtask failure_evidence_tests", "cargo run --locked -p xtask -- check-pr"]
+
+[[integration]]
+surface = "Linux CI failure artifact"
+expected = "The existing bounded summary and schema 1.0 JSON stay together in private staging with the same seven-day upload policy."
+
+[[risk]]
+id = "RISK-1"
+mitigation = "Use an isolated standard-library encoder already required by the job and suppress upload outputs on staging failure."
+
+[rollback]
+strategy = "Revert this envelope change and its contract tests together. Leave the structured runner and gate verdict intact."

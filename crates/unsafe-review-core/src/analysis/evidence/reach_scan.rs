@@ -1,33 +1,12 @@
+mod sources;
+
 use crate::analysis::scanner::text_detection::{LineCommentState, line_for_text_detection};
 use crate::domain::{ReachEvidence, RelatedTest};
-use std::cell::OnceCell;
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+pub(crate) use sources::ReachSources;
+use std::path::Path;
 
-/// Static calls in the test files selected by this analysis. Discovery already
-/// handled ignores, nested worktrees, symlinks and file limits. Do not walk the
-/// tree again here. Unchanged tests can still be evidence for a changed owner.
-///
-/// Build on the first named site so quiet scans need no extra reads. The index
-/// stores one location per (owner, file), never source text or a card verdict.
-/// It is dropped at the end of the analysis, including on cancellation.
-pub(crate) struct TestReach<'a> {
-    root: &'a Path,
-    files: &'a [PathBuf],
-    calls: OnceCell<BTreeMap<String, Vec<RelatedTest>>>,
-}
-
-impl<'a> TestReach<'a> {
-    pub(crate) fn new(root: &'a Path, files: &'a [PathBuf]) -> Self {
-        Self {
-            root,
-            files,
-            calls: OnceCell::new(),
-        }
-    }
-
-    pub(crate) fn evidence(&self, owner: Option<&str>) -> (ReachEvidence, Vec<RelatedTest>) {
+impl ReachSources<'_> {
+    pub(crate) fn lookup(&self, owner: Option<&str>) -> (ReachEvidence, Vec<RelatedTest>) {
         let Some(owner) = owner else {
             return (
                 ReachEvidence {
@@ -37,10 +16,7 @@ impl<'a> TestReach<'a> {
                 Vec::new(),
             );
         };
-        let calls = self
-            .calls
-            .get_or_init(|| index_tests(self.root, self.files));
-        let tests = calls.get(owner).cloned().unwrap_or_default();
+        let tests = self.related_tests(owner);
         let count = tests.len();
         let (state, summary) = match count {
             0 => (
@@ -66,48 +42,9 @@ impl<'a> TestReach<'a> {
     }
 }
 
-fn index_tests(root: &Path, files: &[PathBuf]) -> BTreeMap<String, Vec<RelatedTest>> {
-    let mut calls: BTreeMap<String, Vec<RelatedTest>> = BTreeMap::new();
-    // RelatedTest order is lexical, independent of source-first scan priority.
-    let mut files: Vec<_> = files.iter().collect();
-    files.sort_unstable();
-    for rel in files {
-        let Ok(text) = fs::read_to_string(root.join(rel)) else {
-            // A failed test read supplies no evidence. The regular scan still
-            // reports read failures at the corresponding file boundary.
-            continue;
-        };
-        if !rel.to_string_lossy().contains("test") && !text.contains("#[test]") {
-            continue;
-        }
-        let file = rel.to_string_lossy().replace('\\', "/");
-        visit_test_calls(&text, is_pure_test_file(rel), |owner, name, line| {
-            if calls
-                .get(owner)
-                .and_then(|tests| tests.last())
-                .is_some_and(|t| t.file == file)
-            {
-                return;
-            }
-            let (name, line) = name
-                .cloned()
-                .unwrap_or_else(|| (format!("calls {owner}"), line));
-            calls
-                .entry(owner.to_string())
-                .or_default()
-                .push(RelatedTest {
-                    name,
-                    file: file.clone(),
-                    line,
-                });
-        });
-    }
-    calls
-}
-
-/// Identify all call/use shapes on a masked line in one pass. The scanner's
-/// owner names are whole ASCII identifiers. A method, qualified call, macro
-/// invocation or record constructor counts. A definition or bare name does not.
+/// Identify all call/use shapes on a masked line in one pass. A method,
+/// qualified call, macro invocation or record constructor counts. A
+/// definition or bare name does not.
 fn call_names(code: &str) -> impl Iterator<Item = &str> {
     code.match_indices(['(', '!', '{'])
         .filter_map(|(pos, delimiter)| {
@@ -125,11 +62,11 @@ fn call_names(code: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-// The scanner infers ASCII owner names. Work backwards from the call
-// delimiter so qualified names and surrounding Unicode remain intact.
+// Work backwards from the delimiter so qualified names and surrounding
+// Unicode remain intact.
 fn last_identifier(prefix: &str) -> &str {
     prefix
-        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .next()
         .unwrap_or_default()
 }
@@ -244,12 +181,14 @@ pub(super) fn reach_evidence(
         &crate::api::DiscoveryOptions::default(),
     )
     .unwrap_or_default();
-    TestReach::new(root, &files).evidence(owner.map(String::as_str))
+    ReachSources::new(root, &files).lookup(owner.map(String::as_str))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn reach_in_mixed_file(text: &str, owner: &str) -> Option<(String, usize)> {
@@ -267,6 +206,14 @@ mod tests {
 
     fn mixed_case(body: &str) -> String {
         format!("#[cfg(test)]\nmod tests {{\n{body}\n}}\n")
+    }
+
+    #[test]
+    fn unicode_matches_resume_on_a_character_boundary() {
+        assert!(!call_names("runλ() loadλ()").any(|owner| owner == "λ"));
+        assert!(!call_names("fn λ() {}").any(|owner| owner == "λ"));
+        assert!(call_names("fn λ() { λ() }").any(|owner| owner == "λ"));
+        assert!(!call_names("λrun()").any(|owner| owner == "run"));
     }
 
     #[test]
@@ -406,7 +353,10 @@ mod tests {
         );
     }
 
-    fn write_temp_source(prefix: &str, files: &[(&str, &str)]) -> Result<PathBuf, String> {
+    pub(super) fn write_temp_source(
+        prefix: &str,
+        files: &[(&str, &str)],
+    ) -> Result<PathBuf, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| format!("system clock before UNIX_EPOCH: {err}"))?
@@ -530,10 +480,10 @@ mod tests {
             PathBuf::from("tests/check.rs"),
             PathBuf::from("benches/check.rs"),
         ];
-        let reach = TestReach::new(&root, &paths);
-        assert_eq!(reach.evidence(None).0.state, "unknown");
-        assert!(reach.calls.get().is_none());
-        let (evidence, first) = reach.evidence(Some("first"));
+        let reach = ReachSources::new(&root, &paths);
+        assert_eq!(reach.lookup(None).0.state, "unknown");
+        assert!(!reach.initialized());
+        let (evidence, first) = reach.lookup(Some("first"));
         assert_eq!(evidence.state, "owner_reached");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].name, "a");
@@ -542,17 +492,17 @@ mod tests {
         // must not re-read a changed file or reuse a prior owner's result.
         fs::write(root.join("tests/check.rs"), "#[test] fn c() { third(); }\n")
             .map_err(|err| err.to_string())?;
-        let (_, second) = reach.evidence(Some("second"));
+        let (_, second) = reach.lookup(Some("second"));
         assert_eq!(second.len(), 2);
         assert_eq!(second[0].file, "benches/check.rs");
         assert_eq!(second[1].file, "tests/check.rs");
         assert_eq!(second[1].name, "a");
         assert_eq!(second[1].line, 1);
-        assert_eq!(reach.evidence(Some("third")).0.state, "unreached");
-        let fresh = TestReach::new(&root, &paths);
-        assert_eq!(fresh.evidence(Some("first")).0.state, "unreached");
-        assert_eq!(fresh.evidence(Some("second")).1.len(), 1);
-        assert_eq!(fresh.evidence(Some("third")).1[0].name, "c");
+        assert_eq!(reach.lookup(Some("third")).0.state, "unreached");
+        let fresh = ReachSources::new(&root, &paths);
+        assert_eq!(fresh.lookup(Some("first")).0.state, "unreached");
+        assert_eq!(fresh.lookup(Some("second")).1.len(), 1);
+        assert_eq!(fresh.lookup(Some("third")).1[0].name, "c");
         fs::remove_dir_all(root).map_err(|err| err.to_string())
     }
 
