@@ -1944,12 +1944,8 @@ fn manual_candidate_receipts_audit_as_manual_advisory_targets() -> Result<(), Bo
     Ok(())
 }
 
-#[test]
-fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
-    let source_fixture = fixture_root("raw_pointer_alignment");
-    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
-    let fixture = temp.path().join("fixture");
-    copy_dir_all(&source_fixture, &fixture)?;
+fn prepare_first_pr_fixture(fixture: &Path) -> Result<(), Box<dyn Error>> {
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), fixture)?;
     let candidate_dir = fixture.join(".unsafe-review").join("candidates");
     fs::create_dir_all(&candidate_dir)?;
     fs::write(
@@ -1960,9 +1956,18 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         candidate_dir.join("R4R2-S002.json"),
         mysql_manual_candidate_json(),
     )?;
-    let out_dir = temp.path().join("unsafe-review");
+    Ok(())
+}
 
-    let output = run_success([
+#[test]
+fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-long-root")?;
+    let fixture = temp
+        .path()
+        .join("a repository with many separate words in its name");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    run_success([
         os("first-pr"),
         os("--root"),
         fixture.as_os_str().to_os_string(),
@@ -1971,6 +1976,42 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         os("--out-dir"),
         out_dir.as_os_str().to_os_string(),
     ])?;
+    let compact = fs::read_to_string(out_dir.join("github-summary.md"))?;
+    assert!(compact.split_whitespace().count() <= 750);
+    assert!(compact.contains("commands without `--root` from the reviewed repository root"));
+    for args in [
+        ["context", "R4R2-S001", "--json"],
+        ["candidate", "witness-plan", "R4R2-S001"],
+    ] {
+        assert!(compact.contains(&format!("`unsafe-review {}`", args.join(" "))));
+        let output = run_success_in_dir(args.map(os), &fixture)?;
+        assert!(stdout_text(&output)?.contains("R4R2-S001"));
+    }
+    let full = fs::read_to_string(out_dir.join("pr-summary.md"))?;
+    assert!(full.contains("unsafe-review context --root "));
+    assert!(full.contains("unsafe-review candidate witness-plan --root "));
+    assert!(full.contains("a repository with many separate words in its name"));
+    Ok(())
+}
+
+#[test]
+fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
+    let fixture = temp.path().join("fixture");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    let output = run_success_in_dir(
+        [
+            os("first-pr"),
+            os("--root"),
+            os("fixture"),
+            os("--diff"),
+            os("fixture/change.diff"),
+            os("--out-dir"),
+            out_dir.as_os_str().to_os_string(),
+        ],
+        temp.path(),
+    )?;
     let stdout = stdout_text(&output)?;
 
     assert!(stdout.contains("unsafe-review first-pr"));
@@ -2769,6 +2810,7 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(github_summary.contains("enforce blocking policy"));
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
+    assert!(github_summary.split_whitespace().count() <= 750);
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
     // Manual commands include --root while card commands rely on the cwd.
     for report in [&summary, &github_summary] {
@@ -4542,6 +4584,26 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
     assert!(!root.join(".unsafe-review/receipts").exists());
     assert!(!root.join("target/unsafe-review-confirm").exists());
 
+    // The same helper succeeds below. An unreadable command preview must
+    // stop before the child is started, without creating a receipt.
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let blocked = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+        .args(["confirm", "--allow-heavy", "--author", "e2e/confirm"])
+        .args(["--command", &command_text, "--out"])
+        .arg(&receipt_path)
+        .arg(&card_id)
+        .current_dir(&root)
+        .stdout(writer)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("write command provenance failed"),
+        "{stderr}"
+    );
+    assert!(!receipt_path.exists());
+
     let execution = run_success_in_dir(
         vec![
             os("confirm"),
@@ -5601,6 +5663,12 @@ fn closed_report_pipe_preserves_cli_exit_status() -> Result<(), Box<dyn Error>> 
     let fixture = fixture_root("raw_pointer_alignment");
     for (args, expected) in [
         (&["doctor"][..], 0),
+        (&["init"], 0),
+        (&["init", "--format", "json"], 0),
+        (&["receipt", "validate"], 0),
+        (&["baseline", "init", "--dry-run"], 0),
+        (&["baseline", "init", "--dry-run", "--format", "json"], 0),
+        (&["baseline", "refresh", "--dry-run"], 0),
         (&["--help"], 0),
         (&["check", "--help"], 0),
         (&["repo", "--help"], 0),
@@ -5657,6 +5725,23 @@ fn closed_report_pipe_preserves_cli_exit_status() -> Result<(), Box<dyn Error>> 
             .status()?;
         assert!(status.success(), "{command}: {status}");
         assert!(bundle.path().join("review-kit.json").is_file());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_storage_errors_are_tool_failures() -> Result<(), Box<dyn Error>> {
+    for args in [&["pr", "--help"][..], &["receipt", "validate"]] {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+        let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args(args)
+            .current_dir(fixture_root("raw_pointer_alignment"))
+            .stdout(full)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("write report to stdout failed"), "{stderr}");
     }
     Ok(())
 }
@@ -6076,6 +6161,51 @@ fn repo_analysis_failure_keeps_completed_file_partial_snapshot() -> Result<(), B
     Ok(())
 }
 
+// The pause and early-exit hooks are intentionally compiled out of release binaries.
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_repo_ignores_debug_test_controls() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-release-repo-e2e")?;
+    let scan_root = temp.path().join("fixture");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &scan_root)?;
+    fs::write(scan_root.join("src/z_safe.rs"), "pub fn safe() {}\n")?;
+    let report_path = temp.path().join("repo.json");
+    let ready_path = temp.path().join("paused");
+    let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+        .args(["repo", "--root"])
+        .arg(&scan_root)
+        .args(["--format", "json", "--out"])
+        .arg(&report_path)
+        .env("UNSAFE_REVIEW_INTERNAL_REPO_STUB_TEST_EXIT", "1")
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE",
+            &ready_path,
+        )
+        .env("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS", "0")
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED",
+            "1",
+        )
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCAN_MS",
+            "0",
+        )
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!ready_path.exists());
+    assert!(!temp.path().join("repo.json.partial").exists());
+    let report = parse_json(&fs::read_to_string(report_path)?)?;
+    assert_eq!(report["scope"], "repo");
+    let status = parse_json(&fs::read_to_string(
+        temp.path().join("repo.json.status.json"),
+    )?)?;
+    assert_eq!(status["phase"], "complete");
+    assert_eq!(status["completed"], true);
+    assert_eq!(status["files_scanned"], 2);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -6254,6 +6384,7 @@ fn repo_status_sidecar_includes_per_file_timings_for_small_scan() -> Result<(), 
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 /// Drift-lock: if file_timings is emitted even for the incomplete/timeout path
 /// (which would be a partial list without announcement), this test goes RED by
 /// confirming the field is null in the timeout sidecar.
@@ -6352,6 +6483,7 @@ fn repo_status_sidecar_output_bytes_present_for_completed_scan() -> Result<(), B
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 /// Drift-lock: a timeout-incomplete scan must have `output_bytes: null` in its
 /// status sidecar — no final report was written, so no byte count is available.
 /// If output_bytes is accidentally populated for an incomplete scan, this goes RED.
@@ -6467,7 +6599,7 @@ fn first_pr_reports_output_bytes_in_terminal_output() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -6545,7 +6677,7 @@ fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -6640,6 +6772,7 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn repo_scan_start_stub_written_before_pipeline() -> Result<(), Box<dyn Error>> {
     // Verify that <out>.status.json is written immediately after RepoStatusReporter::new,
@@ -9590,7 +9723,7 @@ fn os(value: &str) -> OsString {
 /// guessing with a fixed sleep. A fixed sleep flakes under parallel load when
 /// the child starts slowly: the signal then lands during startup and the
 /// assertions observe a different state.
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 fn wait_for_pause_ready(ready_path: &Path) -> Result<(), Box<dyn Error>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !ready_path.exists() {

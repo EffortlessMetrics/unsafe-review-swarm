@@ -1,6 +1,8 @@
+use super::write_report;
 use crate::command::{Format, InitOptions};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,22 +26,19 @@ pub(super) fn run(options: InitOptions) -> Result<(), String> {
         fs::write(&output, format!("{json_text}\n"))
             .map_err(|err| format!("failed to write init proposal {}: {err}", output.display()))?;
         if matches!(&options.format, Format::Json) {
-            eprintln!("Proposal written: {}", output.display());
+            let _ = writeln!(io::stderr(), "Proposal written: {}", output.display());
         } else {
-            println!("Proposal written: {}", output.display());
+            write_report(|out| writeln!(out, "Proposal written: {}", output.display()))?;
         }
     }
 
     match options.format {
-        Format::Json => println!("{json_text}"),
-        Format::Human => print_human(&proposal),
-        other => {
-            return Err(format!(
-                "unsafe-review init does not support output format {other:?}"
-            ));
-        }
+        Format::Json => write_report(|out| writeln!(out, "{json_text}")),
+        Format::Human => write_report(|out| write_human(out, &proposal)),
+        other => Err(format!(
+            "unsafe-review init does not support output format {other:?}"
+        )),
     }
-    Ok(())
 }
 
 fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> {
@@ -517,125 +516,141 @@ fn nearest_existing(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn print_human(proposal: &Value) {
-    println!("unsafe-review init");
-    println!("Mode: preview-only; repository changes: none");
-    println!(
+fn write_human(writer: &mut dyn io::Write, proposal: &Value) -> io::Result<()> {
+    writeln!(writer, "unsafe-review init")?;
+    writeln!(writer, "Mode: preview-only; repository changes: none")?;
+    writeln!(
+        writer,
         "Root: {}",
         proposal["root"]
             .as_str()
             .unwrap_or_else(|| { proposal["root_display"].as_str().unwrap_or("(unavailable)") })
-    );
-    println!();
-    println!("Proposed files:");
+    )?;
+    writeln!(writer)?;
+    writeln!(writer, "Proposed files:")?;
     if let Some(files) = proposal["proposed_files"].as_array() {
         for file in files {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]",
                 file["path"].as_str().unwrap_or("unknown"),
                 file["status"].as_str().unwrap_or("unknown")
-            );
-            println!("  reason: {}", file["reason"].as_str().unwrap_or(""));
-            println!("  rollback: {}", file["rollback"].as_str().unwrap_or(""));
-            println!("  diff:");
+            )?;
+            writeln!(
+                writer,
+                "  reason: {}",
+                file["reason"].as_str().unwrap_or("")
+            )?;
+            writeln!(
+                writer,
+                "  rollback: {}",
+                file["rollback"].as_str().unwrap_or("")
+            )?;
+            writeln!(writer, "  diff:")?;
             if let Some(diff) = file["diff"].as_str() {
                 if diff.is_empty() {
-                    println!("    (no change)");
+                    writeln!(writer, "    (no change)")?;
                 } else {
                     for line in diff.lines() {
-                        println!("    {line}");
+                        writeln!(writer, "    {line}")?;
                     }
                 }
             }
-            println!("  proposed content:");
+            writeln!(writer, "  proposed content:")?;
             if let Some(content) = file["content"].as_str() {
                 for line in content.lines() {
-                    println!("    {line}");
+                    writeln!(writer, "    {line}")?;
                 }
             }
         }
     }
-    println!();
-    println!("Commands:");
+    writeln!(writer)?;
+    writeln!(writer, "Commands:")?;
     if let Some(command) = proposal["commands"]["doctor"].as_str() {
-        println!("- Doctor: {command}");
+        writeln!(writer, "- Doctor: {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- Doctor: unavailable. {}",
             proposal["commands"]["command_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
     if let Some(command) = proposal["commands"]["first_pr"].as_str() {
-        println!("- First PR: {command}");
+        writeln!(writer, "- First PR: {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- First PR: requires input. {}",
             proposal["commands"]["first_pr_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
     if let Some(command) = proposal["commands"]["review_baseline_separately"].as_str() {
-        println!("- Baseline (separate, explicit): {command}");
+        writeln!(writer, "- Baseline (separate, explicit): {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- Baseline (separate, explicit): unavailable. {}",
             proposal["commands"]["command_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
-    println!();
-    println!("Recommendations:");
+    writeln!(writer)?;
+    writeln!(writer, "Recommendations:")?;
     if let Some(recommendations) = proposal["recommendations"].as_array() {
         for recommendation in recommendations {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]: {}",
                 recommendation["kind"].as_str().unwrap_or("unknown"),
                 recommendation["status"].as_str().unwrap_or("unknown"),
                 recommendation["reason"].as_str().unwrap_or("")
-            );
+            )?;
             if let Some(command) = recommendation["command"].as_str() {
-                println!("  command: {command}");
+                writeln!(writer, "  command: {command}")?;
             }
             if let Some(snippet) = recommendation["snippet"].as_str() {
-                println!("  snippet: {snippet}");
+                writeln!(writer, "  snippet: {snippet}")?;
             }
             if let Some(artifact) = recommendation["artifact"].as_str() {
-                println!("  artifact: {artifact}");
+                writeln!(writer, "  artifact: {artifact}")?;
             }
         }
     }
-    println!();
-    println!("External dependencies:");
+    writeln!(writer)?;
+    writeln!(writer, "External dependencies:")?;
     if let Some(dependencies) = proposal["external_dependencies"].as_array() {
         for dependency in dependencies {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]: {}",
                 dependency["name"].as_str().unwrap_or("unknown"),
                 dependency["status"].as_str().unwrap_or("unknown"),
                 dependency["reason"].as_str().unwrap_or("")
-            );
+            )?;
         }
     }
-    println!();
-    println!("Warnings:");
+    writeln!(writer)?;
+    writeln!(writer, "Warnings:")?;
     if let Some(warnings) = proposal["warnings"].as_array() {
         if warnings.is_empty() {
-            println!("- none detected");
+            writeln!(writer, "- none detected")?;
         } else {
             for warning in warnings {
-                println!("- [{}] {}", warning["code"], warning["message"]);
+                writeln!(writer, "- [{}] {}", warning["code"], warning["message"])?;
             }
         }
     }
-    println!();
-    println!("Trust boundary: {}", proposal["trust_boundary"]);
-    println!(
+    writeln!(writer)?;
+    writeln!(writer, "Trust boundary: {}", proposal["trust_boundary"])?;
+    writeln!(
+        writer,
         "Review the JSON proposal for complete fields, recommendations, and non-claims before applying anything."
-    );
+    )
 }
 
 #[cfg(test)]
