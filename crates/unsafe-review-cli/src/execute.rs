@@ -24,25 +24,26 @@ use unsafe_review_core::{
     CardConfiguration, CardId, CargoCarefulReceiptInput, CfgInputs, ConcurrencyReceiptInput,
     ConfigurationArgs, DiffSource, DiscoveryOptions, EnvDiscoverOptions, EnvironmentSource,
     ImpactInventory, ImpactSubject, MiriReceiptInput, PolicyMode, ProofReceiptInput, Provenance,
-    RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost,
-    Scope, StageConfigurationInput, StageInventory, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
-    analyze, analyze_with_discovery, analyze_with_discovery_and_repo_events, assemble_aperture,
-    assemble_stage_inventory, audit_witness_receipts, baseline_add, baseline_init,
-    baseline_init_preview, baseline_refresh_preview, baseline_status, changed_lines_in_diff,
-    collect_context_range, compare_outcome_json, discover_environment, discover_repo_files,
-    evaluate_configurations, evaluate_policy_report, evaluate_policy_report_from_output,
-    lint_manual_candidate_text, load_manual_candidates, manual_candidate_implementer_handoff,
-    new_manual_candidate_skeleton, read_manual_candidate, relate_same_owner, render_aperture_human,
-    render_badge_jsons, render_baseline_refresh_human, render_baseline_refresh_json,
-    render_baseline_status_human, render_baseline_status_json, render_comment_plan,
-    render_configuration_human, render_gate_manifest, render_gate_manifest_repo,
-    render_github_summary, render_human, render_human_short, render_impact_human, render_json,
-    render_json_with_provenance, render_json_with_sections, render_lsp,
-    render_manual_candidate_witness_plan, render_markdown, render_outcome_json,
-    render_outcome_markdown, render_policy_report_json, render_policy_report_markdown,
-    render_pr_summary, render_receipt_audit_json, render_receipt_audit_markdown,
-    render_repair_queue, render_sarif, render_stages_human, render_usefulness_telemetry_with_cost,
-    render_witness_plan, summarize_configurations, validate_witness_receipts,
+    RepoScanPhase, RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost, Scope,
+    StageConfigurationInput, StageInventory, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
+    analyze, analyze_with_discovery, analyze_with_discovery_and_progress,
+    analyze_with_discovery_and_repo_events, assemble_aperture, assemble_stage_inventory,
+    audit_witness_receipts, baseline_add, baseline_init, baseline_init_preview,
+    baseline_refresh_preview, baseline_status, changed_lines_in_diff, collect_context_range,
+    compare_outcome_json, discover_environment, discover_repo_files, evaluate_configurations,
+    evaluate_policy_report, evaluate_policy_report_from_output, lint_manual_candidate_text,
+    load_manual_candidates, manual_candidate_implementer_handoff, new_manual_candidate_skeleton,
+    read_manual_candidate, relate_same_owner, render_aperture_human, render_badge_jsons,
+    render_baseline_refresh_human, render_baseline_refresh_json, render_baseline_status_human,
+    render_baseline_status_json, render_comment_plan, render_configuration_human,
+    render_gate_manifest, render_gate_manifest_repo, render_github_summary, render_human,
+    render_human_short, render_impact_human, render_json, render_json_with_provenance,
+    render_json_with_sections, render_lsp, render_manual_candidate_witness_plan, render_markdown,
+    render_outcome_json, render_outcome_markdown, render_policy_report_json,
+    render_policy_report_markdown, render_pr_summary, render_receipt_audit_json,
+    render_receipt_audit_markdown, render_repair_queue, render_sarif, render_stages_human,
+    render_usefulness_telemetry_with_cost, render_witness_plan, summarize_configurations,
+    validate_witness_receipts,
 };
 
 mod agent;
@@ -668,19 +669,25 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     }
     maybe_pause_for_repo_interrupt_test();
     maybe_exit_for_repo_stub_test();
-    let output = match analyze_with_discovery_and_repo_events(
-        AnalyzeInput {
-            root: check.root,
-            scope: Scope::Repo,
-            diff,
-            mode: AnalysisMode::Repo,
-            policy,
-            include_unchanged_tests: true,
-            max_cards: check.max_cards,
-        },
-        options.discovery,
-        |event| reporter.record_event(event),
-    ) {
+    let input = AnalyzeInput {
+        root: check.root,
+        scope: Scope::Repo,
+        diff,
+        mode: AnalysisMode::Repo,
+        policy,
+        include_unchanged_tests: true,
+        max_cards: check.max_cards,
+    };
+    let result = if partial_path.is_some() {
+        analyze_with_discovery_and_repo_events(input, options.discovery, |event| {
+            reporter.record_event(&event.status, event.partial_output.as_ref())
+        })
+    } else {
+        analyze_with_discovery_and_progress(input, options.discovery, |status| {
+            reporter.record_event(status, None)
+        })
+    };
+    let output = match result {
         Ok(output) => output,
         Err(err) => {
             return Err(crate::RunFailure::Tool(repo_incomplete_error(
@@ -1006,14 +1013,18 @@ impl RepoStatusReporter {
         })
     }
 
-    fn record_event(&mut self, event: &RepoScanEvent) -> Result<(), String> {
-        let mut status = event.status.clone();
+    fn record_event(
+        &mut self,
+        status: &RepoScanStatus,
+        partial_output: Option<&AnalyzeOutput>,
+    ) -> Result<(), String> {
+        let mut status = status.clone();
         self.refresh_elapsed(&mut status);
         *self
             .last_status
             .lock()
             .map_err(|err| format!("repo status lock poisoned: {err}"))? = Some(status.clone());
-        if let Some(output) = &event.partial_output {
+        if let Some(output) = partial_output {
             *self
                 .partial_output
                 .lock()

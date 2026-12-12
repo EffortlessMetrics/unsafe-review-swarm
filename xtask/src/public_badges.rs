@@ -63,7 +63,7 @@ fn check_generated_projection_with_timeout(timeout: Duration) -> Result<(), Stri
 
 fn check_generated_projection_at(root: &Path, timeout: Duration) -> Result<(), String> {
     let started = Instant::now();
-    let output = unsafe_review_core::analyze_with_discovery_and_repo_events(
+    let output = unsafe_review_core::analyze_with_discovery_and_progress(
         AnalyzeInput {
             root: root.to_path_buf(),
             scope: Scope::Repo,
@@ -74,9 +74,9 @@ fn check_generated_projection_at(root: &Path, timeout: Duration) -> Result<(), S
             max_cards: None,
         },
         DiscoveryOptions::repo_defaults(),
-        |event| {
+        |status| {
             if generated_projection_timeout_elapsed(started, timeout) {
-                return Err(generated_projection_timeout_message(timeout, &event.status));
+                return Err(generated_projection_timeout_message(timeout, status));
             }
             Ok(())
         },

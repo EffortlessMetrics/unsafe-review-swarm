@@ -110,7 +110,9 @@ use self::pointer_live_discharge::{nullability_discharge_state, pointer_live_dis
 use self::raw_pointer_bounds::{
     has_raw_pointer_read_bounds_evidence, has_raw_pointer_write_bounds_evidence,
 };
-pub(crate) use self::reach_scan::reach_evidence;
+pub(crate) use self::reach_scan::ReachSources;
+#[cfg(test)]
+use self::reach_scan::reach_evidence;
 use self::receiver_path::{
     contains_receiver_fragment, contains_receiver_path, is_receiver_path_char,
     receiver_before_marker,

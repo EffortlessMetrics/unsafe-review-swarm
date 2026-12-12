@@ -1,0 +1,40 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2309"
+kind = "maintenance"
+objective = "Eliminate repeat work within one scan without reusing evidence across requests."
+user_outcome = "Repository and diff review can spend time on source analysis instead of repeated test discovery and unused partial reports."
+claim_boundary = "Local before/after workload and output parity. No persistent cache, execution evidence, cross-request reuse or guaranteed latency."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0006", "UNSAFE-REVIEW-SPEC-0016"]
+
+[scope]
+included = ["Basis 2fdac54dd845110e5ea15fef2bb2bf5e59ac17da", "Analysis-local static test lookup", "Lazy partial report production", "CLI stdout and saved-report callers"]
+excluded = ["Persistent caches", "Changes to call-shape recognition, policy or witness execution", "Changing the public event shape or limiting scans to hit a timing goal"]
+
+[[invariant]]
+id = "INV-1"
+text = "Related tests retain the first qualifying call per file, in path order. Every new analysis obtains fresh inputs and links cannot add evidence from outside the tree."
+
+[[invariant]]
+id = "INV-2"
+text = "Status-only observers keep all progress, errors and cancellation. Full-event consumers keep completed-file and terminal reports."
+
+[[acceptance]]
+id = "AC-1"
+text = "Check multiple owners, comments and strings, repeat lookup, cache budget exhaustion, symlinks and source mutation between requests."
+proof = ["cargo test --locked -p unsafe-review-core reach_", "Compare file opens and findings for a 200-file check against base"]
+
+[[acceptance]]
+id = "AC-2"
+text = "Prove lazy reporting and preserve timeout, interruption, capped output, surface parity and fixture behavior."
+proof = ["cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr", "Compare repo and check JSON excluding volatile generation time"]
+
+[[integration]]
+surface = "Analysis pipeline and repo CLI"
+expected = "One static-test inventory per analysis that needs it. No partial report without a subscriber."
+
+[[risk]]
+id = "RISK-1"
+mitigation = "Bound retained test text and fall back to ordinary reads outside the budget. Retain the original call-shape checks and all event snapshots when requested."
+
+[rollback]
+strategy = "Revert the internal scan and observer changes together. There is no persisted data to migrate."
