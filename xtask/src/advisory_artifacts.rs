@@ -9829,7 +9829,8 @@ fn check_first_pr_markdown_card_identity(
             _ => individuals.push(card),
         }
     }
-    require_pr_summary_owner_group(&pr_summary, &pr_summary_path, &owners)?;
+    let (table, witness) = pr_summary_sections(&pr_summary, &pr_summary_path)?;
+    require_pr_summary_owner_group(table, witness, &pr_summary_path, &owners)?;
     require_markdown_top_card_projection(&pr_summary, &pr_summary_path, card_projections)?;
     require_pr_summary_top_card_repair_queue_projection(
         &pr_summary,
@@ -9837,8 +9838,8 @@ fn check_first_pr_markdown_card_identity(
         card_ids,
         repair_queue_projections,
     )?;
-    require_pr_summary_card_table_projection(&pr_summary, &pr_summary_path, &individuals)?;
-    require_pr_summary_witness_plan_projection(&pr_summary, &pr_summary_path, &individuals)?;
+    require_pr_summary_card_table_projection(table, &pr_summary_path, &individuals)?;
+    require_pr_summary_witness_plan_projection(witness, &pr_summary_path, &individuals)?;
 
     let witness_plan_path = dir.join("witness-plan.md");
     let witness_plan = super::read_to_string(&witness_plan_path)?;
@@ -9921,24 +9922,55 @@ fn render_backtick_list(values: &[String]) -> String {
         .join(", ")
 }
 
-fn pr_summary_card_table(text: &str) -> &str {
-    text.split_once("## Card table\n")
-        .and_then(|(_, rest)| rest.split_once("\n## "))
-        .map(|(rows, _)| rows)
-        .unwrap_or_default()
+// Only whole headings delimit generated sections. A sample in a different
+// section or in a second copy of the table cannot stand in for a missing row.
+fn pr_summary_sections<'a>(text: &'a str, path: &Path) -> Result<(&'a str, &'a str), String> {
+    let mut table = None;
+    let mut witness = None;
+    let mut rest = text;
+    for line in text.split_inclusive('\n') {
+        let section = rest;
+        rest = &rest[line.len()..];
+        let heading = line.trim();
+        let slot = match heading {
+            "## Card table" => &mut table,
+            "## Witness plan" => &mut witness,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(format!("{} repeats `{heading}`", path.display()));
+        }
+        let len = rest
+            .split_inclusive('\n')
+            .take_while(|row| !row.trim_start().starts_with("## "))
+            .map(str::len)
+            .sum::<usize>();
+        if heading == "## Witness plan"
+            && rest[len..].lines().next().map(str::trim) != Some("## Trust boundary")
+        {
+            return Err(format!(
+                "{} must place `## Trust boundary` after `## Witness plan`",
+                path.display()
+            ));
+        }
+        *slot = Some(&section[..line.len() + len]);
+    }
+    // A saved zero-card packet may omit either section.
+    Ok((table.unwrap_or_default(), witness.unwrap_or_default()))
 }
 
 fn require_pr_summary_owner_group(
-    text: &str,
+    table: &str,
+    witness: &str,
     path: &Path,
     owners: &[&CardProjection],
 ) -> Result<(), String> {
     let count = owners.len();
-    let rows = pr_summary_card_table(text)
+    let rows = table
         .lines()
+        .map(str::trim)
         .filter(|row| row.starts_with("| (grouped)"));
-    let entries = pr_summary_witness_plan_section(text)
-        .unwrap_or_default()
+    let entries = witness
         .split("\n- ")
         .filter(|entry| entry.starts_with("(grouped)"))
         .map(str::trim_end);
@@ -9992,8 +10024,9 @@ fn require_pr_summary_card_table_projection(
     path: &Path,
     card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    let rows = pr_summary_card_table(text)
+    let rows = text
         .lines()
+        .map(str::trim)
         .filter(|row| row.starts_with("| `"))
         .collect::<Vec<_>>();
     for card in card_projections {
@@ -10038,10 +10071,10 @@ fn require_pr_summary_witness_plan_projection(
     path: &Path,
     card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    let entries = pr_summary_witness_plan_section(text)
-        .unwrap_or_default()
+    let entries = text
         .split("\n- ")
-        .filter(|entry| entry.starts_with('`'))
+        .skip(1)
+        .filter(|entry| !entry.starts_with("(grouped)"))
         .collect::<Vec<_>>();
     for card in card_projections {
         let card_id = &card.id;
@@ -10074,13 +10107,19 @@ fn require_pr_summary_witness_plan_projection(
         )?;
         require_pr_summary_witness_minimal_repro(section, path, card_id, card)?;
         let expected_route = card.witness_routes.first().map_or_else(
-            || "  - Route: no witness route was selected; route this to human review.".to_string(),
-            |route| format!("  - Route: `{}` because {}", route.kind, route.reason),
+            || "no witness route was selected; route this to human review.".to_string(),
+            |route| format!("`{}` because {}", route.kind, route.reason),
         );
         if !section
             .lines()
-            .filter(|line| line.starts_with("  - Route:"))
-            .eq([expected_route.as_str()])
+            .filter_map(|line| {
+                let item = line.trim().strip_prefix(['-', '*', '+'])?;
+                item.strip_prefix(char::is_whitespace)?
+                    .trim_start()
+                    .strip_prefix("Route:")
+                    .map(str::trim)
+            })
+            .eq([expected_route.trim()])
         {
             return Err(format!(
                 "{} pr-summary witness plan for `{card_id}` must include exactly one matching route: `{expected_route}`",
@@ -10141,13 +10180,6 @@ fn require_pr_summary_witness_minimal_repro(
         "minimal repro limitation",
         expected.limitation,
     )
-}
-
-fn pr_summary_witness_plan_section(text: &str) -> Option<&str> {
-    let start = text.find("## Witness plan")?;
-    let tail = &text[start..];
-    let end = tail.find("\n## Trust boundary")?;
-    Some(&tail[..end])
 }
 
 fn require_pr_summary_witness_line(
@@ -11919,8 +11951,11 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             "  - Route: `human-deep-review` — add a `# Safety` section naming caller obligations for each site.\n\n",
             "## Trust boundary\n",
         );
-        let check =
-            |text: &str| require_pr_summary_owner_group(text, Path::new("pr-summary.md"), &owners);
+        let path = Path::new("pr-summary.md");
+        let check = |text: &str| {
+            let (table, witness) = pr_summary_sections(text, path)?;
+            require_pr_summary_owner_group(table, witness, path, &owners)
+        };
         check(sample)?;
         for cue in [
             "src/lib.rs:2",
@@ -11935,11 +11970,8 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             let extra = format!("{marker} conflicting data\n{marker}");
             err_text(check(&sample.replace(marker, &extra)))?;
         }
-        err_text(require_pr_summary_owner_group(
-            sample,
-            Path::new("pr-summary.md"),
-            &[],
-        ))?;
+        let (table, witness) = pr_summary_sections(sample, path)?;
+        err_text(require_pr_summary_owner_group(table, witness, path, &[]))?;
         Ok(())
     }
 

@@ -20200,6 +20200,46 @@ Snapshot reports:
     }
 
     #[test]
+    fn first_pr_artifact_checker_bounds_pr_summary_sections_and_routes() -> Result<(), String> {
+        let dir = first_pr_identity_fixture("unsafe-review-pr-summary-sections")?;
+        let path = dir.join("pr-summary.md");
+        let summary = read_to_string(&path)?;
+        for (marker, changed, expected) in [
+            (
+                "## Card table",
+                "## Card table\n\n## Card table",
+                "repeats `## Card table`",
+            ),
+            (
+                "## Witness plan",
+                "## Witness plan\n\n## Other",
+                "must place `## Trust boundary`",
+            ),
+            (
+                "  - Route:",
+                "   - Route: other\n  - Route:",
+                "exactly one matching route",
+            ),
+        ] {
+            fs::write(&path, summary.replacen(marker, changed, 1))
+                .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+            let err = check_first_pr_artifacts(&dir).err().unwrap_or_default();
+            assert!(err.contains(expected), "{marker}: {err}");
+        }
+        fs::write(
+            &path,
+            summary.replace(
+                "  - Route: `miri` because route\n",
+                "  - Route: `miri` because route  \n",
+            ),
+        )
+        .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        let result = check_first_pr_artifacts(&dir);
+        fs::remove_dir_all(&dir).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        result
+    }
+
+    #[test]
     fn first_pr_artifact_checker_rejects_pr_summary_card_table_drift() -> Result<(), String> {
         let dir = unique_temp_dir("unsafe-review-first-pr-card-table-drift")?;
         fs::create_dir_all(&dir).map_err(|err| format!("create temp dir failed: {err}"))?;
