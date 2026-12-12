@@ -1,4 +1,4 @@
-//! Stage a complete CLI text artifact next to its destination before
+//! Stage a complete text artifact next to its destination before
 //! replacing a previous run. Never open the old output for truncation.
 
 use std::fs::{self, File};
@@ -6,7 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+/// Create missing parent directories for an explicit output path.
+pub fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -62,23 +63,61 @@ fn temporary_sibling(path: &Path, destination: Option<&Path>) -> io::Result<(Pat
     ))
 }
 
-pub(crate) fn replace(path: &Path, contents: &str) -> Result<(), String> {
+/// Stage a complete sibling and rename it over the requested output.
+pub fn replace(path: &Path, contents: &str) -> Result<(), String> {
     replace_with_destination(path, contents, None)
 }
 
-pub(crate) fn replace_with_destination(
+/// As [`replace`], also restricting the staging file to the permissions
+/// of a future destination (e.g. a partial report awaiting promotion).
+pub fn replace_with_destination(
     path: &Path,
     contents: &str,
     destination: Option<&Path>,
 ) -> Result<(), String> {
-    ensure_parent_dir(path)?;
-    let (tmp, mut file) = temporary_sibling(path, destination)
-        .map_err(|err| format!("stage {} failed: {err}", path.display()))?;
-    let written = file.write_all(contents.as_bytes());
-    drop(file);
-    if let Err(err) = written.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write {} failed: {err}", path.display()));
+    StagedFile::write(path, contents, destination)?.commit()
+}
+
+/// A failed write or an abandoned batch leaves previously written files
+/// untouched. Each rename is atomic, a sequence of renames is not.
+pub(crate) struct StagedFile<'a> {
+    path: &'a Path,
+    temporary: Option<PathBuf>,
+}
+
+impl<'a> StagedFile<'a> {
+    pub(crate) fn write(
+        path: &'a Path,
+        contents: &str,
+        destination: Option<&Path>,
+    ) -> Result<Self, String> {
+        ensure_parent_dir(path)?;
+        let (tmp, mut file) = temporary_sibling(path, destination)
+            .map_err(|err| format!("stage {} failed: {err}", path.display()))?;
+        let staged = Self {
+            path,
+            temporary: Some(tmp),
+        };
+        let written = file.write_all(contents.as_bytes());
+        drop(file);
+        written.map_err(|err| format!("write {} failed: {err}", path.display()))?;
+        Ok(staged)
     }
-    Ok(())
+
+    pub(crate) fn commit(mut self) -> Result<(), String> {
+        if let Some(tmp) = &self.temporary {
+            fs::rename(tmp, self.path)
+                .map_err(|err| format!("write {} failed: {err}", self.path.display()))?;
+            self.temporary = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.temporary {
+            let _ = fs::remove_file(tmp);
+        }
+    }
 }

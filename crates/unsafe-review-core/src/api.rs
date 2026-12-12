@@ -1,3 +1,4 @@
+pub mod artifact;
 mod scan;
 
 pub use scan::ScanLimitations;

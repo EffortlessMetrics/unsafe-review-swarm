@@ -3,7 +3,7 @@ mod command;
 mod execute;
 mod latency;
 mod lsp;
-mod output_file;
+use unsafe_review_core::api::artifact as output_file;
 mod parse;
 
 /// A typed failure returned by [`run`].
