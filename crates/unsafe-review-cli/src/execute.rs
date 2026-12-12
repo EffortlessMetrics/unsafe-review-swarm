@@ -388,7 +388,7 @@ fn render_check_sections(
     aperture: Option<&AnalysisAperture>,
     impact: Option<&ImpactInventory>,
     stages: Option<&StageInventory>,
-) -> String {
+) -> Result<String, String> {
     let selected = bundle.is_some() || aperture.is_some() || impact.is_some() || stages.is_some();
     if !selected {
         return render_with_format_and_provenance(output, format, short, provenance);
@@ -416,9 +416,9 @@ fn render_check_sections(
             if let Some(stages) = stages {
                 rendered.push_str(&render_stages_human(stages));
             }
-            rendered
+            Ok(rendered)
         }
-        Format::Json => render_json_with_sections(
+        Format::Json => Ok(render_json_with_sections(
             output,
             provenance,
             bundle.map(|bundle| ConfigurationArgs {
@@ -429,7 +429,7 @@ fn render_check_sections(
             aperture.cloned(),
             impact.cloned(),
             stages.cloned(),
-        ),
+        )),
         _ => render_with_format_and_provenance(output, format, short, provenance),
     }
 }
@@ -513,7 +513,7 @@ fn run_check(
         aperture.as_ref(),
         impact.as_ref(),
         stages.as_ref(),
-    );
+    )?;
     clock.tick(crate::latency::PHASE_PROJECTIONS);
     let output_bytes = rendered.len() as u64;
     if let Some(path) = options.out {
@@ -636,8 +636,15 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         );
     }
     clock.tick(crate::latency::PHASE_ANALYZE);
-    let rendered =
+    let report =
         render_with_format_and_provenance(&output, &check.format, check.short, Some(&provenance));
+    let rendered = report.map_err(|err| {
+        crate::RunFailure::Tool(repo_incomplete_error(
+            &mut reporter,
+            &err,
+            partial_path.as_deref(),
+        ))
+    })?;
     clock.tick(crate::latency::PHASE_PROJECTIONS);
     let rendered_bytes = rendered.len() as u64;
     if let Some(path) = report_path {
@@ -1059,7 +1066,7 @@ impl RepoStatusReporter {
             return Ok(None);
         };
         ensure_parent_dir(path)?;
-        fs::write(path, render_with_format(&output, &self.format, self.short))
+        fs::write(path, render_with_format(&output, &self.format, self.short)?)
             .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
         Ok(Some(path.clone()))
     }
@@ -1193,7 +1200,7 @@ impl RepoSignalState {
         ensure_parent_dir(path)?;
         // Signal-interrupt partials keep the full rendering: an interrupted
         // scan needs complete detail for diagnosis, not the short summary.
-        fs::write(path, render_with_format(&output, &self.format, false))
+        fs::write(path, render_with_format(&output, &self.format, false)?)
             .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
         Ok(Some(path.clone()))
     }
@@ -1942,9 +1949,13 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         let rendered = first_pr::render_first_pr_front_door_artifact(
             name,
             raw_rendered,
+            &output,
             &root,
             &manual_candidates,
         );
+        if name == "github-summary.md" {
+            check_github_summary_size(&rendered)?;
+        }
         if name == "comment-plan.json" {
             comment_plan_artifact = Some(rendered.clone());
         }
@@ -2408,11 +2419,22 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn check_github_summary_size(rendered: &str) -> Result<(), String> {
+    let words = rendered.split_whitespace().count();
+    let limit = unsafe_review_core::GITHUB_SUMMARY_WORD_LIMIT;
+    if words > limit {
+        return Err(format!(
+            "github-summary.md still needs {words} words after compaction (limit {limit}). Use --format pr-summary for a full standalone report or shorten long input fields before retrying first-pr."
+        ));
+    }
+    Ok(())
+}
+
 fn render_with_format(
     output: &unsafe_review_core::AnalyzeOutput,
     format: &Format,
     short: bool,
-) -> String {
+) -> Result<String, String> {
     render_with_format_and_provenance(output, format, short, None)
 }
 
@@ -2421,8 +2443,8 @@ fn render_with_format_and_provenance(
     format: &Format,
     short: bool,
     provenance: Option<&Provenance>,
-) -> String {
-    match format {
+) -> Result<String, String> {
+    Ok(match format {
         Format::Human if short => render_human_short(output),
         Format::Human => render_human(output),
         Format::Json => {
@@ -2434,12 +2456,16 @@ fn render_with_format_and_provenance(
         }
         Format::Markdown => render_markdown(output),
         Format::PrSummary => render_pr_summary(output),
-        Format::GithubSummary => render_github_summary(output),
+        Format::GithubSummary => {
+            let summary = render_github_summary(output);
+            check_github_summary_size(&summary)?;
+            summary
+        }
         Format::Sarif => render_sarif(output),
         Format::CommentPlan => render_comment_plan(output),
         Format::Lsp => render_lsp(output),
         Format::WitnessPlan => render_witness_plan(output),
-    }
+    })
 }
 
 // A downstream reader (e.g. head) can finish before the report does.
@@ -4411,6 +4437,17 @@ mod tests {
         AnalysisIdentity, AnalysisMode, AnalyzeOutput, DiscoveryOptions, PerFileScanStats,
         PolicyMode, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope, api::Summary,
     };
+
+    #[test]
+    fn github_summary_accepts_the_limit_and_rejects_overflow() -> Result<(), String> {
+        let exact = "word ".repeat(unsafe_review_core::GITHUB_SUMMARY_WORD_LIMIT);
+        super::check_github_summary_size(&exact)?;
+        let err = super::check_github_summary_size(&(exact + "extra"))
+            .err()
+            .ok_or("oversized summary accepted")?;
+        assert!(err.contains("--format pr-summary"), "{err}");
+        Ok(())
+    }
 
     fn test_scan_scope() -> RepoScanScopeMetadata {
         RepoScanScopeMetadata::new(Path::new("/tmp/repo"), &DiscoveryOptions::repo_defaults())
