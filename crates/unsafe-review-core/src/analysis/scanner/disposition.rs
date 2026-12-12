@@ -290,6 +290,8 @@ mod tests {
                 kind,
                 scope: super::UnsafeScope::Function,
                 leading_line_comment: false,
+                function: None,
+                header_len: snippet.len(),
                 start,
                 end,
                 line: 4,

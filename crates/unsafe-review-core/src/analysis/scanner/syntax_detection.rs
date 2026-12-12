@@ -30,15 +30,18 @@ pub(super) fn detect_syntax_sites<'src>(
     syntax_scan::SyntaxSiteIndex,
 ) {
     let mut sites = Vec::new();
-    let operation_blocks = operation_block_starts(parsed);
+    let mut operation_blocks = BTreeSet::new();
     let mut outside_scope = BTreeSet::new();
     let nonnull =
         disposition::nonnull_call_decisions(&parsed.nodes, !parsed.parse_errors.is_empty());
-    for fact in &parsed.nodes {
+    // Facts arrive in preorder. Visiting children first lets each concrete
+    // operation mark its own enclosing block without running the detector
+    // a second time just to decide whether to suppress a wrapper.
+    for fact in parsed.nodes.iter().rev() {
         let Some((kind, family)) = detect_syntax_site(SyntaxSiteCtx {
             fact,
             source: parsed.text,
-            operation_blocks: &operation_blocks,
+            operation_blocks: &mut operation_blocks,
             extern_names,
             extern_statics,
             local_static_muts,
@@ -69,9 +72,11 @@ pub(super) fn detect_syntax_sites<'src>(
             kind,
             family,
             card_snippet,
-            source_snippet: fact.snippet,
+            source_snippet: &fact.snippet[..fact.header_len],
+            function: fact.function,
         });
     }
+    sites.reverse();
     // A wrapping call such as Ok(unsafe { p.add(1) }) also mentions the
     // inner method. Keep the established full-line card when a real
     // in-scope operation of the same family is present.
@@ -149,7 +154,7 @@ pub(super) fn without_parent_duplicate_operations(
 struct SyntaxSiteCtx<'a> {
     fact: &'a SyntaxNodeFact<'a>,
     source: &'a str,
-    operation_blocks: &'a BTreeSet<usize>,
+    operation_blocks: &'a mut BTreeSet<usize>,
     extern_names: &'a BTreeSet<String>,
     extern_statics: &'a ExternStaticNames,
     local_static_muts: &'a BTreeSet<String>,
@@ -196,13 +201,34 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
     // its split or commented modifier cannot be recognized on one line.
     if fact.leading_line_comment
         && (fact.kind != SyntaxKind::FN
-            || declaration_prefix(fact.snippet)
+            || fact.snippet[..fact.header_len]
                 .lines()
                 .any(line_contains_unsafe_fn_declaration))
     {
         return None;
     }
-    let compact = one_line(fact.snippet);
+    if matches!(
+        fact.kind,
+        SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR
+    ) {
+        let result = detect_site(&syntax_detection_text(fact.snippet));
+        if let UnsafeScope::Block(start) = fact.scope
+            && matches!(result, Some((UnsafeSiteKind::Operation, _)))
+        {
+            operation_blocks.insert(start);
+        }
+        if matches!(
+            result,
+            Some((UnsafeSiteKind::Operation, OperationFamily::NonNullUnchecked))
+        ) && matches!(
+            nonnull.disposition_for_node(fact.start, fact.end),
+            Some(disposition::FamilyDisposition::CleanMiss { .. })
+        ) {
+            return None;
+        }
+        return result;
+    }
+    let compact = one_line(&fact.snippet[..fact.header_len]);
     let declaration = declaration_prefix(&compact);
     match fact.kind {
         // A quoted ABI surface already has an FFI card from text detection.
@@ -241,30 +267,20 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         SyntaxKind::STATIC if compact.contains("static mut") => {
             Some((UnsafeSiteKind::StaticMut, OperationFamily::StaticMut))
         }
-        SyntaxKind::PREFIX_EXPR
-            if is_raw_pointer_deref(&compact)
-                && !deref_operand_is_get_unchecked_call(&compact)
-                && matches!(fact.scope, UnsafeScope::Block(_)) =>
-        {
+        SyntaxKind::PREFIX_EXPR if is_raw_pointer_deref(&compact) => {
+            let UnsafeScope::Block(start) = fact.scope else {
+                return None;
+            };
+            operation_blocks.insert(start);
+            if deref_operand_is_get_unchecked_call(fact.snippet) {
+                return None;
+            }
             let family = if prefix_deref_is_assignment_target(fact, source) {
                 OperationFamily::RawPointerWrite
             } else {
                 OperationFamily::RawPointerDeref
             };
             Some((UnsafeSiteKind::Operation, family))
-        }
-        SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
-            let result = detect_site(&syntax_detection_text(&compact));
-            if matches!(
-                result,
-                Some((UnsafeSiteKind::Operation, OperationFamily::NonNullUnchecked,))
-            ) && matches!(
-                nonnull.disposition_for_node(fact.start, fact.end),
-                Some(disposition::FamilyDisposition::CleanMiss { .. })
-            ) {
-                return None;
-            }
-            result
         }
         _ => None,
     }
@@ -282,11 +298,14 @@ fn card_snippet_for(
     family: &OperationFamily,
     source: &str,
 ) -> String {
-    let compact = one_line(fact.snippet);
+    let compact = one_line(&fact.snippet[..fact.header_len]);
     match kind {
         UnsafeSiteKind::UnsafeBlock => "unsafe {".to_string(),
-        UnsafeSiteKind::UnsafeFn
-        | UnsafeSiteKind::UnsafeTrait
+        UnsafeSiteKind::UnsafeFn if fact.header_len < fact.snippet.len() => {
+            format!("{} {{", compact.trim_end())
+        }
+        UnsafeSiteKind::UnsafeFn => compact,
+        UnsafeSiteKind::UnsafeTrait
         | UnsafeSiteKind::UnsafeImpl
         | UnsafeSiteKind::UnsafeImplSend
         | UnsafeSiteKind::UnsafeImplSync
@@ -316,14 +335,7 @@ fn detect_unsafe_block(
     local_modules: &BTreeSet<String>,
     unions: &UnionDeclarations,
 ) -> Option<(UnsafeSiteKind, OperationFamily)> {
-    // Mask before joining lines so a line comment cannot erase later calls.
-    let mut state = LineCommentState::default();
-    let mut code = String::with_capacity(fact.snippet.len());
-    for line in fact.snippet.lines() {
-        code.push_str(&line_for_text_detection(line, &mut state));
-        code.push(' ');
-    }
-    let masked = normalize_call_spacing(&one_line(&code));
+    let masked = syntax_detection_text(fact.snippet);
     if ffi_boundary_applicability(&masked, extern_names, local_modules) {
         return Some((UnsafeSiteKind::FfiCall, OperationFamily::Ffi));
     }
@@ -458,37 +470,34 @@ fn source_line_at(source: &str, offset: usize) -> Option<&str> {
     source.get(start..end)
 }
 
-fn operation_block_starts(parsed: &ParsedSource<'_>) -> BTreeSet<usize> {
-    parsed
-        .nodes
-        .iter()
-        .filter_map(|fact| {
-            let UnsafeScope::Block(start) = fact.scope else {
-                return None;
-            };
-            is_syntax_operation(fact).then_some(start)
-        })
-        .collect()
-}
-
-fn is_syntax_operation(fact: &SyntaxNodeFact<'_>) -> bool {
-    match fact.kind {
-        SyntaxKind::PREFIX_EXPR => is_raw_pointer_deref(&one_line(fact.snippet)),
-        SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
-            matches!(
-                detect_site(&syntax_detection_text(&one_line(fact.snippet))),
-                Some((UnsafeSiteKind::Operation, _family))
-            )
-        }
-        _ => false,
-    }
-}
-
 fn normalize_call_spacing(text: &str) -> String {
     text.replace(" (", "(")
 }
 
-pub(super) fn syntax_detection_text(compact: &str) -> String {
+/// Mask physical lines first. Flattening first lets a line comment
+/// swallow subsequent method or path segments.
+pub(super) fn syntax_detection_text(source: &str) -> String {
     let mut state = LineCommentState::default();
-    normalize_call_spacing(line_for_text_detection(compact, &mut state).trim())
+    if !source.contains('\n') {
+        let masked = line_for_text_detection(source, &mut state);
+        return normalize_call_spacing(masked.trim());
+    }
+    let mut code = String::with_capacity(source.len());
+    for line in source.lines() {
+        let masked = line_for_text_detection(line, &mut state);
+        let part = masked.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !code.is_empty()
+            && !part.starts_with("::")
+            && !part.starts_with('.')
+            && !code.ends_with("::")
+            && !code.ends_with('.')
+        {
+            code.push(' ');
+        }
+        code.push_str(part);
+    }
+    normalize_call_spacing(&one_line(&code))
 }

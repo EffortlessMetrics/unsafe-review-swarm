@@ -726,11 +726,15 @@ pub(super) struct DetectedSyntaxSite<'src> {
     family: OperationFamily,
     card_snippet: String,
     source_snippet: &'src str,
+    function: Option<&'src str>,
 }
 
 fn syntax_owner(site: &DetectedSyntaxSite<'_>, lines: &[&str], idx: usize) -> Option<String> {
     match site.kind {
-        UnsafeSiteKind::UnsafeFn => parse_fn_name(site.source_snippet),
+        UnsafeSiteKind::UnsafeFn => site
+            .function
+            .map(str::to_string)
+            .or_else(|| parse_fn_name(site.source_snippet)),
         UnsafeSiteKind::UnsafeTrait => parse_trait_name(site.source_snippet),
         UnsafeSiteKind::UnsafeImpl
         | UnsafeSiteKind::UnsafeImplSend
@@ -742,7 +746,9 @@ fn syntax_owner(site: &DetectedSyntaxSite<'_>, lines: &[&str], idx: usize) -> Op
         UnsafeSiteKind::Operation if site.family == OperationFamily::TargetFeature => {
             find_following_fn_owner(lines, idx)
         }
-        _ => None,
+        UnsafeSiteKind::Operation | UnsafeSiteKind::FfiCall | UnsafeSiteKind::UnsafeBlock => {
+            site.function.map(str::to_string)
+        }
     }
     .or_else(|| find_owner(lines, idx))
 }
@@ -1001,12 +1007,10 @@ fn line_contains_anchored_ptr_path(line: &str, suffix: &str) -> bool {
     false
 }
 
-fn site_key(
-    line: usize,
-    kind: &UnsafeSiteKind,
-    family: &OperationFamily,
-) -> (usize, String, String) {
-    (line, kind.as_str().to_string(), family.as_str().to_string())
+type SiteKey = (usize, &'static str, &'static str);
+
+fn site_key(line: usize, kind: &UnsafeSiteKind, family: &OperationFamily) -> SiteKey {
+    (line, kind.as_str(), family.as_str())
 }
 
 fn visibility_for_snippet(snippet: &str) -> &'static str {
@@ -1073,6 +1077,7 @@ mod tests {
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::RawPointerRead,
             card_snippet: "unsafe { ptr.read() }".to_string(),
+            function: None,
             source_snippet: "unsafe { ptr.read() }",
         };
         let child = DetectedSyntaxSite {
@@ -1084,6 +1089,7 @@ mod tests {
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::RawPointerRead,
             card_snippet: "ptr.read()".to_string(),
+            function: None,
             source_snippet: "ptr.read()",
         };
 
@@ -1778,6 +1784,7 @@ mod tests {
             column: 1,
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::TargetFeature,
+            function: None,
             source_snippet: "#[target_feature(enable = \"sse2\")]",
             card_snippet: "#[target_feature(enable = \"sse2\")]".to_string(),
             start: 0,
@@ -2861,6 +2868,101 @@ impl<T> Tagged<T> {\n\
                     .any(|site| site.operation.family == OperationFamily::PointerArithmetic),
                 "{source:?} generated {sites:#?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn call_detection_masks_comments_before_joining_lines() -> Result<(), String> {
+        for (expr, family) in [
+            (
+                "std::ptr // .add(1)\n ::read(p)",
+                OperationFamily::RawPointerRead,
+            ),
+            ("p // .read()\n .add(1)", OperationFamily::PointerArithmetic),
+            ("p /* .add(0) */\n .read()", OperationFamily::RawPointerRead),
+        ] {
+            let src = format!("pub fn read(p: *const u8) {{ unsafe {{ {expr}; }} }}");
+            let sites = scan_changed_source(&src)?;
+            assert_eq!(sites.len(), 1, "{src:?} generated {sites:#?}");
+            assert_eq!(sites[0].operation.family, family, "{src}");
+            assert_eq!(sites[0].site.owner.as_deref(), Some("read"), "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_function_header_uses_the_parsed_body_boundary() -> Result<(), String> {
+        for separator in [
+            " /* { comment } */ ",
+            " // { comment }\n ",
+            " /* fn fake() {} */ ",
+        ] {
+            let source = format!("pub unsafe{separator}fn read(p: *const u8) {{ p.add(1); }}\n");
+            let sites = scan_changed_source(&source)?;
+            let declaration = sites.first().ok_or("missing unsafe declaration")?;
+            assert_eq!(declaration.site.owner.as_deref(), Some("read"), "{source}");
+            assert!(
+                declaration
+                    .site
+                    .snippet
+                    .ends_with("fn read(p: *const u8) {"),
+                "{source}: {}",
+                declaration.site.snippet
+            );
+            assert!(declaration.site.public_api_surface);
+            assert_eq!(sites.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_same_line_operations_retain_their_own_spans_and_owners() -> Result<(), String> {
+        for (source, owners) in [
+            (
+                "fn a(p: *const u8) -> u8 { unsafe { *p + *p } }",
+                ["a", "a"],
+            ),
+            (
+                "fn a(p: *const u8) { unsafe{ *p }; } fn b(p: *const u8) { unsafe{ *p }; }",
+                ["a", "b"],
+            ),
+            (
+                "fn a(p: *const u8) { unsafe { p.add(1); p.add(2); } }",
+                ["a", "a"],
+            ),
+            (
+                "fn a(p: *const u8) { unsafe { p.add(1).read(); p.add(2).read(); } }",
+                ["a", "a"],
+            ),
+        ] {
+            let sites = scan_changed_source(source)?;
+            let first = sites.first().ok_or("missing first operation")?;
+            let same = sites
+                .iter()
+                .filter(|site| site.operation.family == first.operation.family)
+                .collect::<Vec<_>>();
+            assert_eq!(same.len(), 2, "{source} generated {sites:#?}");
+            assert!(same[0].site.location.column < same[1].site.location.column);
+            assert_eq!(same[0].site.owner.as_deref(), Some(owners[0]));
+            assert_eq!(same[1].site.owner.as_deref(), Some(owners[1]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_calls_do_not_duplicate_the_inner_operation() -> Result<(), String> {
+        for source in [
+            "fn a(p: *const u8) { unsafe { consume(p.add(1)) } }",
+            "fn a(p: *const u8) { unsafe { p.add(1).read(); } }",
+            "fn a(p: *const u8) { let _ = Ok(unsafe { p.add(1) }); }",
+        ] {
+            let sites = scan_changed_source(source)?;
+            let adds = sites
+                .iter()
+                .filter(|site| site.operation.family == OperationFamily::PointerArithmetic)
+                .count();
+            assert_eq!(adds, 1, "{source} generated {sites:#?}");
         }
         Ok(())
     }

@@ -12,6 +12,10 @@ pub(crate) struct SyntaxNodeFact<'src> {
     pub(crate) kind: SyntaxKind,
     pub(crate) scope: UnsafeScope,
     pub(crate) leading_line_comment: bool,
+    /// Exact parsed name of the innermost function, if present.
+    pub(crate) function: Option<&'src str>,
+    /// Byte length before an unsafe function body, otherwise the full node.
+    pub(crate) header_len: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) line: usize,
@@ -29,34 +33,71 @@ pub(crate) enum UnsafeScope {
 }
 
 #[derive(Default)]
-struct Scopes {
-    active: Vec<(usize, UnsafeScope)>,
+struct Scopes<'src> {
+    active: Vec<(usize, UnsafeScope, Option<&'src str>)>,
 }
 
-impl Scopes {
+impl<'src> Scopes<'src> {
     // The syntax tree yields parents before children in source order. Expire
     // scopes at their exclusive end. A nested function always starts over.
-    fn for_node(&mut self, node: &SyntaxNode, start: usize, end: usize) -> UnsafeScope {
-        while self.active.last().is_some_and(|(until, _)| start >= *until) {
+    fn for_node(
+        &mut self,
+        node: &SyntaxNode,
+        text: &'src str,
+        start: usize,
+        end: usize,
+    ) -> (UnsafeScope, Option<&'src str>, usize) {
+        while self
+            .active
+            .last()
+            .is_some_and(|(until, ..)| start >= *until)
+        {
             self.active.pop();
         }
         let has_unsafe = || {
             node.children_with_tokens()
                 .any(|child| child.kind() == SyntaxKind::UNSAFE_KW)
         };
+        let (parent, mut function) = self
+            .active
+            .last()
+            .map_or((UnsafeScope::Outside, None), |&(_, scope, owner)| {
+                (scope, owner)
+            });
+        let mut header_len = end - start;
         let scope = match node.kind() {
-            SyntaxKind::FN if has_unsafe() => UnsafeScope::Function,
-            SyntaxKind::FN => UnsafeScope::Outside,
-            SyntaxKind::BLOCK_EXPR if has_unsafe() => UnsafeScope::Block(start),
-            _ => {
-                return self
-                    .active
-                    .last()
-                    .map_or(UnsafeScope::Outside, |&(_, scope)| scope);
+            SyntaxKind::FN => {
+                function = None;
+                let is_unsafe = has_unsafe();
+                for child in node.children() {
+                    let range = child.text_range();
+                    match child.kind() {
+                        SyntaxKind::NAME => {
+                            function = text.get(
+                                text_size_to_usize(range.start())..text_size_to_usize(range.end()),
+                            );
+                            if !is_unsafe {
+                                break;
+                            }
+                        }
+                        SyntaxKind::BLOCK_EXPR => {
+                            header_len = text_size_to_usize(range.start()).saturating_sub(start);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if is_unsafe {
+                    UnsafeScope::Function
+                } else {
+                    UnsafeScope::Outside
+                }
             }
+            SyntaxKind::BLOCK_EXPR if has_unsafe() => UnsafeScope::Block(start),
+            _ => return (parent, function, header_len),
         };
-        self.active.push((end, scope));
-        scope
+        self.active.push((end, scope, function));
+        (scope, function, header_len)
     }
 }
 
@@ -110,9 +151,12 @@ pub(crate) fn parse_source(text: &str) -> ParsedSource<'_> {
             let start = text_size_to_usize(first);
             let end = text_size_to_usize(range.end());
             let position = line_column(text, start, &line_starts);
+            let (scope, function, header_len) = scopes.for_node(&node, text, start, end);
             SyntaxNodeFact {
                 kind: node.kind(),
-                scope: scopes.for_node(&node, start, end),
+                scope,
+                function,
+                header_len,
                 leading_line_comment,
                 start,
                 end,
@@ -329,6 +373,7 @@ mod tests {
 
             for node in &parsed.nodes {
                 prop_assert!(node.start <= node.end);
+                prop_assert!(node.snippet.is_char_boundary(node.header_len));
                 prop_assert!(node.end <= parsed.text.len());
                 prop_assert!(parsed.text.is_char_boundary(node.start));
                 prop_assert!(parsed.text.is_char_boundary(node.end));

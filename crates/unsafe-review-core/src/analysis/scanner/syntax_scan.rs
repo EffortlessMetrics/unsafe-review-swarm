@@ -2,11 +2,12 @@ use super::{ScannedSite, fallback_unsafe_block_contains_specific_operation};
 use super::{scan_site, site_key};
 use crate::domain::{OperationFamily, UnsafeSiteKind};
 use crate::input::diff::DiffIndex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(crate) struct SyntaxSiteIndex {
     operation_lines: BTreeSet<usize>,
+    repeated: BTreeSet<super::SiteKey>,
     operation_block_lines: BTreeSet<usize>,
     outside_scope: BTreeSet<(usize, &'static str)>,
 }
@@ -27,11 +28,28 @@ impl SyntaxSiteIndex {
             })
             .map(|site| site.line)
             .collect::<BTreeSet<_>>();
+        // In source order, a second disjoint span with the same key
+        // proves that a single line-level fallback would lose a site.
+        let mut ends = BTreeMap::new();
+        let mut repeated = BTreeSet::new();
+        for site in syntax_sites {
+            let key = site_key(site.line, &site.kind, &site.family);
+            let end = ends.entry(key).or_insert(site.end);
+            if *end <= site.start {
+                repeated.insert(key);
+                *end = site.end;
+            }
+        }
         Self {
+            repeated,
             operation_lines,
             operation_block_lines,
             outside_scope,
         }
+    }
+
+    pub(super) fn has_multiple_spans(&self, key: &super::SiteKey) -> bool {
+        self.repeated.contains(key)
     }
 
     pub(super) fn rejected_by_scope(&self, line: usize, family: &OperationFamily) -> bool {
@@ -57,9 +75,10 @@ pub(super) fn backfill_sites(
     lines: &[&str],
     syntax_sites: Vec<super::DetectedSyntaxSite<'_>>,
     syntax_index: &SyntaxSiteIndex,
-    seen: &mut BTreeSet<(usize, String, String)>,
+    seen: &mut BTreeSet<super::SiteKey>,
 ) -> Vec<ScannedSite> {
     let mut out = Vec::new();
+    let mut emitted_until = BTreeMap::new();
     for detected in syntax_sites {
         if detected.kind == UnsafeSiteKind::UnsafeBlock
             && detected.family == OperationFamily::Unknown
@@ -67,7 +86,14 @@ pub(super) fn backfill_sites(
         {
             continue;
         }
-        if !seen.insert(site_key(detected.line, &detected.kind, &detected.family)) {
+        let key = site_key(detected.line, &detected.kind, &detected.family);
+        if syntax_index.has_multiple_spans(&key) {
+            let end = emitted_until.entry(key).or_default();
+            if detected.start < *end {
+                continue;
+            }
+            *end = detected.end;
+        } else if !seen.insert(key) {
             continue;
         }
         out.push(scan_site::syntax_site(

@@ -16,7 +16,7 @@ pub(super) fn sites(
     lines: &[&str],
     masked: &[String],
     dispatch: &mut super::disposition::FallbackDispatch<'_>,
-    seen: &mut BTreeSet<(usize, String, String)>,
+    seen: &mut BTreeSet<super::SiteKey>,
 ) -> Vec<ScannedSite> {
     let syntax_sites: &[_] = dispatch.syntax_sites;
     let syntax_index = dispatch.syntax_index;
@@ -244,7 +244,23 @@ struct FallbackShadowInput<'a> {
 }
 
 fn fallback_is_shadowed_by_syntax(input: FallbackShadowInput<'_>) -> bool {
-    syntax_site_covers_fallback(input.syntax_sites, input.line_no, input.kind, input.family)
+    // A continued method can match again on its own physical line.
+    // The parser retains the owner and exact start of the expression.
+    if *input.kind == UnsafeSiteKind::Operation
+        && (input.detection_trimmed.starts_with('.') || input.detection_trimmed.starts_with("::"))
+        && input.syntax_sites.iter().any(|site| {
+            site.kind == *input.kind
+                && site.family == *input.family
+                && site.line < input.line_no
+                && input.line_no <= site.end_line
+        })
+    {
+        return true;
+    }
+    input
+        .syntax_index
+        .has_multiple_spans(&site_key(input.line_no, input.kind, input.family))
+        || syntax_site_covers_fallback(input.syntax_sites, input.line_no, input.kind, input.family)
         || (*input.kind == UnsafeSiteKind::Operation
             && *input.family == OperationFamily::Transmute
             && is_incomplete_multiline_transmute_copy(input.detection_trimmed)
