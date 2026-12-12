@@ -282,6 +282,9 @@ pub(crate) fn capture_worktree(
         staged_rows
             .iter()
             .filter(|row| !deleted.contains(effective_path(row)))
+            // Intent-to-add entries have no staged blob, but their current
+            // content belongs in the initial working tree.
+            .chain(unstaged_rows.iter().filter(|row| row.status == 'A'))
             .cloned()
             .collect()
     };

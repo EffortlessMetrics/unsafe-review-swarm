@@ -399,3 +399,83 @@ fn hidden_working_edits_cannot_be_reported_as_an_empty_review() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn intent_on_an_unborn_branch_has_working_bytes_but_no_index_text() -> Result<(), String> {
+    let dir = unique_dir("snapshot-unborn-intent");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    git(&dir, &["init", "-q"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", "-N", SRC])?;
+    for scope in [LocalScope::Worktree, LocalScope::Unstaged] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        assert!(has_path(&snapshot.change_set().included_files, SRC));
+        assert_eq!(snapshot.previous_text(Path::new(SRC)), None);
+        assert_eq!(snapshot.current_text(Path::new(SRC)), Some(FIRST));
+        assert!(!snapshot.analyze(None)?.cards.is_empty());
+    }
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(staged.current_text(Path::new(SRC)), None);
+    assert!(staged.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn intent_becoming_a_staged_empty_file_invalidates_the_old_snapshot() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-empty-intent")?;
+    write(&dir, "new.rs", "")?;
+    git(&dir, &["add", "-N", "new.rs"])?;
+    let pending = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let path = Path::new("new.rs");
+    git(&dir, &["add", "new.rs"])?;
+    let ready = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert!(pending.verify_current().is_err());
+    assert_ne!(
+        pending.change_set().identities.index_state,
+        ready.change_set().identities.index_state
+    );
+    assert_eq!(pending.current_text(path), None);
+    assert_eq!(ready.current_text(path), Some(""));
+    git(&dir, &["rm", "--cached", SRC])?;
+    git(&dir, &["add", "-N", SRC])?;
+    let deletion = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(deletion.previous_text(Path::new(SRC)), Some(ORIGINAL));
+    assert_eq!(deletion.current_text(Path::new(SRC)), None);
+    Ok(())
+}
+
+#[test]
+fn link_placeholder_bytes_cannot_supply_source_or_supporting_tests() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-symlinks-disabled")?;
+    git(&dir, &["config", "core.symlinks", "false"])?;
+    write(&dir, "link.rs", FIRST)?;
+    let id = git(&dir, &["hash-object", "-w", "link.rs"])?;
+    git(
+        &dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{id},link.rs"),
+        ],
+    )?;
+    let link = Path::new("link.rs");
+    assert!(dir.join(link).is_file());
+    for scope in [LocalScope::Staged, LocalScope::Worktree] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        assert_eq!(
+            omitted_as(&snapshot.change_set().omitted_files, "link.rs"),
+            Some(OmissionReason::NonRegularFile)
+        );
+        assert!(snapshot.current_text(link).is_none());
+        assert!(snapshot.analyze(None)?.cards.is_empty());
+    }
+    git(&dir, &["commit", "-qm", "link"])?;
+    let unchanged = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert!(unchanged.current_text(link).is_none());
+    write(&dir, "link.rs", OTHER)?;
+    let modified = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    assert!(modified.current_text(link).is_none());
+    assert!(modified.analyze(None)?.cards.is_empty());
+    Ok(())
+}

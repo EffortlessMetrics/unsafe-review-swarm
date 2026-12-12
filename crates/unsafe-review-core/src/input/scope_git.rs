@@ -4,7 +4,7 @@
 //! `diff --name-status`, and `ls-files` variants that read the index,
 //! worktree, and object names but never write objects, refs, index entries,
 //! or worktree bytes. In particular the index identity is a digest over
-//! `ls-files --stage` records, never a `write-tree` materialization.
+//! `ls-files --stage` records and intent-to-add flags.
 
 use super::changeset::{FileChangeKind, FileRename, OmissionReason, OmittedFile};
 use crate::sha256_hex_of;
@@ -136,25 +136,9 @@ impl Default for DiscoverOptions {
     }
 }
 
-/// Non-mutating identity of the current index state.
-///
-/// Canonical digest over `git ls-files --stage` records (mode, blob id,
-/// index stage, path), sorted by path. Unlike `git write-tree` this never
-/// writes objects into the repository object database: it observes the index
-/// without changing the index, the worktree, refs, or stored objects.
-/// Unmerged index entries are covered honestly (their nonzero stage is part
-/// of the digest); unparseable output fails closed.
-pub fn discover_index_state(toplevel: &Path) -> Result<String, String> {
-    Ok(index_records(toplevel)?.1)
-}
-
-pub(crate) fn index_records(root: &Path) -> Result<(String, String), String> {
-    let records = git_output(root, &["ls-files", "--stage", "-z"], "read index")?;
-    // Git emits these in index order. Preserve the NUL terminators so a path
-    // containing a newline cannot masquerade as a second stage record.
-    let digest = format!("index-sha256:{}", sha256_hex_of(records.as_bytes()));
-    Ok((records, digest))
-}
+mod index;
+pub use index::discover_index_state;
+pub(crate) use index::index_records;
 
 /// Re-verify that the repository did not move under a local-scope discovery.
 ///
@@ -348,9 +332,18 @@ pub(crate) fn digest_worktree_state(
     non_regular_out: &mut Vec<PathBuf>,
     capture: &mut Capture<'_>,
 ) -> Result<String, String> {
+    let placeholders = if paths.is_empty() {
+        BTreeSet::new()
+    } else {
+        index::link_placeholders(toplevel)?
+    };
     let mut hasher_input = String::new();
     let untracked: BTreeSet<_> = untracked.iter().collect();
     for path in paths {
+        if placeholders.contains(path) {
+            non_regular_out.push(path.clone());
+            continue;
+        }
         let bytes = match read_worktree_file(toplevel, path)? {
             Ok(bytes) => bytes,
             Err(OmissionReason::NonRegularFile) => {

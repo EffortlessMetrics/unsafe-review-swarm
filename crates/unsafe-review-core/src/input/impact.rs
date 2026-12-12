@@ -276,17 +276,32 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
     owners
 }
 
-/// Coalesce the function spans affected by the selected line edits. A
-/// deletion immediately before a function does not touch its body.
+/// Coalesce the function spans affected by the selected line edits. At
+/// the first line of an owner, only a deletion from its previous prefix
+/// (documentation or attributes) counts. Removing a neighbor does not.
 pub(crate) fn changed_owner_ranges(
     text: &str,
     added: &BTreeSet<usize>,
     deleted: &BTreeSet<usize>,
+    previous: &str,
+    after_removed: &BTreeMap<usize, usize>,
 ) -> BTreeMap<usize, usize> {
+    let mut removed_prefixes = BTreeSet::new();
+    if !after_removed.is_empty() {
+        for owner in owner_ranges(previous) {
+            // A declaration without a body ends at its semicolon. A fully
+            // deleted declaration must not select the following item.
+            let limit = owner.body_line.min(owner.end_line);
+            for (_, &next) in after_removed.range(owner.start_line..limit) {
+                removed_prefixes.insert(next);
+            }
+        }
+    }
     let mut ranges = BTreeMap::<usize, usize>::new();
     for owner in owner_ranges(text) {
         let (start, end) = (owner.start_line, owner.end_line);
-        let touches = added.range(start..=end).next().is_some()
+        let touches = removed_prefixes.contains(&start)
+            || added.range(start..=end).next().is_some()
             || (start < end && deleted.range(start + 1..=end).next().is_some());
         if touches {
             if let Some(mut last) = ranges.last_entry()

@@ -305,3 +305,32 @@ fn review_root_is_independent_of_inherited_git_worktree_and_index() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn removing_attached_safety_docs_reselects_only_the_affected_api() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-doc-deletion")?;
+    let file = root.join("src/lib.rs");
+    fs::write(
+        &file,
+        format!("/// # Safety\n/// p must be valid.\n{STAGED}"),
+    )?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&file, STAGED)?;
+    let review = work_json(&root, "--unstaged")?;
+    assert_eq!(review["cards"][0]["site"]["owner"], "staged_read");
+    assert_eq!(
+        review["cards"][0]["coverage"]["contract_coverage"],
+        "missing"
+    );
+    let tasks = agent_index(&root, &["--unstaged"])?;
+    assert_eq!(tasks["tasks"][0]["changed"], false);
+    // Removing an unrelated preceding function must not have the same effect.
+    fs::write(&file, format!("pub fn other() {{}}\n{STAGED}"))?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&file, STAGED)?;
+    assert_eq!(
+        work_json(&root, "--unstaged")?["cards"],
+        serde_json::json!([])
+    );
+    Ok(())
+}

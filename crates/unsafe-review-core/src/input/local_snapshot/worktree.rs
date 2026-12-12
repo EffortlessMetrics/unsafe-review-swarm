@@ -2,7 +2,7 @@
 //! is moved into the snapshot, never reopened as a scan input.
 
 use super::{LocalScope, LocalSourceSnapshot, SourceText, objects};
-use crate::input::changeset::{ChangeSet, FileChangeKind, OmissionReason};
+use crate::input::changeset::{ChangeSet, FileChangeKind};
 use crate::input::changeset_local::{capture_unstaged, capture_worktree};
 use crate::input::scope_git::{
     Capture, DiscoverOptions, RepoFacts, git_output, read_worktree_file,
@@ -62,12 +62,15 @@ pub(super) fn complete(
     // Unchanged tracked tests and policy can affect cards. Capture them as
     // well, without bringing excluded untracked files into the analysis.
     for (path, entry) in base {
-        if !super::is_source(path) || skipped.contains(path) || current.files.contains_key(path) {
+        if matches!(entry, objects::Entry::NonRegular)
+            || !super::is_source(path)
+            || skipped.contains(path)
+            || current.files.contains_key(path)
+        {
             continue;
         }
         match read_worktree_file(&set.root, path)? {
             Ok(bytes) => current.insert(path, bytes)?,
-            Err(OmissionReason::NonRegularFile) if matches!(entry, objects::Entry::NonRegular) => {}
             Err(reason) => {
                 return Err(format!(
                     "tracked source {} is {} (sparse or changing checkout); cannot capture the selected scope",

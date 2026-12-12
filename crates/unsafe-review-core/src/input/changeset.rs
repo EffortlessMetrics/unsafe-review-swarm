@@ -9,10 +9,9 @@
 //! analyzed source, and a quiet result names its scope rather than implying
 //! the source is clean.
 //!
-//! All Git access here is read-only with respect to user state. Discovery
-//! runs `git rev-parse`, `git diff --name-status`, and `git ls-files`. The
-//! index identity is a digest over `ls-files --stage` records, which observes
-//! the index without writing objects, refs, or worktree bytes. No `add`,
+//! Discovery uses read-only Git operations. The index identity covers
+//! `ls-files --stage` records and intent-to-add flags, without writing
+//! objects, refs, or worktree bytes. No `add`,
 //! `reset`, `stash`, `checkout`, `commit`, `write-tree`, or hook installation
 //! is performed.
 
@@ -217,7 +216,7 @@ pub struct ScopeIdentities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
     /// Non-mutating identity of the index state (digest over `ls-files
-    /// --stage` records), for staged-bearing scopes.
+    /// --stage` records and intent-to-add flags), for staged-bearing scopes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_state: Option<String>,
     /// Digest of worktree bytes that differ from the index, plus untracked

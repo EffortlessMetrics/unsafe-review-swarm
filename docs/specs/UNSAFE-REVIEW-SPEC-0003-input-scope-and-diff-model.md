@@ -31,10 +31,15 @@ The selected directory determines the Git checkout and its normal index.
 Repository paths, object directories and alternate indexes exported by a
 calling Git hook do not override that selection.
 
-An unborn HEAD supplies an empty base. Renames keep the previous path and
-text. A deletion has no current text. Removing a guard may bring the enclosing
-function into review while the surviving operation remains unchanged. Line
-comparisons normalize CRLF. The identity covers the original bytes.
+An unborn HEAD supplies an empty base. A file marked with `git add -N` has
+working bytes and no staged content. Actually staging an empty file changes
+the index identity. Git links remain excluded even where `core.symlinks=false`
+stores a target path in a regular file.
+
+Renames keep the previous path and text. A deletion has no current text.
+Removing a guard or an attached safety contract may bring the enclosing
+function into review while the surviving operation remains unchanged.
+Line comparisons normalize CRLF. The identity covers the original bytes.
 
 The analysis uses selected Rust sources and tests, the root manifest and
 tracked review policy. Local snapshots exclude imported checkout receipts.
