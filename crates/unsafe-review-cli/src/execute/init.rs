@@ -52,18 +52,19 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
     // Inspection always retains the native canonical identity. Windows command
     // spelling must round-trip before it can identify a repository or output.
     let root = resolved_root.as_path();
-    let root_text = init_path_text(root).ok().filter(|text| {
+    let root_text = super::handoff::path_text(root).ok().filter(|text| {
         !cfg!(windows) || fs::canonicalize(text).is_ok_and(|candidate| candidate == resolved_root)
     });
     let command_root = root_text.as_deref().map(Path::new);
-    let command_path =
-        |relative: &str| command_root.and_then(|root| init_path_text(&root.join(relative)).ok());
+    let command_path = |relative: &str| {
+        command_root.and_then(|root| super::handoff::path_text(&root.join(relative)).ok())
+    };
 
     let git_root = git_output(root, &["rev-parse", "--show-toplevel"]);
     let git_checkout =
         git_output(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
     let base_ref = detect_base_ref(root);
-    let root_arg = root_text.as_deref().map(init_shell_arg);
+    let root_arg = root_text.as_deref().map(super::handoff::shell_arg);
     let artifact_dir = command_path("target/unsafe-review");
     let badge_dir = command_path("badges");
     let baseline_ledger = command_path("policy/unsafe-review-baseline.toml");
@@ -75,7 +76,7 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
             .map(|(root_arg, ledger)| {
                 format!(
                     "unsafe-review baseline init --root {root_arg} --out {}",
-                    init_shell_arg(ledger)
+                    super::handoff::shell_arg(ledger)
                 )
             });
     let first_pr = base_ref
@@ -85,8 +86,8 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
         .map(|((base, root_arg), artifacts)| {
             format!(
                 "unsafe-review pr --root {root_arg} --base {} --out-dir {}",
-                init_shell_arg(base),
-                init_shell_arg(artifacts)
+                super::handoff::shell_arg(base),
+                super::handoff::shell_arg(artifacts)
             )
         });
     let command_prerequisite = root_text.is_none().then_some(
@@ -233,7 +234,7 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
                 "kind": "badge",
                 "status": "optional_snippet",
                 "command": root_arg.as_deref().zip(badge_dir.as_deref()).map(|(root_arg, badges)| {
-                    format!("unsafe-review badges --root {root_arg} --out {}", init_shell_arg(badges))
+                    format!("unsafe-review badges --root {root_arg} --out {}", super::handoff::shell_arg(badges))
                 }),
                 "snippet": "[![unsafe-review](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FOWNER%2FREPO%2Fmain%2Fbadges%2Funsafe-review.json)](docs/BADGE_POLICY.md)",
                 "reason": "Badge output is a numeric projection of review evidence, not a safety or UB-free claim; replace OWNER/REPO only after choosing a checked-in refresh path."
@@ -278,41 +279,6 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
     }))
 }
 
-fn init_path_text(path: &Path) -> Result<String, String> {
-    let text = path.to_str().ok_or_else(|| {
-        format!(
-            "init cannot represent this path in a command: {}",
-            path.display()
-        )
-    })?;
-    if cfg!(windows) {
-        // canonicalize adds the Windows extended-path prefix. Normal drive/UNC
-        // spelling is copyable in PowerShell and accepted by Git and the CLI.
-        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-        if let Some(unc) = text.strip_prefix("UNC\\") {
-            Ok(format!("//{}", unc.replace('\\', "/")))
-        } else {
-            Ok(text.replace('\\', "/"))
-        }
-    } else {
-        Ok(text.to_string())
-    }
-}
-
-fn init_shell_arg(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':')
-        })
-    {
-        value.to_string()
-    } else if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 fn file_proposal(
     root: &Path,
     command_root: Option<&Path>,
@@ -341,7 +307,7 @@ fn file_proposal(
     let diff = proposal_diff(relative, existing.as_deref(), content);
     json!({
         "path": relative,
-        "absolute_path": command_root.and_then(|root| init_path_text(&root.join(relative)).ok()),
+        "absolute_path": command_root.and_then(|root| super::handoff::path_text(&root.join(relative)).ok()),
         "exists": exists,
         "status": status,
         "operation": if status == "create" { "create" } else { "review_before_update" },

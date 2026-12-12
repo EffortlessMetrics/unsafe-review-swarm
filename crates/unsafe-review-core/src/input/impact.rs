@@ -276,6 +276,31 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
     owners
 }
 
+/// Coalesce the function spans affected by the selected line edits. A
+/// deletion immediately before a function does not touch its body.
+pub(crate) fn changed_owner_ranges(
+    text: &str,
+    added: &BTreeSet<usize>,
+    deleted: &BTreeSet<usize>,
+) -> BTreeMap<usize, usize> {
+    let mut ranges = BTreeMap::<usize, usize>::new();
+    for owner in owner_ranges(text) {
+        let (start, end) = (owner.start_line, owner.end_line);
+        let touches = added.range(start..=end).next().is_some()
+            || (start < end && deleted.range(start + 1..=end).next().is_some());
+        if touches {
+            if let Some(mut last) = ranges.last_entry()
+                && *last.get() >= start
+            {
+                *last.get_mut() = end.max(*last.get());
+            } else {
+                ranges.insert(start, end);
+            }
+        }
+    }
+    ranges
+}
+
 /// Relate changed new-file lines to unsafe subjects through enclosing `fn`
 /// ranges. Deterministic: items and edges sort by file, line, and card.
 /// Files that cannot be read or parsed yield limitations, never edges.

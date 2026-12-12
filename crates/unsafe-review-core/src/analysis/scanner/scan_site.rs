@@ -267,7 +267,7 @@ fn site_in_scope(
     diff.is_none_or(|d| {
         repo_mode
             || if syntax_site_uses_exact_range(kind) {
-                d.contains_in_range(rel, line, end_line)
+                d.contains_in_range(rel, line, end_line) || d.in_changed_owner(rel, line)
             } else {
                 d.contains_near(rel, line)
             }

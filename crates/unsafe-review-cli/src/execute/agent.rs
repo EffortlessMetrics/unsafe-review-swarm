@@ -8,51 +8,18 @@
 //! only omit rows. The selected packet behind each row's `packet_command`
 //! and the result/recheck envelope arrive in PR2/PR3.
 
-use crate::command::{AgentCommand, AgentTasksOptions, Format, ScopeSelect};
+use crate::command::{AgentCommand, AgentTasksOptions, Format};
 use unsafe_review_core::{
-    AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, PolicyMode, Scope,
-    TaskIndexOptions, TaskReadiness, TaskRole, analyze_with_discovery, assemble_task_index,
+    LocalSourceSnapshot, TaskIndexOptions, TaskReadiness, TaskRole, assemble_task_index,
     render_task_index_human,
 };
 
-use super::work::local_scope_diff;
-
-fn scope_name(scope: &ScopeSelect) -> &'static str {
-    match scope {
-        ScopeSelect::Staged => "staged",
-        ScopeSelect::Unstaged => "unstaged",
-        ScopeSelect::Worktree | ScopeSelect::CommitRange => "worktree",
-    }
-}
-
-fn analyze_scope(
-    root: &std::path::Path,
-    scope: &ScopeSelect,
-) -> Result<(AnalyzeOutput, unsafe_review_core::ChangeSet), String> {
-    let (set, diff_text, _) = local_scope_diff(root, scope)?;
-    let output = analyze_with_discovery(
-        AnalyzeInput {
-            root: root.to_path_buf(),
-            scope: Scope::Diff,
-            diff: DiffSource::Text(diff_text),
-            mode: AnalysisMode::Draft,
-            policy: PolicyMode::Advisory,
-            include_unchanged_tests: true,
-            max_cards: None,
-        },
-        DiscoveryOptions::default(),
-    )?;
-    Ok((output, set))
-}
+use super::work;
 
 /// Rebuild the exact command that reproduces this index, so a consumer can
 /// recheck the same scope, filters, and cap after editing.
-fn recheck_command(options: &AgentTasksOptions) -> String {
-    let mut command = format!(
-        "unsafe-review agent tasks --scope {} --root {}",
-        scope_name(&options.scope),
-        options.root.display()
-    );
+fn recheck_command(options: &AgentTasksOptions, scope: &str, root: &str) -> String {
+    let mut command = format!("unsafe-review agent tasks --scope {scope} --root {root}");
     if let Some(role) = options.role.as_deref() {
         command.push_str(&format!(" --role {role}"));
     }
@@ -89,31 +56,38 @@ fn index_options(options: &AgentTasksOptions) -> Result<TaskIndexOptions, String
 }
 
 fn run_tasks(options: &AgentTasksOptions) -> Result<(), String> {
-    let (output, set) = analyze_scope(&options.root, &options.scope)?;
-    let packet_prefix = format!("unsafe-review context --root {}", options.root.display());
+    let filters = index_options(options)?;
+    let snapshot = LocalSourceSnapshot::acquire(&options.root, work::local_scope(&options.scope)?)?;
+    let output = snapshot.analyze(None)?;
+    let set = snapshot.change_set();
+    let root = work::command_root(set)?;
+    let scope = set.scope.as_str();
+    let packet_prefix = format!(
+        "unsafe-review context --root {root} --{scope} --changeset {}",
+        set.digest
+    );
     let index = assemble_task_index(
         &output,
         &set.digest,
-        &recheck_command(options),
+        &recheck_command(options, scope, &root),
         &packet_prefix,
-        &index_options(options)?,
+        &filters,
     );
-    match options.format {
+    let rendered = match options.format {
         Format::Json => {
-            let rendered = serde_json::to_string_pretty(&index)
+            let raw = serde_json::to_string(&index)
                 .map_err(|err| format!("serialize task index failed: {err}"))?;
-            println!("{rendered}");
+            work::with_identity(&raw, set)?
         }
-        Format::Human => {
-            println!("{}", render_task_index_human(&index));
-        }
-        _ => {
-            return Err(
-                "unsupported agent format; agent tasks projects `human` and `json` only"
-                    .to_string(),
-            );
-        }
-    }
+        Format::Human => format!(
+            "{}{}",
+            work::build_header(&options.scope, set),
+            render_task_index_human(&index)
+        ),
+        _ => return Err("agent tasks supports human and JSON output".to_string()),
+    };
+    snapshot.verify_current()?;
+    println!("{rendered}");
     Ok(())
 }
 
@@ -137,6 +111,8 @@ pub(crate) fn print_agent_help() {
     println!();
     println!("Read-only: one bounded row per actionable card with exact analysis,");
     println!("change-set, and subject identities plus the packet and recheck commands.");
-    println!("Filters omit rows without reclassifying; the cap truncates visibly with");
+    println!("The default worktree scope includes untracked Rust. Staged review reads");
+    println!("the index. Packet commands pin the selected scope and change set.");
+    println!("Filters omit rows without reclassifying. The cap truncates visibly with");
     println!("an expansion path. No source excerpts, prompts, secrets, or execution.");
 }

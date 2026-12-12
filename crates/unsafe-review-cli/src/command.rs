@@ -567,6 +567,13 @@ pub(crate) enum Command {
         root: PathBuf,
         out: PathBuf,
     },
+    LocalCard {
+        root: PathBuf,
+        id: String,
+        scope: ScopeSelect,
+        expected: Option<String>,
+        format: Format,
+    },
     Explain {
         root: PathBuf,
         id: String,
@@ -609,6 +616,7 @@ impl Command {
         match self {
             Command::Doctor { root }
             | Command::Badges { root, .. }
+            | Command::LocalCard { root, .. }
             | Command::Explain { root, .. }
             | Command::Context { root, .. }
             | Command::ReceiptValidate { root } => Some(root),

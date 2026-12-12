@@ -49,8 +49,8 @@ fn guard_missing_message(evidence: &[ObligationEvidence]) -> String {
     }
 }
 
-pub(super) struct CardBuildContext<'a> {
-    pub reach_sources: &'a evidence::ReachSources<'a>,
+pub(super) struct CardBuildContext<'a, 'source> {
+    pub reach_sources: &'a evidence::ReachSources<'source>,
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
@@ -59,7 +59,7 @@ pub(super) struct CardBuildContext<'a> {
 }
 
 pub(super) fn build_card(
-    ctx: &mut CardBuildContext<'_>,
+    ctx: &mut CardBuildContext<'_, '_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
 ) -> ReviewCard {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);

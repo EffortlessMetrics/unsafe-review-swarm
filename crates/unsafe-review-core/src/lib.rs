@@ -96,6 +96,7 @@ pub use input::impact::{
     AffectedSeam, ChangedItem, IMPACT_SCHEMA_VERSION, ImpactCause, ImpactInventory, ImpactSubject,
     relate_same_owner, render_impact_human,
 };
+pub use input::local_snapshot::{LocalScope, LocalSourceSnapshot};
 pub use input::scope_git::{DiscoverOptions, RepoFacts, discover_repo, worktree_dirty};
 pub use input::stages::{
     AnalysisStage, FactRequirement, FactState, STAGE_SCHEMA_VERSION, StageCompleteness,

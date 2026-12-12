@@ -129,6 +129,33 @@ impl PolicyState {
         })
     }
 
+    pub(crate) fn from_snapshot(snapshot: &crate::LocalSourceSnapshot) -> Result<Self, String> {
+        let ids = |name: &str, kind| -> Result<_, String> {
+            let path = Path::new(name);
+            let Some(text) = snapshot.current_text(path) else {
+                return Ok(BTreeSet::new());
+            };
+            Ok(parse_ledger_entries(path, kind, text)?
+                .into_iter()
+                .map(|entry| entry.card_id)
+                .collect())
+        };
+        let path = Path::new("policy/unsafe-review-baseline-snapshot.toml");
+        let coverage_snapshot = snapshot
+            .current_text(path)
+            .map(|text| parse_coverage_snapshot(path, text))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            baseline_ids: ids("policy/unsafe-review-baseline.toml", LedgerKind::Baseline)?,
+            suppression_ids: ids(
+                "policy/unsafe-review-suppressions.toml",
+                LedgerKind::Suppression,
+            )?,
+            coverage_snapshot,
+        })
+    }
+
     pub(crate) fn is_baseline_known(&self, id: &CardId) -> bool {
         self.baseline_ids.contains(&id.0)
     }
@@ -197,6 +224,14 @@ pub(crate) fn load_ledger_entries(
     }
     let text =
         fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    parse_ledger_entries(path, kind, &text)
+}
+
+fn parse_ledger_entries(
+    path: &Path,
+    kind: LedgerKind,
+    text: &str,
+) -> Result<Vec<LedgerEntry>, String> {
     let value = text
         .parse::<toml::Table>()
         .map(toml::Value::Table)
@@ -446,6 +481,13 @@ pub(crate) fn load_coverage_snapshot(
     }
     let text =
         fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    parse_coverage_snapshot(path, &text)
+}
+
+fn parse_coverage_snapshot(
+    path: &Path,
+    text: &str,
+) -> Result<BTreeMap<String, SnapshotCoverage>, String> {
     let value = text
         .parse::<toml::Table>()
         .map(toml::Value::Table)

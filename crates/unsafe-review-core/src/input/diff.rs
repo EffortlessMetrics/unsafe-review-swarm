@@ -9,6 +9,9 @@ pub(crate) struct DiffIndex {
     /// (`contains_near`, `contains_added_line`, `contains_in_range`) use
     /// `changed_lines` only; impact analysis unions both.
     pub(crate) deletion_anchors: BTreeMap<PathBuf, BTreeSet<usize>>,
+    /// Local source pairs can select the owner affected by a deletion
+    /// without marking unchanged lines as added. Absent for external diffs.
+    pub(crate) local_owners: BTreeMap<PathBuf, BTreeMap<usize, usize>>,
 }
 
 impl DiffIndex {
@@ -67,9 +70,22 @@ impl DiffIndex {
     }
 
     pub(crate) fn contains_near(&self, path: &PathBuf, line: usize) -> bool {
-        self.changed_lines
+        if self.local_owners.contains_key(path) {
+            return self.contains_added_line(path, line) || self.in_changed_owner(path, line);
+        }
+        self.changed_lines.get(path).is_some_and(|lines| {
+            lines
+                .range(line.saturating_sub(6)..=line.saturating_add(6))
+                .next()
+                .is_some()
+        })
+    }
+
+    pub(crate) fn in_changed_owner(&self, path: &Path, line: usize) -> bool {
+        self.local_owners
             .get(path)
-            .is_some_and(|lines| lines.iter().any(|changed| changed.abs_diff(line) <= 6))
+            .and_then(|owners| owners.range(..=line).next_back())
+            .is_some_and(|(_, end)| *end >= line)
     }
 
     /// Exact membership: the line itself was added by the diff (new-file
@@ -83,11 +99,11 @@ impl DiffIndex {
     }
 
     pub(crate) fn contains_in_range(&self, path: &PathBuf, start: usize, end: usize) -> bool {
-        self.changed_lines.get(path).is_some_and(|lines| {
-            lines
-                .iter()
-                .any(|changed| start <= *changed && *changed <= end)
-        })
+        start <= end
+            && self
+                .changed_lines
+                .get(path)
+                .is_some_and(|lines| lines.range(start..=end).next().is_some())
     }
 }
 

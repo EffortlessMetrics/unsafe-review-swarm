@@ -40,6 +40,11 @@ pre-publish #2250); not in the published 0.5.0 crates.
   each request and skip partial reports when only progress is needed.
   Linked files and directories no longer contribute static test evidence.
   ([#2309](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2309))
+- Local review now reads staged code from the Git index, compares unstaged
+  changes against that index, and includes untracked Rust files in combined
+  worktree review. Follow-up commands for individual cards verify the original
+  change set before showing details.
+  ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 
 ## 0.5.0 - 2026-09-17
 

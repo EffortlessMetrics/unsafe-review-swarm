@@ -363,8 +363,14 @@ impl ChangeSet {
             completeness,
             digest: String::new(),
         };
-        let encoding = set.canonical_encoding();
-        set.digest = format!("changeset-sha256:{}", sha256_hex_of(&encoding));
+        set.refresh_digest();
         set
+    }
+
+    pub(crate) fn refresh_digest(&mut self) {
+        self.digest = format!(
+            "changeset-sha256:{}",
+            sha256_hex_of(&self.canonical_encoding())
+        );
     }
 }

@@ -1,0 +1,271 @@
+//! Exercise both front doors against real Git objects in a foreign checkout.
+use super::*;
+
+const STAGED: &str = "pub unsafe fn staged_read(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n";
+
+fn work_json(root: &Path, scope: &str) -> Result<Value, Box<dyn Error>> {
+    let output = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(root)
+            .args([scope, "--json"]),
+    )?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn scope_json(root: &Path, scope: &str) -> Result<Value, Box<dyn Error>> {
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .args(["unsafe-review", "scope", "--root"])
+            .arg(root)
+            .args([scope, "--format", "json"]),
+    )?;
+    Ok(serde_json::from_slice::<Value>(&output.stdout)?["changeset"].clone())
+}
+
+#[test]
+fn removing_a_staged_site_from_disk_keeps_the_index_cards_and_tasks() -> Result<(), Box<dyn Error>>
+{
+    let (_temp, root) = work_fixture_repo("snapshot foreign root")?;
+    fs::write(root.join("src/lib.rs"), STAGED)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    let original = work_json(&root, "--staged")?;
+    let original_tasks = agent_index(&root, &["--staged"])?;
+    assert_eq!(original["cards"].as_array().map(Vec::len), Some(2));
+    assert_eq!(original_tasks["tasks"].as_array().map(Vec::len), Some(2));
+    fs::write(root.join("src/lib.rs"), "pub fn on_disk() {}\n")?;
+    let state = work_tree_state(&root)?;
+    let before = fs::read(root.join(".git/index"))?;
+    let selected = work_json(&root, "--staged")?;
+    let tasks = agent_index(&root, &["--staged"])?;
+    assert_eq!(selected["cards"], original["cards"]);
+    assert_eq!(
+        tasks["tasks"][0]["card_id"],
+        original_tasks["tasks"][0]["card_id"]
+    );
+    let scope = scope_json(&root, "--staged")?;
+    assert_eq!(scope["scope"], "staged");
+    assert_eq!(selected["changeset"], scope);
+    assert_eq!(tasks["changeset_digest"], scope["digest"]);
+    assert_eq!(tasks["changeset"], scope);
+    let human = checked_output(work_binary().arg("--root").arg(&root).arg("--staged"))?;
+    let text = String::from_utf8(human.stdout)?;
+    assert_contains(&text, scope["digest"].as_str().ok_or("no digest")?);
+    assert_contains(&text, "staged_read");
+    assert_eq!(fs::read(root.join(".git/index"))?, before);
+    assert_eq!(work_tree_state(&root)?, state);
+    for selected in ["--unstaged", "--worktree"] {
+        assert_eq!(work_json(&root, selected)?["cards"], serde_json::json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_review_analyzes_an_untracked_rust_file_with_spaces() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-untracked")?;
+    fs::write(root.join("src/new module.rs"), STAGED)?;
+    let combined = work_json(&root, "--worktree")?;
+    let tasks = agent_index(&root, &["--worktree"])?;
+    assert_eq!(combined["cards"][0]["site"]["file"], "src/new module.rs");
+    assert_eq!(tasks["tasks"][0]["file"], "src/new module.rs");
+    assert_eq!(combined["changeset"], scope_json(&root, "--worktree")?);
+    for scope in ["--staged", "--unstaged"] {
+        let excluded = work_json(&root, scope)?;
+        assert_eq!(excluded["summary"]["cards"], 0);
+        let pin = excluded["changeset"]["digest"]
+            .as_str()
+            .ok_or("missing scope")?;
+        for mut command in [work_binary(), agent_binary()] {
+            let report = checked_output(
+                command
+                    .arg("--root")
+                    .arg(&root)
+                    .args([scope, "--format", "human"]),
+            )?;
+            let human = String::from_utf8(report.stdout)?;
+            assert_contains(&human, pin);
+            assert_contains(&human, "src/new module.rs [untracked_excluded_by_scope]");
+        }
+        assert_eq!(
+            excluded["changeset"]["omitted_files"][0]["path"],
+            "src/new module.rs"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_static_test_evidence_comes_from_the_index() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-reach")?;
+    fs::create_dir(root.join("tests"))?;
+    fs::write(
+        root.join("tests/exact.rs"),
+        "#[test] fn hits() { staged_read(); }\n",
+    )?;
+    fs::write(root.join("src/new.rs"), STAGED)?;
+    run_git(&root, &["add", "."])?;
+    let expected = work_json(&root, "--staged")?;
+    assert_eq!(expected["cards"][0]["related_tests"][0]["name"], "hits");
+    fs::remove_file(root.join("tests/exact.rs"))?;
+    fs::write(
+        root.join("tests/ambient.rs"),
+        "#[test] fn decoy() { staged_read(); }\n",
+    )?;
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"other\"\n")?;
+    let actual = work_json(&root.join("src"), "--staged")?;
+    assert_eq!(actual["cards"], expected["cards"]);
+    Ok(())
+}
+
+#[test]
+fn deleting_a_guard_reselects_its_owner_without_calling_it_an_added_site()
+-> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-guard")?;
+    let guard = fs::read_to_string(fixture_root("nonnull_new_guard").join("src/lib.rs"))?;
+    fs::write(root.join("src/lib.rs"), &guard)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        guard.replace("    NonNull::new(ptr)?;\n", ""),
+    )?;
+    let staged = work_json(&root, "--staged")?;
+    assert_eq!(staged["cards"][0]["coverage"]["guard_coverage"], "present");
+    for scope in ["--unstaged", "--worktree"] {
+        let selected = work_json(&root, scope)?;
+        assert_eq!(selected["cards"][0]["site"]["owner"], "expose_nonnull");
+        assert_eq!(
+            selected["cards"][0]["coverage"]["guard_coverage"],
+            "missing"
+        );
+        let tasks = agent_index(&root, &[scope])?;
+        assert_eq!(tasks["scope"], &scope[2..]);
+        assert_eq!(tasks["tasks"][0]["changed"], scope == "--worktree");
+    }
+    Ok(())
+}
+
+#[test]
+fn unstaged_does_not_inherit_the_adjacent_staged_function() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-adjacent")?;
+    fs::write(root.join("src/lib.rs"), STAGED)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        format!("{STAGED}pub fn neighbor() {{}}\n"),
+    )?;
+    let selected = work_json(&root, "--unstaged")?;
+    assert_eq!(selected["cards"], serde_json::json!([]));
+    let staged = agent_index(&root, &["--staged"])?;
+    assert_eq!(staged["scope"], "staged");
+    assert_eq!(staged["tasks"].as_array().map(Vec::len), Some(2));
+    Ok(())
+}
+
+#[test]
+fn staged_packet_and_explanation_are_bound_to_the_selected_bytes() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot packet with 'quotes' and spaces")?;
+    let source = root.join("src/lib.rs");
+    fs::write(&source, STAGED)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&source, "pub fn worktree_only() {}\n")?;
+    let tasks = agent_index(&root, &["--staged"])?;
+    let id = tasks["tasks"][0]["card_id"].as_str().ok_or("absent card")?;
+    let pin = tasks["changeset_digest"]
+        .as_str()
+        .ok_or("absent changeset")?;
+    let packet = tasks["tasks"][0]["packet_command"]
+        .as_str()
+        .ok_or("absent packet")?;
+    assert_contains(packet, "--staged --changeset");
+    assert_contains(packet, pin);
+    let command = |name: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+        cmd.args(["unsafe-review", name, "--root"])
+            .arg(&root)
+            .args(["--staged", "--changeset", pin, id]);
+        cmd
+    };
+    let data = checked_output(&mut command("context"))?;
+    let value: Value = serde_json::from_slice(&data.stdout)?;
+    assert_eq!(value["changeset"]["digest"], pin);
+    let detail = checked_output(&mut command("explain"))?;
+    let text = String::from_utf8(detail.stdout)?;
+    assert_contains(&text, "staged_read");
+    assert_contains(&text, id);
+    #[cfg(unix)]
+    {
+        // Run the actual printed command through the shell on a controlled
+        // fixture; quoting and flag order are part of this contract.
+        let suffix = packet
+            .strip_prefix("unsafe-review ")
+            .ok_or("packet prefix")?;
+        let handoff = checked_output(
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("exec \"$0\" {suffix}"))
+                .arg(env!("CARGO_BIN_EXE_cargo-unsafe-review")),
+        )?;
+        let packet: Value = serde_json::from_slice(&handoff.stdout)?;
+        assert_eq!(packet["changeset"]["digest"], pin);
+    }
+    run_git(&root, &["add", "src/lib.rs"])?;
+    for name in ["context", "explain"] {
+        let rejected = command(name).output()?;
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert_contains(&String::from_utf8(rejected.stderr)?, "stale changeset");
+    }
+    Ok(())
+}
+
+#[test]
+fn local_card_flags_reject_ambiguous_queries_before_analysis() -> Result<(), Box<dyn Error>> {
+    let pin = format!("changeset-sha256:{}", "a".repeat(64));
+    let cases = [
+        (
+            vec!["context", "--staged", "--worktree", "id"],
+            "choose one",
+        ),
+        (
+            vec!["explain", "--changeset", &pin, "id"],
+            "requires a local scope",
+        ),
+        (
+            vec!["context", "--staged", "--changeset", "short", "id"],
+            "64 hex digits",
+        ),
+        (
+            vec![
+                "explain",
+                "--staged",
+                "--changeset",
+                &pin,
+                "--changeset",
+                &pin,
+                "id",
+            ],
+            "expected one",
+        ),
+        (
+            vec![
+                "context",
+                "--worktree",
+                "--file",
+                "lib.rs",
+                "--lines",
+                "1-2",
+            ],
+            "requires a card id",
+        ),
+    ];
+    for (args, message) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .args(args)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_contains(&String::from_utf8(output.stderr)?, message);
+    }
+    Ok(())
+}

@@ -59,7 +59,7 @@ pub(crate) struct ScannedSite {
     pub(crate) callee_target_feature: Option<(String, String)>,
 }
 
-pub(crate) use self::file_scan::scan_file;
+pub(crate) use self::file_scan::{FileScanResult, scan_file, scan_text};
 
 fn contains_any(line: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| line.contains(needle))

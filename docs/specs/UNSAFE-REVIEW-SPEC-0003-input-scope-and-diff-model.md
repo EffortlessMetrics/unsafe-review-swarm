@@ -14,6 +14,56 @@ Linked plan: ../../plans/0.1.0/implementation-plan.md
 
 Diff mode is default. Repo mode produces inventory and badges. Baseline mode compares current cards to accepted debt.
 
+### Local source selection
+
+`scope`, `work`, and `agent tasks` share one read-only `LocalSourceSnapshot`.
+The library also exposes the snapshot for named commit pairs. The table
+defines the bytes used for comparison, review cards and static evidence.
+
+| Selection | Previous source | Current source |
+| --- | --- | --- |
+| `--staged` | HEAD | Git index blobs, even after later edits |
+| `--unstaged` | Git index blobs | Tracked working files |
+| `--worktree` (default) | HEAD | Final working files, including non-ignored untracked Rust |
+| `scope --base B --head H` | Commit B | Commit H (defaults to HEAD) |
+
+An unborn HEAD supplies an empty base. Renames keep the previous path and
+text. A deletion has no current text. Removing a guard may bring the enclosing
+function into review while the surviving operation remains unchanged. Line
+comparisons normalize CRLF. The identity covers the original bytes.
+
+The analysis uses selected Rust sources and tests, the root manifest and
+tracked review policy. Local snapshots exclude imported checkout receipts.
+The JSON `changeset` names the Git identities, source digest, selected and
+omitted files, renames, and scope limitations. In a `work` report the outer
+`scope` describes the detector mode (`diff`). Use `changeset.scope` for the
+local selection. A partial scope or an empty set of cards cannot establish
+that the entire repository is clean.
+
+From a workbench checkout, review a staged change and list its tasks with
+
+```bash
+cargo run --locked -p unsafe-review -- work --staged
+cargo run --locked -p unsafe-review -- agent tasks --staged
+```
+
+Use the printed `explain` or `context` command to inspect a card. Each command
+names the root, local scope and full `--changeset` digest. A mismatched digest
+or a changed input detected during acquisition or analysis requires a fresh
+review. Library callers delaying publication should call `verify_current`
+again. These checks detect observed changes without locking the checkout.
+
+### Limits and omissions
+
+Git listings and individual file reads are limited to 16 MiB each. Each
+endpoint retains up to 50,000 source files and 64 MiB of UTF-8 text. The
+local line comparison accepts up to one million lines across both sides.
+Oversized input, ambiguous index stages, invalid encoding, unavailable blobs,
+missing tracked support files in a sparse checkout and unresolved commit
+names produce an error. A selected link or unreadable working file appears as
+an omission. Only available history is used in a shallow clone. The command
+never widens a failed local query to a repository scan.
+
 ## Non-goals
 
 - no soundness claim

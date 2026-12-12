@@ -52,6 +52,7 @@ mod card_lookup;
 mod confirm;
 mod environment;
 mod first_pr;
+mod handoff;
 mod init;
 mod movement_section;
 mod scope;
@@ -268,6 +269,14 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
             Ok(())
         }
         Command::Badges { root, out } => badges(&root, &out).map_err(crate::RunFailure::Tool),
+        Command::LocalCard {
+            root,
+            id,
+            scope,
+            expected,
+            format,
+        } => work::local_card(&root, &id, &scope, expected.as_deref(), format)
+            .map_err(crate::RunFailure::Tool),
         Command::Explain { root, id, format } => {
             explain(&root, &id, format).map_err(crate::RunFailure::Tool)
         }
@@ -450,20 +459,6 @@ fn render_check_sections(
     }
 }
 
-/// Footer builder for a framed `run_check` invocation: rendered after the
-/// analysis output is known, so it can name exact card follow-ups.
-pub(crate) type CheckFooter = Box<dyn FnOnce(&AnalyzeOutput) -> String>;
-
-/// Framing for one `run_check` invocation: which command name the latency
-/// receipt carries, plus an optional human-only header/footer around the
-/// rendered output. `check` and `pilot` pass no frame; `work` names its
-/// scope, identities, and copyable next commands.
-pub(crate) struct CheckFrame {
-    pub command_name: &'static str,
-    pub header: Option<String>,
-    pub footer: Option<CheckFooter>,
-}
-
 fn run_check(
     options: CheckOptions,
     scope: Scope,
@@ -471,28 +466,6 @@ fn run_check(
     discovery: DiscoveryOptions,
 ) -> Result<(), crate::RunFailure> {
     let diff = diff_source(&options).map_err(crate::RunFailure::Tool)?;
-    run_check_with_diff(
-        options,
-        scope,
-        mode,
-        discovery,
-        diff,
-        CheckFrame {
-            command_name: "check",
-            header: None,
-            footer: None,
-        },
-    )
-}
-
-fn run_check_with_diff(
-    options: CheckOptions,
-    scope: Scope,
-    mode: AnalysisMode,
-    discovery: DiscoveryOptions,
-    diff: DiffSource,
-    frame: CheckFrame,
-) -> Result<(), crate::RunFailure> {
     let mut clock = crate::latency::PhaseClock::start();
     let scope_name = scope.as_str();
     let provenance = build_provenance(&options);
@@ -567,30 +540,14 @@ fn run_check_with_diff(
         stages.as_ref(),
     );
     clock.tick(crate::latency::PHASE_PROJECTIONS);
-    // The work frame wraps human output only: headers and next-command
-    // footers are console guidance, never part of a machine artifact.
-    let framed = match (&options.format, frame.header, frame.footer) {
-        (Format::Human, header, footer) => {
-            let mut out = String::new();
-            if let Some(header) = header {
-                out.push_str(&header);
-            }
-            out.push_str(&rendered);
-            if let Some(footer) = footer {
-                out.push_str(&footer(&output));
-            }
-            out
-        }
-        _ => rendered,
-    };
-    let output_bytes = framed.len() as u64;
+    let output_bytes = rendered.len() as u64;
     if let Some(path) = options.out {
         ensure_parent_dir(&path).map_err(crate::RunFailure::Tool)?;
-        fs::write(&path, &framed).map_err(|err| {
+        fs::write(&path, &rendered).map_err(|err| {
             crate::RunFailure::Tool(format!("write {} failed: {err}", path.display()))
         })?;
     } else {
-        println!("{framed}");
+        println!("{rendered}");
     }
     clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
     let policy_result = enforce_policy(&output);
@@ -614,7 +571,7 @@ fn run_check_with_diff(
     };
     crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
         path: options.latency_out.as_deref(),
-        command: frame.command_name,
+        command: "check",
         scope: scope_name,
         provenance: &provenance,
         options_digest: &options_digest,
@@ -3722,7 +3679,8 @@ fn print_scope_help() {
     );
     println!();
     println!("Read-only: prints the canonical change-set identity (scope, Git identities,");
-    println!("included/omitted files, completeness, digest).");
+    println!("included/omitted files, completeness, digest). This reads the selected");
+    println!("source, including tracked tests and policy, to bind the identity.");
     println!("The default scope is --worktree. --base selects a commit range (head defaults");
     println!("to HEAD). Identity only: no analysis runs and no safety claim is made.");
 }
@@ -3739,8 +3697,9 @@ fn print_work_help() {
     println!("or combined worktree changes against HEAD. The default scope is --worktree;");
     println!("the chosen scope and its identities headline every run. Same canonical");
     println!("cards and renderers as `check`; no PR bundle, no source edits, no hooks.");
-    println!("Files both staged and unstaged are named loudly on --staged runs because");
-    println!("worktree bytes are analyzed. Human and json project the same tasks.");
+    println!("Staged review reads index blobs, even after later edits. The combined");
+    println!("scope includes untracked Rust files. The report lists scope omissions.");
+    println!("Local snapshots use static evidence only. Re-run if the source changes.");
 }
 
 fn print_environment_help() {
@@ -3943,6 +3902,12 @@ fn print_pilot_help() {
     println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
 }
 
+fn print_local_card_help() {
+    println!("For a card from work or agent tasks, select the same source with");
+    println!("--staged, --unstaged or --worktree. Add --changeset <digest> to");
+    println!("reject a stale selection. The digest comes from the local report.");
+}
+
 fn print_explain_help() {
     println!("unsafe-review explain: show full detail for a single ReviewCard");
     println!();
@@ -3954,6 +3919,8 @@ fn print_explain_help() {
     println!("- --format <name> markdown (default) or json");
     println!("- --json          shorthand for --format json");
     println!("- --markdown      shorthand for --format markdown");
+    println!();
+    print_local_card_help();
     println!();
     println!("Examples:");
     println!("  unsafe-review explain UR-abc123-c1");
@@ -3978,6 +3945,8 @@ fn print_context_help() {
     println!("- --file <path>     file path for file-range scan mode");
     println!("- --lines Y-Z       line range to include in the context packet");
     println!("- --changed-only    restrict to changed lines within the range");
+    println!();
+    print_local_card_help();
     println!();
     println!("Examples:");
     println!("  unsafe-review context --json UR-abc123-c1");

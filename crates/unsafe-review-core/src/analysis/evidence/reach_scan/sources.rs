@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 
 const TEXT_BUDGET: usize = 16 * 1024 * 1024;
 
-struct TestFile {
+struct TestFile<'a> {
     path: PathBuf,
-    text: Option<String>,
+    text: Option<Cow<'a, str>>,
 }
 
 pub(crate) struct ReachSources<'a> {
     root: &'a Path,
     budget: usize,
-    files: OnceCell<Vec<TestFile>>,
+    files: OnceCell<Vec<TestFile<'a>>>,
 }
 
 impl<'a> ReachSources<'a> {
@@ -28,20 +28,43 @@ impl<'a> ReachSources<'a> {
         }
     }
 
+    pub(crate) fn from_snapshot(snapshot: &'a crate::LocalSourceSnapshot) -> Self {
+        let files = snapshot
+            .sources()
+            .iter()
+            .filter_map(|(path, text)| {
+                if !crate::input::scope_git::is_rust_path(path)
+                    || path.iter().any(excluded_dir)
+                    || !is_test_source(path, text)
+                {
+                    return None;
+                }
+                Some(TestFile {
+                    path: path.clone(),
+                    text: Some(Cow::Borrowed(text.as_str())),
+                })
+            })
+            .collect::<Vec<_>>();
+        Self {
+            files: OnceCell::from(files),
+            ..Self::new(&snapshot.change_set().root)
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Path, Cow<'_, str>)> {
         let files = self
             .files
             .get_or_init(|| self.discover().unwrap_or_default());
         files.iter().filter_map(|file| {
             let text = match &file.text {
-                Some(text) => Cow::Borrowed(text.as_str()),
+                Some(text) => Cow::Borrowed(text.as_ref()),
                 None => Cow::Owned(read_test(self.root, &file.path)?),
             };
             Some((file.path.as_path(), text))
         })
     }
 
-    fn discover(&self) -> std::io::Result<Vec<TestFile>> {
+    fn discover(&self) -> std::io::Result<Vec<TestFile<'a>>> {
         let mut paths = Vec::new();
         visit(self.root, Path::new(""), &mut paths)?;
         paths.sort();
@@ -53,7 +76,7 @@ impl<'a> ReachSources<'a> {
             };
             let text = remaining.checked_sub(text.capacity()).map(|left| {
                 remaining = left;
-                text
+                Cow::Owned(text)
             });
             files.push(TestFile { path, text });
         }
@@ -74,7 +97,18 @@ fn read_test(root: &Path, path: &Path) -> Option<String> {
         }
     }
     let text = fs::read_to_string(full).ok()?;
-    (path.to_string_lossy().contains("test") || text.contains("#[test]")).then_some(text)
+    is_test_source(path, &text).then_some(text)
+}
+
+fn is_test_source(path: &Path, text: &str) -> bool {
+    path.to_string_lossy().contains("test") || text.contains("#[test]")
+}
+
+fn excluded_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | "target" | ".unsafe-review" | ".rails" | "node_modules")
+    )
 }
 
 fn visit(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -85,10 +119,7 @@ fn visit(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()>
         // Never traverse directory links or read a linked file as test evidence.
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if !matches!(
-                name.to_str(),
-                Some(".git" | "target" | ".unsafe-review" | ".rails" | "node_modules")
-            ) {
+            if !excluded_dir(&name) {
                 visit(root, &rel, out)?;
             }
         } else if kind.is_file() && rel.extension().is_some_and(|ext| ext == "rs") {

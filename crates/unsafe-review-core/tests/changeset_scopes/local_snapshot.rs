@@ -1,0 +1,297 @@
+use super::*;
+use unsafe_review_core::{LocalScope, LocalSourceSnapshot};
+
+const ORIGINAL: &str = "pub fn base() {}\n";
+const FIRST: &str = "pub unsafe fn first(ptr: *const i32) -> i32 { unsafe { *ptr } }\n";
+const OTHER: &str = "pub unsafe fn other(ptr: *const i32) -> i32 { unsafe { *ptr } }\n";
+const SRC: &str = "src/lib.rs";
+
+#[test]
+fn same_size_inputs_and_index_movement() -> Result<(), String> {
+    let dir = fresh_repo("snapshot with spaces")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, SRC, OTHER)?;
+    let before = git(&dir, &["count-objects", "-v"])?;
+    let index = fs::read(dir.join(".git/index")).map_err(|err| err.to_string())?;
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let unstaged = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    let path = Path::new(SRC);
+    assert_eq!(staged.previous_text(path), Some(ORIGINAL));
+    assert_eq!(staged.current_text(path), Some(FIRST));
+    assert_eq!(unstaged.previous_text(path), Some(FIRST));
+    assert_eq!(unstaged.current_text(path), Some(OTHER));
+    assert_ne!(
+        staged.change_set().identities.source_digest,
+        unstaged.change_set().identities.source_digest
+    );
+    assert_eq!(
+        fs::read(dir.join(".git/index")).map_err(|err| err.to_string())?,
+        index
+    );
+    assert_eq!(before, git(&dir, &["count-objects", "-v"])?);
+    write(&dir, "ignored.rs", "unchosen")?;
+    unstaged.verify_current()?;
+    write(&dir, SRC, &OTHER.replace("other", "third"))?;
+    assert!(unstaged.verify_current().is_err());
+    staged.verify_current()?;
+    git(&dir, &["add", SRC])?;
+    assert!(staged.verify_current().is_err());
+    assert_eq!(staged.current_text(path), Some(FIRST));
+    Ok(())
+}
+
+#[test]
+fn commit_range_survives_worktree_changes_and_checks_named_endpoints() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-commits")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["commit", "-qam", "selected"])?;
+    write(&dir, SRC, OTHER)?;
+    let snapshot = LocalSourceSnapshot::acquire(
+        &dir,
+        LocalScope::CommitRange {
+            base: "HEAD^".into(),
+            head: "HEAD".into(),
+        },
+    )?;
+    assert_eq!(snapshot.previous_text(Path::new(SRC)), Some(ORIGINAL));
+    assert_eq!(snapshot.current_text(Path::new(SRC)), Some(FIRST));
+    git(&dir, &["add", SRC])?;
+    snapshot.verify_current()?;
+    let local = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    git(&dir, &["commit", "-qm", "move"])?;
+    assert!(snapshot.verify_current().is_err());
+    assert!(local.verify_current().is_err());
+    assert!(
+        LocalSourceSnapshot::acquire(
+            &dir,
+            LocalScope::CommitRange {
+                base: "missing".into(),
+                head: "HEAD".into()
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rename_and_delete_cannot_resurrect_disk_content() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-rename")?;
+    git(&dir, &["mv", SRC, "src/moved path.rs"])?;
+    let moved = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let path = Path::new("src/moved path.rs");
+    assert_eq!(moved.change_set().renames[0].from, Path::new(SRC));
+    assert_eq!(moved.previous_text(path), Some(ORIGINAL));
+    assert_eq!(moved.current_text(path), Some(ORIGINAL));
+    git(&dir, &["commit", "-qm", "move"])?;
+    git(&dir, &["rm", "src/moved path.rs"])?;
+    write(&dir, "src/moved path.rs", FIRST)?;
+    let deleted = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(deleted.previous_text(path), Some(ORIGINAL));
+    assert_eq!(deleted.current_text(path), None);
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(combined.current_text(path), Some(FIRST));
+    assert_eq!(combined.previous_text(path), Some(ORIGINAL));
+    fs::remove_file(dir.join(path)).map_err(|e| e.to_string())?;
+    assert!(combined.verify_current().is_err());
+    Ok(())
+}
+
+#[test]
+fn rust_rename_preserves_a_non_rust_preimage() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-rename-txt")?;
+    write(&dir, "draft.txt", FIRST)?;
+    git(&dir, &["add", "draft.txt"])?;
+    git(&dir, &["commit", "-qm", "draft"])?;
+    git(&dir, &["mv", "draft.txt", "code.rs"])?;
+    let target = Path::new("code.rs");
+    for scope in [LocalScope::Staged, LocalScope::Worktree] {
+        let moved = LocalSourceSnapshot::acquire(&dir, scope)?;
+        assert_eq!(moved.change_set().renames[0].from, Path::new("draft.txt"));
+        assert_eq!(moved.previous_text(target), Some(FIRST));
+        assert_eq!(moved.current_text(target), Some(FIRST));
+        assert_eq!(moved.current_text(Path::new("draft.txt")), None);
+        assert!(moved.analyze(None)?.cards.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn unborn_head_uses_empty_tree_and_selected_files_only() -> Result<(), String> {
+    let dir = unique_dir("snapshot-unborn");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    git(&dir, &["init", "-q"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, "loose.rs", OTHER)?;
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(staged.previous_text(Path::new(SRC)), None);
+    assert_eq!(staged.current_text(Path::new(SRC)), Some(FIRST));
+    assert_eq!(staged.current_text(Path::new("loose.rs")), None);
+    assert_eq!(combined.current_text(Path::new("loose.rs")), Some(OTHER));
+    assert_eq!(combined.change_set().included_count(), 2);
+    assert!(combined.change_set().identities.head_commit.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_rust_source_is_omitted_and_never_scanned() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-link")?;
+    let outside = unique_dir("snapshot-link-target");
+    write(&outside, "external.rs", FIRST)?;
+    let name = "link.rs";
+    std::os::unix::fs::symlink(outside.join("external.rs"), dir.join(name))
+        .map_err(|e| e.to_string())?;
+    git(&dir, &["add", name])?;
+    for scope in [LocalScope::Staged, LocalScope::Worktree] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let set = snapshot.change_set();
+        assert_eq!(
+            omitted_as(&set.omitted_files, name),
+            Some(OmissionReason::NonRegularFile)
+        );
+        assert!(!has_path(&set.included_files, name));
+        assert!(!set.completeness.is_complete());
+        assert!(snapshot.current_text(Path::new(name)).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_checkout_fails_closed_for_missing_working_files() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-sparse")?;
+    write(&dir, "other/test.rs", FIRST)?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "more files"])?;
+    git(&dir, &["sparse-checkout", "set", "--cone", "src"])?;
+    assert!(!dir.join("other/test.rs").exists());
+    assert!(
+        LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)
+            .is_err_and(|msg| msg.contains("sparse"))
+    );
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(staged.current_text(Path::new("other/test.rs")), Some(FIRST));
+    Ok(())
+}
+
+#[test]
+fn staged_addition_removed_on_disk_is_absent_from_combined_tree() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-cancelled-addition")?;
+    write(&dir, "new.rs", FIRST)?;
+    git(&dir, &["add", "new.rs"])?;
+    fs::remove_file(dir.join("new.rs")).map_err(|e| e.to_string())?;
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let removed = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    let combined = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    assert_eq!(staged.current_text(Path::new("new.rs")), Some(FIRST));
+    assert_eq!(removed.previous_text(Path::new("new.rs")), Some(FIRST));
+    assert!(removed.current_text(Path::new("new.rs")).is_none());
+    assert_eq!(combined.change_set().included_count(), 0);
+    assert!(combined.current_text(Path::new("new.rs")).is_none());
+    assert!(combined.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn oversized_sources_fail_explicitly() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-file-limit")?;
+    let file = fs::File::create(dir.join("huge.rs")).map_err(|e| e.to_string())?;
+    file.set_len(16 * 1024 * 1024 + 1)
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    assert!(
+        LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)
+            .is_err_and(|msg| msg.contains("input limit"))
+    );
+    git(&dir, &["add", "huge.rs"])?;
+    assert!(
+        LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)
+            .is_err_and(|msg| msg.contains("input limit"))
+    );
+    Ok(())
+}
+
+#[test]
+fn unresolved_conflicts_cannot_become_a_single_snapshot() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-conflict")?;
+    git(&dir, &["checkout", "-qb", "one"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["commit", "-qam", "first"])?;
+    git(&dir, &["checkout", "-qb", "two", "HEAD^"])?;
+    write(&dir, SRC, OTHER)?;
+    git(&dir, &["commit", "-qam", "other"])?;
+    if git(&dir, &["merge", "--no-edit", "one"]).is_ok() {
+        return Err("expected conflicting edits to leave the index unmerged".into());
+    }
+    assert!(!git(&dir, &["ls-files", "-u"])?.is_empty());
+    for scope in [
+        LocalScope::Staged,
+        LocalScope::Unstaged,
+        LocalScope::Worktree,
+    ] {
+        assert!(
+            LocalSourceSnapshot::acquire(&dir, scope).is_err_and(|msg| msg.contains("unmerged"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_analysis_yields_no_cards_and_ignores_unrelated_untracked_noise() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-stale-analysis")?;
+    write(&dir, SRC, FIRST)?;
+    let snapshot = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    write(&dir, "notes.txt", "outside selected inputs")?;
+    let result = snapshot.analyze(None)?;
+    assert!(!result.cards.is_empty());
+    assert_eq!(result.analysis_identity.scope, "worktree");
+    write(&dir, SRC, OTHER)?;
+    assert!(
+        snapshot
+            .analyze(None)
+            .is_err_and(|msg| msg.contains("stale snapshot"))
+    );
+    Ok(())
+}
+
+#[test]
+fn checkouts_do_not_supply_policy_or_receipts_for_staged_analysis() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-policy")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    write(&dir, "policy/unsafe-review-baseline.toml", "[broken")?;
+    write(&dir, ".unsafe-review/receipts/bad.toml", "[broken")?;
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert!(!staged.analyze(None)?.cards.is_empty());
+    git(&dir, &["add", "policy/unsafe-review-baseline.toml"])?;
+    let invalid = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    write(&dir, "policy/unsafe-review-baseline.toml", "")?;
+    assert!(
+        invalid
+            .analyze(None)
+            .is_err_and(|msg| msg.contains("not valid TOML"))
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_objects_fail_without_fetch_or_an_ambient_fallback() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-missing-object")?;
+    let hash = git(&dir, &["rev-parse", "HEAD"])?;
+    let absent = "a".repeat(hash.len());
+    git(
+        &dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{absent},missing.rs"),
+        ],
+    )?;
+    write(&dir, "missing.rs", FIRST)?;
+    assert!(LocalSourceSnapshot::acquire(&dir, LocalScope::Staged).is_err());
+    Ok(())
+}
