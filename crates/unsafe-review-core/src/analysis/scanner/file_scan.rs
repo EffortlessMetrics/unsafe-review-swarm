@@ -1,7 +1,7 @@
 use super::super::target_feature::{callee_target_feature, target_feature_callees};
 use super::{
-    ScannedSite, detect_syntax_sites, disposition, extern_fn_names, extern_static_names,
-    fallback_scan, js_context, local_module_names, static_mut_names, syntax_scan,
+    ScannedSite, disposition, extern_fn_names, extern_static_names, fallback_scan, js_context,
+    local_module_names, static_mut_names, syntax_detection::detect_syntax_sites, syntax_scan,
     text_detection::masked_lines, union_declarations,
 };
 use crate::domain::OperationFamily;
