@@ -8,7 +8,7 @@ use super::maybeuninit_operation::maybeuninit_operation_family;
 use super::nonnull_operation::nonnull_operation_family;
 use super::slice_operation::slice_operation_family;
 use super::static_mut::{is_static_mut_item, parse_static_mut_name};
-use super::syntax::{ParsedSource, SyntaxNodeFact};
+use super::syntax::{ParsedSource, SyntaxNodeFact, UnsafeScope};
 use super::target_feature::is_target_feature_attribute;
 use super::transmute_operation::{
     is_incomplete_multiline_transmute, is_incomplete_multiline_transmute_copy,
@@ -740,22 +740,15 @@ fn detect_syntax_sites<'src>(
     syntax_scan::SyntaxSiteIndex,
 ) {
     let mut sites = Vec::new();
-    let unsafe_block_ranges = unsafe_block_ranges(parsed);
-    let unsafe_fn_ranges = unsafe_fn_ranges(parsed);
-    let operation_block_ranges = operation_block_ranges(parsed, &unsafe_block_ranges);
-    let nonnull = disposition::nonnull_call_decisions(
-        &parsed.nodes,
-        &unsafe_block_ranges,
-        &unsafe_fn_ranges,
-        !parsed.parse_errors.is_empty(),
-    );
+    let operation_blocks = operation_block_starts(parsed);
+    let mut outside_scope = BTreeSet::new();
+    let nonnull =
+        disposition::nonnull_call_decisions(&parsed.nodes, !parsed.parse_errors.is_empty());
     for fact in &parsed.nodes {
         let Some((kind, family)) = detect_syntax_site(SyntaxSiteCtx {
             fact,
             source: parsed.text,
-            unsafe_block_ranges: &unsafe_block_ranges,
-            unsafe_fn_ranges: &unsafe_fn_ranges,
-            operation_block_ranges: &operation_block_ranges,
+            operation_blocks: &operation_blocks,
             extern_names,
             extern_statics,
             local_static_muts,
@@ -765,6 +758,17 @@ fn detect_syntax_sites<'src>(
         }) else {
             continue;
         };
+        if fact.scope == UnsafeScope::Outside && needs_unsafe_scope(&kind, &family) {
+            // An unrelated unsafe block on the same line or an outer unsafe
+            // function must not let fallback resurrect a rejected safe call.
+            if matches!(
+                fact.kind,
+                SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR
+            ) {
+                outside_scope.insert((fact.line, family.as_str()));
+            }
+            continue;
+        }
         let card_snippet = card_snippet_for(fact, &kind, &family, parsed.text);
         sites.push(DetectedSyntaxSite {
             line: fact.line,
@@ -778,6 +782,16 @@ fn detect_syntax_sites<'src>(
             source_snippet: fact.snippet,
         });
     }
+    // A wrapping call such as Ok(unsafe { p.add(1) }) also mentions the
+    // inner method. Keep the established full-line card when a real
+    // in-scope operation of the same family is present.
+    if !outside_scope.is_empty() {
+        for site in &sites {
+            if site.kind == UnsafeSiteKind::Operation {
+                outside_scope.remove(&(site.line, site.family.as_str()));
+            }
+        }
+    }
     sites = without_parent_duplicate_operations(sites);
     sites.sort_by(|left, right| {
         left.line
@@ -788,12 +802,11 @@ fn detect_syntax_sites<'src>(
         .nodes
         .iter()
         .filter(|fact| {
-            fact.kind == SyntaxKind::BLOCK_EXPR
-                && operation_block_ranges.contains(&(fact.start, fact.end))
+            fact.kind == SyntaxKind::BLOCK_EXPR && operation_blocks.contains(&fact.start)
         })
         .map(|fact| fact.line)
         .collect();
-    let index = syntax_scan::SyntaxSiteIndex::new(&sites, operation_lines);
+    let index = syntax_scan::SyntaxSiteIndex::new(&sites, operation_lines, outside_scope);
     (sites, nonnull, index)
 }
 
@@ -983,9 +996,7 @@ fn syntax_site_uses_exact_range(kind: &UnsafeSiteKind) -> bool {
 struct SyntaxSiteCtx<'a> {
     fact: &'a SyntaxNodeFact<'a>,
     source: &'a str,
-    unsafe_block_ranges: &'a [(usize, usize)],
-    unsafe_fn_ranges: &'a [(usize, usize)],
-    operation_block_ranges: &'a BTreeSet<(usize, usize)>,
+    operation_blocks: &'a BTreeSet<usize>,
     extern_names: &'a BTreeSet<String>,
     extern_statics: &'a ExternStaticNames,
     local_static_muts: &'a BTreeSet<String>,
@@ -998,9 +1009,7 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
     let SyntaxSiteCtx {
         fact,
         source,
-        unsafe_block_ranges,
-        unsafe_fn_ranges,
-        operation_block_ranges,
+        operation_blocks,
         extern_names,
         extern_statics,
         local_static_muts,
@@ -1008,64 +1017,46 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         unions,
         nonnull,
     } = ctx;
+    if fact.kind == SyntaxKind::BLOCK_EXPR {
+        if fact.scope != UnsafeScope::Block(fact.start) || operation_blocks.contains(&fact.start) {
+            return None;
+        }
+        return detect_unsafe_block(
+            fact,
+            source,
+            extern_names,
+            extern_statics,
+            local_static_muts,
+            local_modules,
+            unions,
+        );
+    }
     if matches!(fact.kind, SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR)
-        || (fact.kind == SyntaxKind::BLOCK_EXPR && !starts_unsafe_block(fact.snippet))
-        || (matches!(
-            fact.kind,
-            SyntaxKind::FN | SyntaxKind::TRAIT | SyntaxKind::IMPL
-        ) && !fact.snippet.contains("unsafe"))
+        || (fact.kind == SyntaxKind::FN && fact.scope != UnsafeScope::Function)
+        || (matches!(fact.kind, SyntaxKind::TRAIT | SyntaxKind::IMPL)
+            && !fact.snippet.contains("unsafe"))
+    {
+        return None;
+    }
+    // For commented declarations the line detector owns the existing
+    // header location, snippet and ID. Only backfill a function here if
+    // its split or commented modifier cannot be recognized on one line.
+    if fact.leading_line_comment
+        && (fact.kind != SyntaxKind::FN
+            || declaration_prefix(fact.snippet)
+                .lines()
+                .any(line_contains_unsafe_fn_declaration))
     {
         return None;
     }
     let compact = one_line(fact.snippet);
-    if compact.starts_with("//") {
-        return None;
-    }
     let declaration = declaration_prefix(&compact);
-    // String/comment-masked variant used by the FFI guard so that extern
-    // names or `libc::` tokens inside string literals or comments within an
-    // unsafe block do not trigger a false FFI card.  Only computed for
-    // BLOCK_EXPR nodes (the kind that reaches the FFI guard), and lazily —
-    // the closure is only invoked when the guard is evaluated.
-    let masked_compact_for_ffi = || syntax_detection_text(&compact);
-    // Bare extern-static family for this block, computed once and skipped
-    // entirely when the file declares no extern statics.
-    let extern_static_family = (fact.kind == SyntaxKind::BLOCK_EXPR
-        && (!extern_statics.immutable.is_empty() || !extern_statics.mutable.is_empty())
-        && compact.starts_with("unsafe {")
-        && !operation_block_ranges.contains(&(fact.start, fact.end)))
-    .then(|| {
-        extern_static_use_family(
-            &masked_compact_for_ffi(),
-            extern_statics,
-            &shadowed_local_names(source, fact.start),
-        )
-    })
-    .flatten();
-    // Bare file-local `static mut` family for this block, computed once and
-    // skipped entirely when the file declares no file-local `static mut`.
-    let local_static_mut_family = (fact.kind == SyntaxKind::BLOCK_EXPR
-        && !local_static_muts.is_empty()
-        && compact.starts_with("unsafe {")
-        && !operation_block_ranges.contains(&(fact.start, fact.end)))
-    .then(|| {
-        local_static_mut_use_family(
-            &masked_compact_for_ffi(),
-            local_static_muts,
-            &shadowed_local_names(source, fact.start),
-        )
-    })
-    .flatten();
-    let union_field_family = (fact.kind == SyntaxKind::BLOCK_EXPR
-        && !unions.is_empty()
-        && compact.starts_with("unsafe {")
-        && !operation_block_ranges.contains(&(fact.start, fact.end)))
-    .then(|| union_field_use_family(&masked_compact_for_ffi(), unions, source, fact.start))
-    .flatten();
     match fact.kind {
-        SyntaxKind::FN if declaration.contains("unsafe fn") => {
-            Some((UnsafeSiteKind::UnsafeFn, OperationFamily::UnsafeDeclaration))
+        // A quoted ABI surface already has an FFI card from text detection.
+        SyntaxKind::FN if !declaration.contains("unsafe fn") && is_extern_boundary(declaration) => {
+            None
         }
+        SyntaxKind::FN => Some((UnsafeSiteKind::UnsafeFn, OperationFamily::UnsafeDeclaration)),
         SyntaxKind::TRAIT if declaration.contains("unsafe trait") => Some((
             UnsafeSiteKind::UnsafeTrait,
             OperationFamily::UnsafeDeclaration,
@@ -1097,49 +1088,10 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         SyntaxKind::STATIC if compact.contains("static mut") => {
             Some((UnsafeSiteKind::StaticMut, OperationFamily::StaticMut))
         }
-        SyntaxKind::BLOCK_EXPR
-            if compact.starts_with("unsafe {")
-                && !operation_block_ranges.contains(&(fact.start, fact.end))
-                && ffi_boundary_applicability(
-                    // Run through the string/comment masker so that extern
-                    // names or `libc::` tokens inside string literals or
-                    // block comments within an unsafe block do not card as
-                    // FFI calls.  The CALL_EXPR arm already does this via
-                    // `syntax_detection_text`; this makes the FFI arm
-                    // consistent.
-                    &masked_compact_for_ffi(),
-                    extern_names,
-                    local_modules,
-                ) =>
-        {
-            Some((UnsafeSiteKind::FfiCall, OperationFamily::Ffi))
-        }
-        SyntaxKind::BLOCK_EXPR if extern_static_family.is_some() => {
-            extern_static_family.map(|family| (UnsafeSiteKind::Operation, family))
-        }
-        SyntaxKind::BLOCK_EXPR if local_static_mut_family.is_some() => {
-            local_static_mut_family.map(|family| (UnsafeSiteKind::Operation, family))
-        }
-        SyntaxKind::BLOCK_EXPR if union_field_family.is_some() => {
-            union_field_family.map(|family| (UnsafeSiteKind::Operation, family))
-        }
-        SyntaxKind::BLOCK_EXPR
-            if compact.starts_with("unsafe {")
-                && !operation_block_ranges.contains(&(fact.start, fact.end))
-                && unsafe_block_contains_call(&compact) =>
-        {
-            Some((UnsafeSiteKind::Operation, OperationFamily::UnsafeFnCall))
-        }
-        SyntaxKind::BLOCK_EXPR
-            if is_unknown_unsafe_block(&compact)
-                && !operation_block_ranges.contains(&(fact.start, fact.end)) =>
-        {
-            Some((UnsafeSiteKind::UnsafeBlock, OperationFamily::Unknown))
-        }
         SyntaxKind::PREFIX_EXPR
             if is_raw_pointer_deref(&compact)
                 && !deref_operand_is_get_unchecked_call(&compact)
-                && is_inside_range(fact, unsafe_block_ranges) =>
+                && matches!(fact.scope, UnsafeScope::Block(_)) =>
         {
             let family = if prefix_deref_is_assignment_target(fact, source) {
                 OperationFamily::RawPointerWrite
@@ -1150,48 +1102,6 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         }
         SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
             let result = detect_site(&syntax_detection_text(&compact));
-            // Gate bare-name call-site families on syntactic unsafe scope.
-            // These operations are only legal inside `unsafe { }` blocks or `unsafe fn`
-            // bodies by Rust's rules.  A same-named call outside both is a safe method
-            // (e.g. a bitflag `.add`, a custom `set_len`, a wrapper `from_raw_parts`)
-            // and must not produce a ReviewCard.
-            //
-            // Families covered (mirrors #1693's PointerArithmetic gate):
-            // - PointerArithmetic     (.add/.offset/.sub on raw pointers)
-            // - VecSetLen             (vec.set_len(n))
-            // - SliceFromRawParts     (slice::from_raw_parts / _mut)
-            // - MaybeUninitAssumeInit (assume_init and variants)
-            // - StrFromUtf8Unchecked  (str::from_utf8_unchecked)
-            // - Zeroed                (mem::zeroed)
-            // - UnwrapUnchecked       (Option/Result::unwrap_unchecked)
-            // - NonNullUnchecked      (NonNull::new_unchecked)
-            // - UnreachableUnchecked  (hint::unreachable_unchecked)
-            // - DropInPlace           (ptr::drop_in_place)
-            // - BoxFromRaw            (Box::from_raw; the bare `from_raw` name also
-            //                          spells common safe constructors like
-            //                          `Thing::from_raw`, so the scope gate is what
-            //                          separates the unsafe stdlib call from homonyms)
-            if matches!(
-                result,
-                Some((
-                    UnsafeSiteKind::Operation,
-                    OperationFamily::PointerArithmetic
-                        | OperationFamily::VecSetLen
-                        | OperationFamily::SliceFromRawParts
-                        | OperationFamily::MaybeUninitAssumeInit
-                        | OperationFamily::StrFromUtf8Unchecked
-                        | OperationFamily::Zeroed
-                        | OperationFamily::UnwrapUnchecked
-                        | OperationFamily::NonNullUnchecked
-                        | OperationFamily::UnreachableUnchecked
-                        | OperationFamily::DropInPlace
-                        | OperationFamily::BoxFromRaw,
-                ))
-            ) && !is_inside_range(fact, unsafe_block_ranges)
-                && !is_inside_range(fact, unsafe_fn_ranges)
-            {
-                return None;
-            }
             if matches!(
                 result,
                 Some((UnsafeSiteKind::Operation, OperationFamily::NonNullUnchecked,))
@@ -1244,12 +1154,69 @@ fn card_snippet_for(
     }
 }
 
-fn is_unknown_unsafe_block(compact: &str) -> bool {
-    compact.starts_with("unsafe {")
-        && !matches!(
-            detect_site(compact),
-            Some((UnsafeSiteKind::Operation, _family))
+/// These names also occur on safe types. Syntax and text detection must
+/// agree about which candidates require an enclosing unsafe context.
+fn needs_unsafe_scope(kind: &UnsafeSiteKind, family: &OperationFamily) -> bool {
+    *kind == UnsafeSiteKind::Operation
+        && matches!(
+            family,
+            OperationFamily::PointerArithmetic
+                | OperationFamily::VecSetLen
+                | OperationFamily::SliceFromRawParts
+                | OperationFamily::MaybeUninitAssumeInit
+                | OperationFamily::StrFromUtf8Unchecked
+                | OperationFamily::Zeroed
+                | OperationFamily::UnwrapUnchecked
+                | OperationFamily::NonNullUnchecked
+                | OperationFamily::UnreachableUnchecked
+                | OperationFamily::DropInPlace
+                | OperationFamily::BoxFromRaw
         )
+}
+
+fn detect_unsafe_block(
+    fact: &SyntaxNodeFact<'_>,
+    source: &str,
+    extern_names: &BTreeSet<String>,
+    extern_statics: &ExternStaticNames,
+    local_static_muts: &BTreeSet<String>,
+    local_modules: &BTreeSet<String>,
+    unions: &UnionDeclarations,
+) -> Option<(UnsafeSiteKind, OperationFamily)> {
+    // Mask before joining lines so a line comment cannot erase later calls.
+    let mut state = LineCommentState::default();
+    let mut code = String::with_capacity(fact.snippet.len());
+    for line in fact.snippet.lines() {
+        code.push_str(&line_for_text_detection(line, &mut state));
+        code.push(' ');
+    }
+    let masked = normalize_call_spacing(&one_line(&code));
+    if ffi_boundary_applicability(&masked, extern_names, local_modules) {
+        return Some((UnsafeSiteKind::FfiCall, OperationFamily::Ffi));
+    }
+    if !extern_statics.immutable.is_empty()
+        || !extern_statics.mutable.is_empty()
+        || !local_static_muts.is_empty()
+    {
+        let shadowed = shadowed_local_names(source, fact.start);
+        if let Some(family) = extern_static_use_family(&masked, extern_statics, &shadowed)
+            .or_else(|| local_static_mut_use_family(&masked, local_static_muts, &shadowed))
+        {
+            return Some((UnsafeSiteKind::Operation, family));
+        }
+    }
+    if !unions.is_empty()
+        && let Some(family) = union_field_use_family(&masked, unions, source, fact.start)
+    {
+        return Some((UnsafeSiteKind::Operation, family));
+    }
+    if unsafe_block_contains_call(&masked) {
+        return Some((UnsafeSiteKind::Operation, OperationFamily::UnsafeFnCall));
+    }
+    if matches!(detect_site(&masked), Some((UnsafeSiteKind::Operation, _))) {
+        return None;
+    }
+    Some((UnsafeSiteKind::UnsafeBlock, OperationFamily::Unknown))
 }
 
 /// Returns true when `compact` is a raw-pointer dereference expression, optionally
@@ -1474,87 +1441,30 @@ fn line_contains_anchored_ptr_path(line: &str, suffix: &str) -> bool {
     false
 }
 
-// Equivalent to checking the whitespace-normalized prefix without
-// allocating a copy of every ordinary block body.
-fn starts_unsafe_block(snippet: &str) -> bool {
-    let mut words = snippet.split_whitespace();
-    words.next() == Some("unsafe") && words.next().is_some_and(|word| word.starts_with('{'))
-}
-
-fn unsafe_block_ranges(parsed: &ParsedSource<'_>) -> Vec<(usize, usize)> {
+fn operation_block_starts(parsed: &ParsedSource<'_>) -> BTreeSet<usize> {
     parsed
         .nodes
         .iter()
-        .filter(|fact| fact.kind == SyntaxKind::BLOCK_EXPR && starts_unsafe_block(fact.snippet))
-        .map(|fact| (fact.start, fact.end))
-        .collect()
-}
-
-/// Byte ranges of `unsafe fn` declarations.  Used to determine whether a call
-/// expression is inside an unsafe fn body, where raw-pointer arithmetic is legal
-/// even without a nested `unsafe { }` block.
-fn unsafe_fn_ranges(parsed: &ParsedSource<'_>) -> Vec<(usize, usize)> {
-    parsed
-        .nodes
-        .iter()
-        .filter(|fact| {
-            fact.kind == SyntaxKind::FN
-                && fact.snippet.contains("unsafe")
-                && one_line(fact.snippet).contains("unsafe fn ")
-        })
-        .map(|fact| (fact.start, fact.end))
-        .collect()
-}
-
-fn operation_block_ranges(
-    parsed: &ParsedSource<'_>,
-    unsafe_block_ranges: &[(usize, usize)],
-) -> BTreeSet<(usize, usize)> {
-    parsed
-        .nodes
-        .iter()
-        .filter(|fact| {
-            matches!(
-                fact.kind,
-                SyntaxKind::PREFIX_EXPR
-                    | SyntaxKind::CALL_EXPR
-                    | SyntaxKind::METHOD_CALL_EXPR
-                    | SyntaxKind::MACRO_EXPR
-            )
-        })
         .filter_map(|fact| {
-            let range = containing_range(fact, unsafe_block_ranges)?;
-            is_syntax_operation(fact).then_some(range)
+            let UnsafeScope::Block(start) = fact.scope else {
+                return None;
+            };
+            is_syntax_operation(fact).then_some(start)
         })
         .collect()
 }
 
 fn is_syntax_operation(fact: &SyntaxNodeFact<'_>) -> bool {
-    let compact = one_line(fact.snippet);
     match fact.kind {
-        SyntaxKind::PREFIX_EXPR => is_raw_pointer_deref(&compact),
+        SyntaxKind::PREFIX_EXPR => is_raw_pointer_deref(&one_line(fact.snippet)),
         SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
             matches!(
-                detect_site(&syntax_detection_text(&compact)),
+                detect_site(&syntax_detection_text(&one_line(fact.snippet))),
                 Some((UnsafeSiteKind::Operation, _family))
             )
         }
         _ => false,
     }
-}
-
-fn containing_range(
-    fact: &SyntaxNodeFact<'_>,
-    ranges: &[(usize, usize)],
-) -> Option<(usize, usize)> {
-    ranges
-        .iter()
-        .copied()
-        .find(|(start, end)| fact.start >= *start && fact.end <= *end)
-}
-
-fn is_inside_range(fact: &SyntaxNodeFact<'_>, ranges: &[(usize, usize)]) -> bool {
-    containing_range(fact, ranges).is_some()
 }
 
 fn normalize_call_spacing(text: &str) -> String {
@@ -3351,7 +3261,7 @@ impl<T> Tagged<T> {\n\
         );
     }
 
-    fn scan_union_source(source: &str) -> Result<Vec<ScannedSite>, String> {
+    fn scan_changed_source(source: &str) -> Result<Vec<ScannedSite>, String> {
         let root = unique_temp_dir()?;
         fs::create_dir_all(root.join("src"))
             .map_err(|err| format!("create temp src failed: {err}"))?;
@@ -3374,6 +3284,145 @@ impl<T> Tagged<T> {\n\
         Ok(sites)
     }
 
+    #[test]
+    fn unsafe_scope_uses_rust_tokens_across_whitespace_and_comments() -> Result<(), String> {
+        for separator in ["", " ", "\t", "\n", "/* { } */", " // ｛\n  "] {
+            for (body, expected) in [
+                ("*p", OperationFamily::RawPointerDeref),
+                ("p.add(1)", OperationFamily::PointerArithmetic),
+                (
+                    "NonNull::new_unchecked(p)",
+                    OperationFamily::NonNullUnchecked,
+                ),
+                ("foreign()", OperationFamily::UnsafeFnCall),
+                ("libc::strlen(p)", OperationFamily::Ffi),
+                ("", OperationFamily::Unknown),
+            ] {
+                let source = format!("fn f(p: *mut u8) {{ unsafe{separator}{{ {body} }}; }}\n");
+                let sites = scan_changed_source(&source)?;
+                assert_eq!(sites.len(), 1, "{source:?} generated {sites:#?}");
+                assert_eq!(sites[0].operation.family, expected, "{source:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_requires_a_real_function_modifier() -> Result<(), String> {
+        for source in [
+            "fn safe(flag: Flag) { let text = \"unsafe fn fake\"; flag.add(1); }",
+            "fn safe(flag: Flag) { /* unsafe fn fake */ flag.add(1); }",
+            "/// See unsafe fn fake for details.\nfn safe(flag: Flag) { flag.add(1); }",
+            "fn safe(flag: Flag, cb: unsafe fn()) { flag.add(1); }",
+            "#[doc = \"unsafe fn fake\"]\nfn safe(flag: Flag) { flag.add(1); }",
+        ] {
+            let sites = scan_changed_source(source)?;
+            assert!(sites.is_empty(), "{source:?} generated {sites:#?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_tracks_the_innermost_function() -> Result<(), String> {
+        for source in [
+            "fn outer(flag: Flag) { unsafe fn inner() {} flag.add(1); }",
+            "unsafe fn outer() {\n    fn inner(flag: Flag) {\n        flag.add(1);\n    }\n}",
+            "fn outer() { unsafe {\n    fn inner(flag: Flag) {\n        flag.add(1);\n    }\n} }",
+        ] {
+            let sites = scan_changed_source(source)?;
+            assert!(
+                !sites
+                    .iter()
+                    .any(|site| site.operation.family == OperationFamily::PointerArithmetic),
+                "{source:?} generated {sites:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_includes_a_function_with_nonstandard_spacing() -> Result<(), String> {
+        for separator in [" ", "\n  ", "/*comment*/", " // note\n "] {
+            let source = format!("pub unsafe{separator}fn read(p: *const u8) {{ p.add(1); }}\n");
+            let sites = scan_changed_source(&source)?;
+            assert_eq!(sites.len(), 2, "{source:?} generated {sites:#?}");
+            assert_eq!(
+                sites[0].operation.family,
+                OperationFamily::UnsafeDeclaration
+            );
+            assert_eq!(sites[0].site.owner.as_deref(), Some("read"));
+            assert!(sites[0].site.public_api_surface);
+            assert_eq!(
+                sites[1].operation.family,
+                OperationFamily::PointerArithmetic
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_keeps_documented_declarations_on_their_header() -> Result<(), String> {
+        for separator in [" ", "/* note */", "\n  "] {
+            let source = format!(
+                "/// # Safety\n/// Needs a live pointer.\npub unsafe{separator}fn read(p: *const u8) {{\n    p.add(1);\n}}\n"
+            );
+            let sites = scan_changed_source(&source)?;
+            assert_eq!(sites.len(), 2, "{source:?} generated {sites:#?}");
+            assert_eq!(
+                sites[0].operation.family,
+                OperationFamily::UnsafeDeclaration
+            );
+            assert_eq!(sites[0].site.location.line, 3);
+            assert_eq!(sites[0].site.owner.as_deref(), Some("read"));
+            assert!(sites[0].site.public_api_surface);
+            assert_eq!(
+                sites[1].operation.family,
+                OperationFamily::PointerArithmetic
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_preserves_a_single_foreign_abi_boundary() -> Result<(), String> {
+        for source in [
+            "pub unsafe extern \"C\" fn foreign() {}",
+            "fn f() { \n    unsafe { // strlen contract\n        libc::strlen(p)\n    }\n}",
+            "fn f() { \n    unsafe // strlen contract\n    { libc::strlen(p) }\n}",
+        ] {
+            let sites = scan_changed_source(source)?;
+            assert_eq!(sites.len(), 1, "{source:?} generated {sites:#?}");
+            assert_eq!(
+                sites[0].operation.family,
+                OperationFamily::Ffi,
+                "{source:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_scope_separates_adjacent_safe_calls_without_losing_wrapped_calls()
+    -> Result<(), String> {
+        for source in [
+            "fn f(flag: Flag) {\n    flag.add(3); unsafe { other() }\n}",
+            "fn f(flag: Flag) {\n    unsafe{other();} flag.add(3);\n}",
+        ] {
+            let sites = scan_changed_source(source)?;
+            assert_eq!(sites.len(), 1, "{source:?} generated {sites:#?}");
+            assert_eq!(sites[0].operation.family, OperationFamily::UnsafeFnCall);
+        }
+        let source = "fn f(p: *const u8) {\n    Ok(unsafe { p.add(1) })\n}";
+        let sites = scan_changed_source(source)?;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].operation.family,
+            OperationFamily::PointerArithmetic
+        );
+        assert_eq!(sites[0].site.snippet, "Ok(unsafe { p.add(1) })");
+        Ok(())
+    }
+
     fn has_union_family(sites: &[ScannedSite]) -> bool {
         sites
             .iter()
@@ -3383,7 +3432,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_typed_receiver_read_routes() -> Result<(), String> {
         let param_src = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_param(w: Word) -> u64 {\n    // SAFETY: caller ensures bits is the active variant.\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(param_src)?;
+        let sites = scan_changed_source(param_src)?;
         assert!(
             has_union_family(&sites),
             "param receiver must route: {sites:#?}"
@@ -3396,13 +3445,13 @@ impl<T> Tagged<T> {\n\
             "{sites:#?}"
         );
         let annotated_src = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_annotated() -> u64 {\n    let w: Word = Word { bits: 1 };\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(annotated_src)?;
+        let sites = scan_changed_source(annotated_src)?;
         assert!(
             has_union_family(&sites),
             "annotated receiver must route: {sites:#?}"
         );
         let literal_src = "union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_literal() -> u64 {\n    let w = Word { bits: 2 };\n    unsafe { w.bytes[0] as u64 }\n}\n";
-        let sites = scan_union_source(literal_src)?;
+        let sites = scan_changed_source(literal_src)?;
         assert!(
             has_union_family(&sites),
             "literal-init receiver must route: {sites:#?}"
@@ -3413,7 +3462,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_write_routes() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn write_field(mut w: Word) -> Word {\n    unsafe { w.bits = 42; }\n    w\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(has_union_family(&sites), "write must route: {sites:#?}");
         Ok(())
     }
@@ -3421,7 +3470,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_struct_receiver_same_named_field_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { bits: u64 }\n\npub fn read_struct() -> u64 {\n    let s: Holder = Holder { bits: 1 };\n    unsafe { s.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "struct receiver must not route: {sites:#?}"
@@ -3432,14 +3481,14 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_scope_exited_union_let_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_outer(s: Holder) -> u64 {\n    { let s: Word = Word { bits: 1 }; let _ = s; }\n    unsafe { s.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "scope-exited union let must not retype outer struct receiver: {sites:#?}"
         );
         // Same construct inside the unsafe block: inner let popped before access.
         let source2 = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_outer2(s: Holder) -> u64 {\n    unsafe { { let s: Word = Word { bits: 1 }; let _ = s; } s.bits }\n}\n";
-        let sites = scan_union_source(source2)?;
+        let sites = scan_changed_source(source2)?;
         assert!(
             !has_union_family(&sites),
             "in-block scope-exited union let must not route: {sites:#?}"
@@ -3450,7 +3499,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_reference_receiver_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_ref(w: &Word) -> u64 {\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "reference receiver is out of scope and must not route: {sites:#?}"
@@ -3461,7 +3510,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_if_let_pattern_shadows_receiver() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_shadowed(s: Word, o: Option<Holder>) -> u64 {\n    if let Some(s) = o { unsafe { s.bits } } else { 0 }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "if-let pattern binding must shadow the union parameter: {sites:#?}"
@@ -3472,7 +3521,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_param_before_generic_typed_param_routes() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_gen(w: Word, v: Vec<u8>) -> u64 {\n    let _ = v;\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             has_union_family(&sites),
             "union param before a generic-typed param must route: {sites:#?}"
@@ -3483,14 +3532,14 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_untyped_receiver_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn unknown_maker() -> u64 { 0 }\n\npub fn read_unknown() -> u64 {\n    let w = unknown_maker();\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "untyped receiver must not route: {sites:#?}"
         );
         // Unknown-name receiver with no binding at all also must not route.
         let source2 = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_ghost() -> u64 {\n    unsafe { ghost.bits }\n}\n";
-        let sites = scan_union_source(source2)?;
+        let sites = scan_changed_source(source2)?;
         assert!(
             !has_union_family(&sites),
             "unknown receiver must not route: {sites:#?}"
@@ -3501,7 +3550,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_rebound_receiver_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { bits: u64 }\n\npub fn read_rebound() -> u64 {\n    let w: Word = Word { bits: 1 };\n    let w: Holder = Holder { bits: 2 };\n    unsafe { w.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "rebound receiver must not route: {sites:#?}"
@@ -3512,7 +3561,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_not_declared_on_that_union_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_wrong(w: Word) -> u64 {\n    unsafe { w.missing }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "undeclared field must not route: {sites:#?}"
@@ -3523,7 +3572,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_outside_unsafe_block_does_not_route() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_plain(w: Word) -> u64 {\n    { w.bits }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             !has_union_family(&sites),
             "outside unsafe must not route: {sites:#?}"
@@ -3534,7 +3583,7 @@ impl<T> Tagged<T> {\n\
     #[test]
     fn union_field_manuallydrop_escape_keeps_raw_pointer_read() -> Result<(), String> {
         let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn escape(w: Word) -> u64 {\n    let md = std::mem::ManuallyDrop::new(w);\n    unsafe { std::ptr::read(&md.bits) }\n}\n";
-        let sites = scan_union_source(source)?;
+        let sites = scan_changed_source(source)?;
         assert!(
             sites
                 .iter()

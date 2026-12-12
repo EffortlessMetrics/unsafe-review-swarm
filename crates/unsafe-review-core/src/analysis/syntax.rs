@@ -1,4 +1,4 @@
-use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxKind};
+use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedSource<'src> {
@@ -10,11 +10,54 @@ pub(crate) struct ParsedSource<'src> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SyntaxNodeFact<'src> {
     pub(crate) kind: SyntaxKind,
+    pub(crate) scope: UnsafeScope,
+    pub(crate) leading_line_comment: bool,
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) line: usize,
     pub(crate) column: usize,
     pub(crate) snippet: &'src str,
+}
+
+/// The nearest enclosing unsafe context, including the current node.
+/// A block is identified by its byte offset regardless of whitespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsafeScope {
+    Outside,
+    Function,
+    Block(usize),
+}
+
+#[derive(Default)]
+struct Scopes {
+    active: Vec<(usize, UnsafeScope)>,
+}
+
+impl Scopes {
+    // The syntax tree yields parents before children in source order. Expire
+    // scopes at their exclusive end. A nested function always starts over.
+    fn for_node(&mut self, node: &SyntaxNode, start: usize, end: usize) -> UnsafeScope {
+        while self.active.last().is_some_and(|(until, _)| start >= *until) {
+            self.active.pop();
+        }
+        let has_unsafe = || {
+            node.children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::UNSAFE_KW)
+        };
+        let scope = match node.kind() {
+            SyntaxKind::FN if has_unsafe() => UnsafeScope::Function,
+            SyntaxKind::FN => UnsafeScope::Outside,
+            SyntaxKind::BLOCK_EXPR if has_unsafe() => UnsafeScope::Block(start),
+            _ => {
+                return self
+                    .active
+                    .last()
+                    .map_or(UnsafeScope::Outside, |&(_, scope)| scope);
+            }
+        };
+        self.active.push((end, scope));
+        scope
+    }
 }
 
 // Only these kinds participate in site detection, syntax-error disposition,
@@ -47,17 +90,30 @@ pub(crate) fn parse_source(text: &str) -> ParsedSource<'_> {
         .map(std::string::ToString::to_string)
         .collect::<Vec<_>>();
     let tree = parse.tree();
+    let mut scopes = Scopes::default();
     let nodes = tree
         .syntax()
         .descendants()
         .filter(|node| needs_fact(node.kind()))
         .map(|node| {
             let range = node.text_range();
-            let start = text_size_to_usize(range.start());
+            // Leading comments are attached to a function by the parser.
+            // They are evidence for its header, never the declaration site.
+            let leading_line_comment = text[text_size_to_usize(range.start())..].starts_with("//");
+            let first = if node.kind() == SyntaxKind::FN && leading_line_comment {
+                node.children_with_tokens()
+                    .find(|child| !child.kind().is_trivia())
+                    .map_or(range.start(), |child| child.text_range().start())
+            } else {
+                range.start()
+            };
+            let start = text_size_to_usize(first);
             let end = text_size_to_usize(range.end());
             let position = line_column(text, start, &line_starts);
             SyntaxNodeFact {
                 kind: node.kind(),
+                scope: scopes.for_node(&node, start, end),
+                leading_line_comment,
                 start,
                 end,
                 line: position.line,

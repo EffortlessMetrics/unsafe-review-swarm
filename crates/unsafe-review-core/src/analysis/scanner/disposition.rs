@@ -1,4 +1,4 @@
-use super::super::syntax::SyntaxNodeFact;
+use super::super::syntax::{SyntaxNodeFact, UnsafeScope};
 use crate::domain::OperationFamily;
 use ra_ap_syntax::SyntaxKind;
 
@@ -130,8 +130,6 @@ impl NonNullDecisions {
 /// Unexpanded macro content is unsupported: it is never claimed as analyzed.
 pub(crate) fn nonnull_call_decisions(
     nodes: &[SyntaxNodeFact<'_>],
-    unsafe_block_ranges: &[(usize, usize)],
-    unsafe_fn_ranges: &[(usize, usize)],
     parse_failed: bool,
 ) -> NonNullDecisions {
     let mut decisions = Vec::new();
@@ -174,9 +172,7 @@ pub(crate) fn nonnull_call_decisions(
             });
             continue;
         }
-        let in_scope =
-            is_inside_range(fact, unsafe_block_ranges) || is_inside_range(fact, unsafe_fn_ranges);
-        if !in_scope {
+        if fact.scope == UnsafeScope::Outside {
             decisions.push(NonNullDecision {
                 start: fact.start,
                 end: fact.end,
@@ -216,12 +212,6 @@ pub(crate) fn nonnull_call_decisions(
 
 fn snippet_mentions_new_unchecked(snippet: &str) -> bool {
     snippet.contains("new_unchecked")
-}
-
-fn is_inside_range(fact: &SyntaxNodeFact<'_>, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|(start, end)| fact.start >= *start && fact.end <= *end)
 }
 
 /// Read the callee path structurally from a call-node snippet: the text
@@ -298,6 +288,8 @@ mod tests {
         fn fact(kind: SyntaxKind, start: usize, end: usize, snippet: &str) -> SyntaxNodeFact<'_> {
             SyntaxNodeFact {
                 kind,
+                scope: super::UnsafeScope::Function,
+                leading_line_comment: false,
                 start,
                 end,
                 line: 4,
@@ -314,7 +306,7 @@ mod tests {
             ),
             fact(SyntaxKind::CALL_EXPR, 78, 103, "NonNull::new_unchecked(p)"),
         ];
-        let decisions = super::nonnull_call_decisions(&nodes, &[(0, usize::MAX)], &[], false);
+        let decisions = super::nonnull_call_decisions(&nodes, false);
         assert!(decisions.disposition_for_node(78, 112).is_none());
         assert!(decisions.disposition_for_node(78, 103).is_some());
     }

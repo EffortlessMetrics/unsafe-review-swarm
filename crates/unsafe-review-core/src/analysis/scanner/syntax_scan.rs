@@ -8,22 +8,34 @@ use std::path::PathBuf;
 pub(crate) struct SyntaxSiteIndex {
     operation_lines: BTreeSet<usize>,
     operation_block_lines: BTreeSet<usize>,
+    outside_scope: BTreeSet<(usize, &'static str)>,
 }
 
 impl SyntaxSiteIndex {
     pub(super) fn new(
         syntax_sites: &[super::DetectedSyntaxSite<'_>],
         operation_block_lines: BTreeSet<usize>,
+        outside_scope: BTreeSet<(usize, &'static str)>,
     ) -> Self {
         let operation_lines = syntax_sites
             .iter()
-            .filter(|site| site.kind == UnsafeSiteKind::Operation)
+            .filter(|site| {
+                matches!(
+                    site.kind,
+                    UnsafeSiteKind::Operation | UnsafeSiteKind::FfiCall
+                )
+            })
             .map(|site| site.line)
             .collect::<BTreeSet<_>>();
         Self {
             operation_lines,
             operation_block_lines,
+            outside_scope,
         }
+    }
+
+    pub(super) fn rejected_by_scope(&self, line: usize, family: &OperationFamily) -> bool {
+        self.outside_scope.contains(&(line, family.as_str()))
     }
 
     pub(super) fn covers_specific_operation(

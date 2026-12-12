@@ -74,41 +74,9 @@ pub(super) fn sites(
                 (kind, family)
             }
         };
-        // Gate bare-name call-site families on syntactic unsafe scope.
-        // These operations are only legal inside `unsafe { }` blocks or `unsafe fn`
-        // bodies by Rust's rules.  A same-named call outside both is a safe method
-        // and must not produce a ReviewCard (mirrors the scanner.rs CALL_EXPR arm gate).
-        //
-        // Families covered:
-        // - PointerArithmetic     (.add/.offset/.sub on raw pointers)
-        // - VecSetLen             (vec.set_len(n))
-        // - SliceFromRawParts     (slice::from_raw_parts / _mut)
-        // - MaybeUninitAssumeInit (assume_init and variants)
-        // - StrFromUtf8Unchecked  (str::from_utf8_unchecked)
-        // - Zeroed                (mem::zeroed)
-        // - UnwrapUnchecked       (Option/Result::unwrap_unchecked)
-        // - NonNullUnchecked      (NonNull::new_unchecked)
-        // - UnreachableUnchecked  (hint::unreachable_unchecked)
-        // - DropInPlace           (ptr::drop_in_place)
-        // - BoxFromRaw            (Box::from_raw; bare `from_raw` also spells safe
-        //                          constructors, so the scope gate separates them)
-        if kind == UnsafeSiteKind::Operation
-            && matches!(
-                family,
-                OperationFamily::PointerArithmetic
-                    | OperationFamily::VecSetLen
-                    | OperationFamily::SliceFromRawParts
-                    | OperationFamily::MaybeUninitAssumeInit
-                    | OperationFamily::StrFromUtf8Unchecked
-                    | OperationFamily::Zeroed
-                    | OperationFamily::UnwrapUnchecked
-                    | OperationFamily::NonNullUnchecked
-                    | OperationFamily::UnreachableUnchecked
-                    | OperationFamily::DropInPlace
-                    | OperationFamily::BoxFromRaw
-            )
-            && !in_unsafe_block[idx]
-            && !line_is_in_unsafe_fn(lines, idx)
+        if super::needs_unsafe_scope(&kind, &family)
+            && (syntax_index.rejected_by_scope(line_no, &family)
+                || (!in_unsafe_block[idx] && !line_is_in_unsafe_fn(lines, idx)))
         {
             continue;
         }
