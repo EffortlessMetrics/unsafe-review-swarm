@@ -1,10 +1,11 @@
 //! Dispatch progress, timeouts, report promotion and interruption recovery.
 
-use super::super::render_with_format;
+use super::super::{render_with_format, write_report};
 use super::artifacts::ReportPaths;
 use super::{RepoScanScopeMetadata, signal, status};
 use crate::command::{Format, RepoOptions};
 use crate::output_file::replace;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -130,13 +131,16 @@ impl Session {
             .to_string_lossy();
         let gate = render_gate_manifest_repo(output, &filename);
         if let Err(err) = replace(&self.paths.gate, &gate) {
-            eprintln!("unsafe-review repo: warning: {err}");
+            let _ = writeln!(io::stderr(), "unsafe-review repo: warning: {err}");
         }
         let result =
             status::render_repo_scan_status(status, &self.scope, output.summary.scan_limitations)
                 .and_then(|text| replace(&self.paths.status, &text));
         if let Err(err) = result {
-            eprintln!("unsafe-review repo: warning: failed to publish final status: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "unsafe-review repo: warning: failed to publish final status: {err}"
+            );
         }
         Ok(())
     }
@@ -216,7 +220,7 @@ impl RepoStatusReporter {
                 Some(session) => session.interrupt(&error, RepoStopReason::Terminated, Some(name)),
                 None => format!("{error}; rerun with --out to keep <out>.status.json"),
             };
-            eprintln!("unsafe-review repo: {message}");
+            let _ = writeln!(io::stderr(), "unsafe-review repo: {message}");
         })?;
         Ok(Self {
             session,
@@ -262,7 +266,7 @@ impl RepoStatusReporter {
             }
         }
         if self.progress && heartbeat {
-            eprintln!("{}", status::format_repo_progress(&current));
+            let _ = writeln!(io::stderr(), "{}", status::format_repo_progress(&current));
         }
         #[cfg(debug_assertions)]
         if current.phase == RepoScanPhase::Scanning && output.is_some() {
@@ -315,10 +319,14 @@ impl RepoStatusReporter {
         if let Some(session) = &self.session {
             session.promote(rendered, output, &mut final_status)?;
         } else {
-            println!("{rendered}");
+            write_report(|out| writeln!(out, "{rendered}"))?;
         }
         if self.progress {
-            eprintln!("{}", status::format_repo_progress(&final_status));
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                status::format_repo_progress(&final_status)
+            );
         }
         Ok(())
     }

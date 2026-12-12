@@ -98,45 +98,37 @@ fn run_tasks(options: &AgentTasksOptions) -> Result<(), String> {
         &packet_prefix,
         &index_options(options)?,
     );
-    match options.format {
-        Format::Json => {
-            let rendered = serde_json::to_string_pretty(&index)
-                .map_err(|err| format!("serialize task index failed: {err}"))?;
-            println!("{rendered}");
-        }
-        Format::Human => {
-            println!("{}", render_task_index_human(&index));
-        }
+    let rendered = match options.format {
+        Format::Json => serde_json::to_string_pretty(&index)
+            .map_err(|err| format!("serialize task index failed: {err}"))?,
+        Format::Human => render_task_index_human(&index),
         _ => {
             return Err(
                 "unsupported agent format; agent tasks projects `human` and `json` only"
                     .to_string(),
             );
         }
-    }
-    Ok(())
+    };
+    super::write_report(|out| writeln!(out, "{rendered}"))
 }
 
 pub(crate) fn run(command: &AgentCommand) -> Result<(), crate::RunFailure> {
     match command {
         AgentCommand::Tasks(options) => run_tasks(options).map_err(crate::RunFailure::Tool),
-        AgentCommand::Help => {
-            print_agent_help();
-            Ok(())
-        }
+        AgentCommand::Help => print_agent_help().map_err(crate::RunFailure::Tool),
     }
 }
 
-pub(crate) fn print_agent_help() {
-    println!("unsafe-review agent: stable machine task protocol for LLM consumers");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review agent tasks [--staged|--unstaged|--worktree] [--scope staged|unstaged|worktree] [--root .] \\\n         [--role production|test|generated|unknown] [--readiness ready|needs_human|requires_witness_receipt|unsupported] \\\n         [--human-only] [--changed-only] [--max-tasks <N>] [--format human|json]"
-    );
-    println!();
-    println!("Read-only: one bounded row per actionable card with exact analysis,");
-    println!("change-set, and subject identities plus the packet and recheck commands.");
-    println!("Filters omit rows without reclassifying; the cap truncates visibly with");
-    println!("an expansion path. No source excerpts, prompts, secrets, or execution.");
+pub(crate) fn print_agent_help() -> Result<(), String> {
+    super::write_report(|out| {
+        writeln!(out, "unsafe-review agent: stable machine task protocol for LLM consumers
+
+Usage:
+  unsafe-review agent tasks [--staged|--unstaged|--worktree] [--scope staged|unstaged|worktree] [--root .] \\\n         [--role production|test|generated|unknown] [--readiness ready|needs_human|requires_witness_receipt|unsupported] \\\n         [--human-only] [--changed-only] [--max-tasks <N>] [--format human|json]
+
+Read-only: one bounded row per actionable card with exact analysis,
+change-set, and subject identities plus the packet and recheck commands.
+Filters omit rows without reclassifying; the cap truncates visibly with
+an expansion path. No source excerpts, prompts, secrets, or execution.")
+    })
 }

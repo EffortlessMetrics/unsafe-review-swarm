@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command as ProcessCommand;
 
@@ -99,36 +100,37 @@ pub(super) struct FirstPrReport<'a> {
     pub(super) output_bytes: u64,
 }
 
-pub(super) fn print_first_pr_report(report: FirstPrReport<'_>) {
-    if report.terminal_command == "pr" {
-        print_pr_front_panel(report);
-        return;
-    }
+pub(super) fn print_first_pr_report(report: FirstPrReport<'_>) -> Result<(), String> {
+    super::write_report(|out| {
+        if report.terminal_command == "pr" {
+            return out.write_all(format_pr_front_panel(&report).as_bytes());
+        }
 
-    print_first_pr_overview(
-        report.terminal_command,
-        report.output,
-        report.out_dir,
-        report.check,
-        report.output_bytes,
-        report.movement_line,
-    );
-    print_top_card_summary(
-        report.output,
-        report.root,
-        report.no_changed_gaps_message,
-        report.no_changed_gaps_limitation,
-    );
-    let top_card_id = report.output.cards.first().map(|card| card.id.to_string());
-    print_comment_plan_summary(report.comment_plan, report.root, top_card_id.as_deref());
-    print_secondary_handoffs(report.check, report.out_dir, report.root);
-    print_manual_candidate_handoff(report.out_dir, report.root, report.manual_candidates);
-    print_artifact_paths(report.out_dir, report.artifacts);
-    print_trust_boundary();
-}
-
-fn print_pr_front_panel(report: FirstPrReport<'_>) {
-    print!("{}", format_pr_front_panel(&report));
+        let overview = format_first_pr_overview(
+            report.terminal_command,
+            report.output,
+            report.out_dir,
+            report.check,
+            report.output_bytes,
+            report.movement_line,
+        );
+        out.write_all(overview.as_bytes())?;
+        let summary = format_top_card_summary(
+            report.output,
+            report.root,
+            report.no_changed_gaps_message,
+            report.no_changed_gaps_limitation,
+        );
+        out.write_all(summary.as_bytes())?;
+        let top_card_id = report.output.cards.first().map(|card| card.id.to_string());
+        let comments =
+            format_comment_plan_summary(report.comment_plan, report.root, top_card_id.as_deref());
+        out.write_all(comments.as_bytes())?;
+        write_secondary_handoffs(out, report.check, report.out_dir, report.root)?;
+        write_manual_candidate_handoff(out, report.out_dir, report.root, report.manual_candidates)?;
+        write_artifact_paths(out, report.out_dir, report.artifacts)?;
+        writeln!(out, "Trust boundary: {}", trust_boundary_text())
+    })
 }
 
 fn scan_status(output: &AnalyzeOutput) -> &'static str {
@@ -331,13 +333,6 @@ fn baseline_handoff(root: &Path) -> String {
     baseline
 }
 
-fn print_comment_plan_summary(comment_plan: Option<&str>, root: &Path, top_card_id: Option<&str>) {
-    print!(
-        "{}",
-        format_comment_plan_summary(comment_plan, root, top_card_id)
-    );
-}
-
 pub(super) fn format_comment_plan_summary(
     comment_plan: Option<&str>,
     root: &Path,
@@ -497,102 +492,130 @@ pub(super) fn format_comment_plan_summary(
     out
 }
 
-fn print_secondary_handoffs(check: &CheckOptions, out_dir: &Path, root: &Path) {
-    println!(
+fn write_secondary_handoffs(
+    out: &mut dyn io::Write,
+    check: &CheckOptions,
+    out_dir: &Path,
+    root: &Path,
+) -> io::Result<()> {
+    writeln!(
+        out,
         "Secondary handoffs: receipts: {} (metadata only; no witness); policy: {} (ReviewCard-only; manual candidates excluded); {}",
         receipt_audit_command(check),
         artifact_path_display(out_dir, "policy-report.md"),
         baseline_handoff(root),
-    );
+    )
 }
 
-fn print_manual_candidate_handoff(
+fn write_manual_candidate_handoff(
+    out: &mut dyn io::Write,
     out_dir: &Path,
     root: &Path,
     manual_candidates: &[ManualCandidate],
-) {
-    println!("Manual candidates:");
+) -> io::Result<()> {
+    writeln!(out, "Manual candidates:")?;
     if manual_candidates.is_empty() {
-        println!(
+        writeln!(
+            out,
             "  none (advisory sidecars: {}, {}, {}; not analyzer ReviewCards; no agent or tokmd run)",
             artifact_path_display(out_dir, "manual-candidates.json"),
             artifact_path_display(out_dir, "manual-repair-queue.json"),
             artifact_path_display(out_dir, "tokmd-packets.json"),
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let stable_byte_seed_ledger = load_stable_byte_seed_ledger(root);
-    println!(
+    writeln!(
+        out,
         "  {} (manual/advisory; not analyzer ReviewCards)",
         artifact_path_display(out_dir, "manual-candidates.json")
-    );
-    println!("  Count: {}", manual_candidates.len());
-    println!(
+    )?;
+    writeln!(out, "  Count: {}", manual_candidates.len())?;
+    writeln!(
+        out,
         "  Operation families: {}",
         render_count_map(&manual_candidate_operation_family_counts(manual_candidates))
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  Evidence kinds: {}",
         render_count_map(&manual_candidate_evidence_kind_counts(manual_candidates))
-    );
+    )?;
     if let Some(candidate) = manual_candidates.first() {
-        println!("  First manual candidate: {}", candidate.id);
+        writeln!(out, "  First manual candidate: {}", candidate.id)?;
         if let Some(seed) = stable_byte_seed_ledger.by_candidate_id.get(&candidate.id) {
-            println!("  {}", stable_byte_seed_terminal_summary(seed));
+            writeln!(out, "  {}", stable_byte_seed_terminal_summary(seed))?;
         }
         if let Some(summary) = manual_candidate_guidance_summary(candidate) {
-            println!("  Guidance: {summary}");
+            writeln!(out, "  Guidance: {summary}")?;
         }
         if let Some(target) = candidate.test_targets.first() {
-            println!("  First test target: {target}");
+            writeln!(out, "  First test target: {target}")?;
         }
-        println!("  Explain: {}", explain_command(root, &candidate.id));
-        println!("  Agent packet: {}", context_command(root, &candidate.id));
-        println!(
+        writeln!(out, "  Explain: {}", explain_command(root, &candidate.id))?;
+        writeln!(
+            out,
+            "  Agent packet: {}",
+            context_command(root, &candidate.id)
+        )?;
+        writeln!(
+            out,
             "  Witness plan: {}",
             candidate_witness_plan_command(root, &candidate.id)
-        );
+        )?;
     }
-    print_manual_candidate_queue_preview(manual_candidates);
-    println!(
+    write_manual_candidate_queue_preview(out, manual_candidates)?;
+    writeln!(
+        out,
         "  Manual repair queue: {} (copy-only; unsafe-review did not run an agent)",
         artifact_path_display(out_dir, "manual-repair-queue.json")
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  Tokmd packet export: {} (formatting input only; tokmd was not run)",
         artifact_path_display(out_dir, "tokmd-packets.json")
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  manual candidates are advisory manual targets, not analyzer-discovered, not policy inputs, and unsafe-review did not run witnesses"
-    );
+    )
 }
 
-fn print_manual_candidate_queue_preview(manual_candidates: &[ManualCandidate]) {
+fn write_manual_candidate_queue_preview(
+    out: &mut dyn io::Write,
+    manual_candidates: &[ManualCandidate],
+) -> io::Result<()> {
     let queue_len = manual_candidates
         .len()
         .min(MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT);
     let additional_total = manual_candidates.len().saturating_sub(1);
     let additional_shown = queue_len.saturating_sub(1);
     if additional_total == 0 {
-        println!("  Additional manual candidates: none; full details in manual-candidates.json");
-        return;
+        writeln!(
+            out,
+            "  Additional manual candidates: none; full details in manual-candidates.json"
+        )?;
+        return Ok(());
     }
-    println!(
+    writeln!(
+        out,
         "  Additional manual candidates: {additional_shown} of {additional_total} shown; full details in manual-candidates.json"
-    );
+    )?;
     for candidate in manual_candidates.iter().skip(1).take(additional_shown) {
-        println!(
+        writeln!(
+            out,
             "    - {} at {} ({}) evidence refs: {}",
             candidate.id,
             manual_candidate_location_text(candidate),
             candidate.operation_family,
             candidate.evidence.len()
-        );
+        )?;
         if let Some((label, value)) = manual_candidate_first_guidance_cue(candidate) {
-            println!("      {label}: {value}");
+            writeln!(out, "      {label}: {value}")?;
         }
     }
+    Ok(())
 }
 
 fn receipt_audit_command(check: &CheckOptions) -> String {
@@ -648,27 +671,6 @@ fn baseline_refresh_command(root: &Path) -> String {
 
 fn handoff_path_arg(path: &Path) -> String {
     shell_arg(&normalize_shell_path(&path.display().to_string()))
-}
-
-fn print_first_pr_overview(
-    terminal_command: &str,
-    output: &AnalyzeOutput,
-    out_dir: &Path,
-    check: &CheckOptions,
-    output_bytes: u64,
-    movement_line: &str,
-) {
-    print!(
-        "{}",
-        format_first_pr_overview(
-            terminal_command,
-            output,
-            out_dir,
-            check,
-            output_bytes,
-            movement_line
-        )
-    );
 }
 
 pub(super) fn format_first_pr_overview(
@@ -761,23 +763,6 @@ fn rerun_without_cap_command(
     parts.push("--out-dir".to_string());
     parts.push(shell_arg(&out_dir.display().to_string()));
     parts.join(" ")
-}
-
-fn print_top_card_summary(
-    output: &AnalyzeOutput,
-    root: &Path,
-    no_changed_gaps_message: &str,
-    no_changed_gaps_limitation: &str,
-) {
-    print!(
-        "{}",
-        format_top_card_summary(
-            output,
-            root,
-            no_changed_gaps_message,
-            no_changed_gaps_limitation
-        )
-    );
 }
 
 pub(super) fn format_top_card_summary(
@@ -2989,21 +2974,22 @@ fn artifact_schema_version(path: &str) -> Option<&'static str> {
     }
 }
 
-fn print_artifact_paths(out_dir: &Path, artifacts: &[&str]) {
+fn write_artifact_paths(
+    out: &mut dyn io::Write,
+    out_dir: &Path,
+    artifacts: &[&str],
+) -> io::Result<()> {
     let front_panel = artifacts
         .iter()
         .take(2)
         .map(|name| artifact_path_display(out_dir, name))
         .collect::<Vec<_>>()
         .join(" and ");
-    println!(
+    writeln!(
+        out,
         "Artifacts: {} files indexed by {front_panel}; inspect review-kit.json for the complete bundle inventory",
         artifacts.len()
-    );
-}
-
-fn print_trust_boundary() {
-    println!("Trust boundary: {}", trust_boundary_text());
+    )
 }
 
 fn trust_boundary_text() -> &'static str {

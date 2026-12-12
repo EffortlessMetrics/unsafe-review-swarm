@@ -29,25 +29,20 @@ pub(crate) fn run(options: &ScopeOptions) -> Result<(), String> {
             discover_commit_range(&toplevel, repo.shallow, base, head)?
         }
     };
-    match options.format {
-        Format::Human => {
-            println!("{}", render_changeset_human(&set));
-        }
+    let rendered = match options.format {
+        Format::Human => render_changeset_human(&set),
         Format::Json => {
             let changeset = serde_json::to_value(&set)
                 .map_err(|err| format!("serialize change set failed: {err}"))?;
             let combined = serde_json::json!({ "changeset": changeset });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&combined)
-                    .map_err(|err| format!("serialize scope output failed: {err}"))?
-            );
+            serde_json::to_string_pretty(&combined)
+                .map_err(|err| format!("serialize scope output failed: {err}"))?
         }
         _ => {
             return Err(
                 "unsupported scope format; scope projects `human` and `json` only".to_string(),
             );
         }
-    }
-    Ok(())
+    };
+    super::write_report(|out| writeln!(out, "{rendered}"))
 }

@@ -17,6 +17,11 @@ import {
   supportedDiagnosticSeverity,
 } from "../bundle";
 
+const SAVED_BUNDLE_PATH = path.resolve(
+  __dirname,
+  "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
+);
+
 const MINIMAL_BUNDLE = {
   schema_version: "0.1",
   tool: "unsafe-review",
@@ -264,14 +269,23 @@ test("canonical hovers reject cross-card or cross-analysis identity drift", () =
   assert.match(wrongAnalysis.warnings[0], /inconsistent canonical identity/);
 });
 
+test("canonical hovers and actions accept reordered analysis fields", async () => {
+  const bundle = JSON.parse(await readFile(SAVED_BUNDLE_PATH, "utf8"));
+  // The saved hover already uses a different key order from the bundle.
+  // Reorder the bundle too so the action payload, command and packet differ.
+  bundle.analysis = Object.fromEntries(Object.entries(bundle.analysis).reverse());
+  const result = parseBundle(JSON.stringify(bundle));
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.hovers[0].contents, bundle.hovers[0].contents);
+  assert.equal(result.codeActions.length, bundle.code_actions.length);
+});
+
 test("parseBundle preserves the committed canonical saved diagnostic fields", async () => {
-  const fixturePath = path.resolve(
-    __dirname,
-    "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
-  );
-  const result = parseBundle(await readFile(fixturePath, "utf8"));
+  const result = parseBundle(await readFile(SAVED_BUNDLE_PATH, "utf8"));
+  assert.deepEqual(result.warnings, []);
   const diagnostic = result.diagnostics[0];
   assert.ok(diagnostic);
+  assert.equal(result.hovers[0].cardId, diagnostic.cardId);
   assert.equal(diagnostic.code, "guard_missing");
   assert.equal(diagnostic.severity, 2);
   assert.equal(diagnostic.coverage?.baselineState, "new");
@@ -300,11 +314,7 @@ test("parseBundle preserves the committed canonical saved diagnostic fields", as
 });
 
 test("canonical available actions require matching capabilities and trust boundary", async () => {
-  const fixturePath = path.resolve(
-    __dirname,
-    "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
-  );
-  const original = JSON.parse(await readFile(fixturePath, "utf8"));
+  const original = JSON.parse(await readFile(SAVED_BUNDLE_PATH, "utf8"));
 
   const noRoute = structuredClone(original);
   noRoute.diagnostics[0].witness_routes = [];

@@ -634,6 +634,13 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
         ));
     }
     out.push_str(&format!("- Policy mode: `{}`\n\n", output.policy.as_str()));
+    if !output.cards.is_empty() {
+        // Saved summaries travel between checkouts. Keep machine-specific paths
+        // out of the commands, but make the working directory explicit.
+        out.push_str(
+            "Run commands without `--root` from the reviewed repository root. If a command includes a relative `--root`, run it from the directory where you generated this bundle or replace the path with an absolute one.\n\n",
+        );
+    }
 }
 
 fn render_diff_scope_bullet(out: &mut String, output: &AnalyzeOutput) {

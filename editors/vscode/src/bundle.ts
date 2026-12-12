@@ -7,6 +7,7 @@
  */
 
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export interface BundleStatus {
   message: string;
@@ -353,7 +354,7 @@ function parseHovers(
       );
       if (
         range === undefined || analysis === undefined || !isAnalysisIdentity(bundleAnalysis) ||
-        JSON.stringify(analysis) !== JSON.stringify(bundleAnalysis) || matchingDiagnostic === undefined
+        !isDeepStrictEqual(analysis, bundleAnalysis) || matchingDiagnostic === undefined
       ) {
         warnings.push(`hover #${i} has inconsistent canonical identity; skipped`);
         continue;
@@ -484,8 +485,8 @@ function parseCanonicalCodeAction(
     actionTrustBoundary === undefined || actionTrustBoundary !== bundleTrustBoundary ||
     !isAnalysisIdentity(bundleAnalysis) || !isAnalysisIdentity(payloadAnalysis) ||
     !isAnalysisIdentity(argumentAnalysis) ||
-    JSON.stringify(payloadAnalysis) !== JSON.stringify(bundleAnalysis) ||
-    JSON.stringify(argumentAnalysis) !== JSON.stringify(bundleAnalysis) ||
+    !isDeepStrictEqual(payloadAnalysis, bundleAnalysis) ||
+    !isDeepStrictEqual(argumentAnalysis, bundleAnalysis) ||
     (actionId === "agent-packet" && !isMatchingAgentPacket(agentPacket, cardId, bundleAnalysis))
   ) {
     warnings.push(`code_action #${index} has inconsistent canonical identity; skipped`);
@@ -594,7 +595,7 @@ function isMatchingAgentPacket(
     readString(packet["mode"]) === "bounded_repair_packet" &&
     readString(packet["card_id"]) === cardId &&
     isAnalysisIdentity(packet["analysis"]) &&
-    JSON.stringify(packet["analysis"]) === JSON.stringify(bundleAnalysis);
+    isDeepStrictEqual(packet["analysis"], bundleAnalysis);
 }
 
 function canonicalDisabledReason(

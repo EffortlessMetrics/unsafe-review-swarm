@@ -35,19 +35,14 @@ pub(crate) fn run(options: &EnvOptions) -> Result<(), String> {
             features,
         },
     )?;
-    match options.format {
-        Format::Human => {
-            println!("{}", render_environment_human(&env));
-        }
+    let rendered = match options.format {
+        Format::Human => render_environment_human(&env),
         Format::Json => {
             let environment = serde_json::to_value(&env)
                 .map_err(|err| format!("serialize environment failed: {err}"))?;
             let combined = serde_json::json!({ "environment": environment });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&combined)
-                    .map_err(|err| format!("serialize environment output failed: {err}"))?
-            );
+            serde_json::to_string_pretty(&combined)
+                .map_err(|err| format!("serialize environment output failed: {err}"))?
         }
         _ => {
             return Err(
@@ -55,6 +50,6 @@ pub(crate) fn run(options: &EnvOptions) -> Result<(), String> {
                     .to_string(),
             );
         }
-    }
-    Ok(())
+    };
+    super::write_report(|out| writeln!(out, "{rendered}"))
 }

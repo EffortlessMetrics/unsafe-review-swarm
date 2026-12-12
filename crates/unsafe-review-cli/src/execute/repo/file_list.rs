@@ -1,6 +1,6 @@
 //! Dry-run projections of the same discovery selection used by repo.
 
-use super::super::repo_path_display;
+use super::super::{repo_path_display, write_report};
 use super::{RepoScanScopeMetadata, status::repo_scan_scope_json};
 use crate::command::{Format, RepoOptions};
 use crate::output_file::replace;
@@ -15,7 +15,7 @@ pub(super) fn repo_list_files(options: RepoOptions) -> Result<(), String> {
     if let Some(path) = options.check.out {
         replace(&path, &rendered)?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }

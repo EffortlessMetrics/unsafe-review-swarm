@@ -216,9 +216,12 @@ unsafe-review pr \
   --base HEAD~20
 ```
 
-This writes the advisory bundle under
-`/path/to/external/repo/target/unsafe-review/` (or use `--out-dir` to redirect
-it). The output is advisory findings — not proof of unsafety.
+`--root` selects the checkout to review. By default the bundle goes to
+`target/unsafe-review/` under the directory where you ran the command. To save
+it in the external checkout, add
+`--out-dir /path/to/external/repo/target/unsafe-review`. Run commands without
+`--root` in that checkout. If a command already includes a relative `--root`,
+run it from the directory where you generated the bundle.
 
 For a public GitHub PR that is not checked out as the current branch, prefer an
 exact local checkout over a display diff. First capture the base branch name and
