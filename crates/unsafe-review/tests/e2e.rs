@@ -2770,6 +2770,14 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
+    // Manual commands include --root while card commands rely on the cwd.
+    for report in [&summary, &github_summary] {
+        assert!(report.contains("unsafe-review context --root "));
+        assert!(report.contains("commands without `--root` from the reviewed repository root"));
+        assert!(
+            report.contains("relative `--root`, run it from the directory where you generated")
+        );
+    }
 
     let manual_candidates =
         parse_json(&fs::read_to_string(out_dir.join("manual-candidates.json"))?)?;

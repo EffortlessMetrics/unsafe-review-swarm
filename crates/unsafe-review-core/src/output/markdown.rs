@@ -630,7 +630,7 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
         // Saved summaries travel between checkouts. Keep machine-specific paths
         // out of the commands, but make the working directory explicit.
         out.push_str(
-            "Run the commands below from the reviewed repository root. From another directory, pass `--root <path>` to `explain` and `context`.\n\n",
+            "Run commands without `--root` from the reviewed repository root. If a command includes a relative `--root`, run it from the directory where you generated this bundle or replace the path with an absolute one.\n\n",
         );
     }
 }

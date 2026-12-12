@@ -195,8 +195,10 @@ unsafe-review pr --root /path/to/repo --base origin/main
 
 The default bundle path is relative to your current directory. Use
 `--out-dir /path/to/repo/target/unsafe-review` to save it in the reviewed
-checkout. When using card IDs from that bundle, run `explain` and `context`
-in the checkout or add `--root /path/to/repo` to each command.
+checkout. Run `explain` and `context` commands without `--root` in the checkout
+or add `--root /path/to/repo` when working elsewhere. If a command already
+includes a relative `--root`, run it from the directory where you generated
+the bundle or replace the path with an absolute one.
 
 For a public GitHub PR that is not checked out as the current branch, capture the
 base branch name and exact base/head SHAs, fetch the base branch and PR ref,

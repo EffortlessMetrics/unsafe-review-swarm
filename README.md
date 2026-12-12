@@ -139,8 +139,8 @@ Explain top card:
   unsafe-review explain --root fixtures/raw_pointer_alignment \
     UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1
   ... (repair queue, reviewer comments, secondary handoffs, and manual
-  ... candidates follow; the full bundle is 18 files indexed by
-  ... fixtures/raw_pointer_alignment/target/unsafe-review/review-kit.json)
+  ... candidates follow. The bundle includes 18 files indexed by
+  ... review-kit.json plus a separate movement.json file.)
 Trust boundary:
   static unsafe contract review only; not memory-safety proof, not UB-free status,
   not Miri-clean status, and not a site-execution claim unless a matching witness
