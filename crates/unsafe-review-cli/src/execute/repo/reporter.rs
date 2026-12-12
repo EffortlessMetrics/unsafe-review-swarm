@@ -263,7 +263,10 @@ impl RepoStatusReporter {
         if self.progress && heartbeat {
             eprintln!("{}", status::format_repo_progress(&current));
         }
-        maybe_pause_for_repo_interrupt_after_scan(&current);
+        #[cfg(debug_assertions)]
+        if current.phase == RepoScanPhase::Scanning && output.is_some() {
+            super::debug_hooks::after_file(current.files_scanned, &mut self.started);
+        }
         if let Some(seconds) = self.timeout_seconds
             && self.started.elapsed() >= Duration::from_secs(seconds)
         {
@@ -332,65 +335,5 @@ impl RepoStatusReporter {
     }
 }
 
-#[cfg(debug_assertions)]
-fn touch_repo_interrupt_ready_file() {
-    // Lets kill-based e2e tests wait for the pause instead of guessing with a
-    // fixed sleep: the test polls for this file, then delivers the signal
-    // while the child is deterministically parked.
-    if let Ok(path) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE") {
-        let _ = std::fs::write(path, "paused\n");
-    }
-}
-
-#[cfg(debug_assertions)]
-pub(super) fn maybe_pause_for_repo_interrupt_test() {
-    let Ok(raw) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS") else {
-        return;
-    };
-    let Ok(ms) = raw.parse::<u64>() else {
-        return;
-    };
-    touch_repo_interrupt_ready_file();
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-#[cfg(not(debug_assertions))]
-pub(super) fn maybe_pause_for_repo_interrupt_test() {}
-
-#[cfg(debug_assertions)]
-fn maybe_pause_for_repo_interrupt_after_scan(status: &RepoScanStatus) {
-    let Ok(raw_threshold) =
-        std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED")
-    else {
-        return;
-    };
-    let Ok(threshold) = raw_threshold.parse::<usize>() else {
-        return;
-    };
-    if status.phase != RepoScanPhase::Scanning
-        || status.completed
-        || status.files_scanned < threshold
-    {
-        return;
-    }
-    let ms = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCAN_MS")
-        .or_else(|_| std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS"))
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .unwrap_or(5_000);
-    touch_repo_interrupt_ready_file();
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-#[cfg(not(debug_assertions))]
-fn maybe_pause_for_repo_interrupt_after_scan(_status: &RepoScanStatus) {}
-
-#[cfg(debug_assertions)]
-pub(super) fn maybe_exit_for_repo_stub_test() {
-    if std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_STUB_TEST_EXIT").is_ok() {
-        std::process::exit(3);
-    }
-}
-
-#[cfg(not(debug_assertions))]
-pub(super) fn maybe_exit_for_repo_stub_test() {}
+#[cfg(test)]
+mod tests;

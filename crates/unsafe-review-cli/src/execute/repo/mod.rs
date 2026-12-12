@@ -1,6 +1,8 @@
 //! Repository inventory, progress, and recoverable report output.
 
 mod artifacts;
+#[cfg(debug_assertions)]
+mod debug_hooks;
 mod file_list;
 mod reporter;
 mod signal;
@@ -14,9 +16,7 @@ use super::{
 };
 use crate::command::RepoOptions;
 use file_list::repo_list_files;
-use reporter::{
-    RepoStatusReporter, maybe_exit_for_repo_stub_test, maybe_pause_for_repo_interrupt_test,
-};
+use reporter::RepoStatusReporter;
 use std::path::{Path, PathBuf};
 use unsafe_review_core::{
     AnalysisMode, AnalyzeInput, DiscoveryOptions, Scope, analyze_with_discovery_and_progress,
@@ -68,8 +68,8 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     clock.tick(crate::latency::PHASE_INPUT);
     let mut reporter = RepoStatusReporter::new(&options).map_err(crate::RunFailure::Tool)?;
     let check = options.check;
-    maybe_pause_for_repo_interrupt_test();
-    maybe_exit_for_repo_stub_test();
+    #[cfg(debug_assertions)]
+    debug_hooks::before_discovery();
     let input = AnalyzeInput {
         root: check.root,
         scope: Scope::Repo,
