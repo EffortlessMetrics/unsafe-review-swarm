@@ -60,13 +60,12 @@ prints stderr heartbeats from the same status stream, including
 `files_remaining`. On normal analysis, write, or rename errors, the command
 marks status incomplete. A `--timeout-seconds` expiration is a normal incomplete
 scan with `phase = failed`, an explicit timeout `error`, and `signal = null`.
-If at least one file completed before the error or timeout, the command keeps
-the latest completed-file report snapshot at `<out>.partial` and records that
-path in the failed status. If the process receives Unix SIGTERM/SIGINT before
-rendering, the command writes `phase = terminated`, records the signal, and
-leaves the latest status sidecar as the durable artifact. When completed-file
-card output is available, the command also writes the latest partial report
-snapshot to `<out>.partial` and records that path in the terminated status.
+If a file completed and a snapshot can be written, the command records
+`<out>.partial` in `partial_path`. A null `partial_path` means this run has no
+available snapshot, even if another run left a file there. A Unix SIGTERM or
+SIGINT during scanning sets `phase = terminated`, records the signal, and uses
+the same snapshot rule. Only successful promotion to `<out>` permits the
+sidecar to advertise a final report.
 
 Repo JSON uses this top-level contract:
 
@@ -81,6 +80,15 @@ root
 summary
 cards
 ```
+
+The optional `summary.scan_limitations` object has four fields. `filtered`
+records explicit include/exclude patterns, `omitted_files` counts files
+excluded by a binding file limit, `parse_error_files` counts scanned files
+with parser errors, and `incomplete` identifies a checkpoint. The object is
+omitted when both flags are false and both counts are zero. Any of these
+limitations prevents missing cards from establishing repository-wide
+resolution. The gate manifest and promoted status sidecar carry the same
+object at the top level.
 
 The `summary` object must include:
 
@@ -218,8 +226,8 @@ the current `unsafe-review badges` repo projection.
   counts, cards, and the trust boundary.
 - Repo file-list dry runs honor include/exclude filters, gitignore defaults,
   large-repo default skips, and max-file truncation without analyzing files.
-- Repo `--out` writes `<out>.status.json` with complete scan status on
-  successful analysis, promotes `<out>.partial` to `<out>` only after successful
+- Repo `--out` writes `<out>.status.json` with complete status after
+  report promotion, promotes `<out>.partial` to `<out>` only after successful
   rendering, marks status incomplete on normal analysis/output errors, records
   a retained partial path when a completed-file snapshot exists, records
   `phase = failed` plus a timeout error on `--timeout-seconds` expiration,

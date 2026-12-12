@@ -146,17 +146,17 @@ guarantee.
 **Phase vocabulary (shipped):**
 - `discovering` — workspace file enumeration in progress.
 - `scanning` — per-file analysis in progress.
-- `complete` — scan finished reading all in-scope files (may be followed by
-  `completed: true` for a full scan, or `partial: true` for a `--max-cards`
-  capped scan that stopped before all files were read).
+- `complete` — the CLI scanned every selected file and promoted the report.
+  When a card limit excluded findings, `partial` is true and `completed` is
+  false.
 - `failed` — scan did not complete due to a timeout, an analysis error, or a
   report-write error.
 - `terminated` — scan was interrupted by SIGTERM or SIGINT.
 
 **Stop-reason vocabulary:**
 - `none` — clean complete scan; every in-scope file was read.
-- `max_cards` — `--max-cards N` cap was reached; scan stopped after N cards
-  were emitted.  `cap` carries the configured N.
+- `max_cards` — the inventory exceeded `--max-cards N`. After scanning all
+  selected files, the analyzer chose N cards. `cap` records N.
 - `timeout` — `--timeout-seconds N` elapsed.
 - `terminated` — a unix signal (SIGTERM / SIGINT) interrupted the scan.
 - `error` — the scan did not complete due to an analysis error mid-scan or a
@@ -164,9 +164,11 @@ guarantee.
   timeout).  Timeout and error share the `failed` phase but are distinguished by
   `stop_reason` so a disk-write failure is never mislabeled as a timeout.
 
-The `completed` field is `true` only for a full clean scan; a `max_cards`-capped
-scan sets `completed: false` and `partial: true` even though `phase` is still
-`complete` (the scan exited the file loop normally, just bounded).
+The `completed` field describes completion of the selected workload. A card
+limit that drops findings sets `completed` to false and `partial` to true.
+Read `scan_scope` and optional `scan_limitations` to distinguish an
+unfiltered inventory from a filtered, file-limited, or parse-recovered run.
+The status stays in progress until the report has been promoted.
 
 The sidecar is written via write-then-rename so a reader never observes a torn
 file. `last_path` and the discovered/scanned/remaining counts make a stalled or
@@ -180,10 +182,10 @@ in-progress stub has `phase: "discovering"`, `completed: false`, `partial:
 false`, `stop_reason: "none"`, `elapsed_ms: 0`, all counts zero, and an
 `operator.state` of `"in_progress"`.  Its sole purpose is to leave a durable
 artifact if the process is killed (SIGKILL, OOM) before the pipeline fires its
-first event — a window that the signal handler cannot cover.  Every non-SIGKILL
+first event — a window that the signal handler cannot cover.  Each handled
 exit path (success, timeout, error, SIGTERM/SIGINT) overwrites the stub with the
-final or incomplete status, so a persisted `phase: "discovering"` sidecar means
-the process died before discovery started.  The start-stub is not a partial
+final or incomplete status, so a persisted `phase: "discovering"` after the process exits
+indicates that the CLI never published a final status.  The start-stub is not a partial
 report and asserts no findings.
 
 ### Timeout, SIGTERM, SIGINT, and --max-cards leave durable evidence
