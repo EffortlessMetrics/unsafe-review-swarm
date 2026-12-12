@@ -110,10 +110,10 @@ pub(crate) fn evaluate(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
 }
 
 fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<PolicyReport, String> {
-    let (baseline_entries, suppression_entries) = match &output.selected_policy {
+    let (baseline_entries, suppression_entries) = match &output.local_source {
         Some(selected) => (
-            Cow::Borrowed(selected.baseline.as_slice()),
-            Cow::Borrowed(selected.suppressions.as_slice()),
+            Cow::Borrowed(selected.policy.baseline.as_slice()),
+            Cow::Borrowed(selected.policy.suppressions.as_slice()),
         ),
         None => {
             let policy = output.root.join("policy");

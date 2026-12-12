@@ -307,6 +307,16 @@ impl Summary {
     }
 }
 
+/// Captured inputs needed to project a local analysis without consulting
+/// the checkout again.
+#[derive(Clone, Debug)]
+pub struct LocalAnalysis {
+    pub(crate) policy: crate::policy::SelectedPolicy,
+    /// Pinned, shell-quoted command through the changeset argument. Append
+    /// the card ID. Absent for sources the local CLI cannot reproduce.
+    pub context_command_prefix: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalyzeOutput {
     pub analysis_identity: AnalysisIdentity,
@@ -343,9 +353,9 @@ pub struct AnalyzeOutput {
     /// from the same slot-level comparison the summary uses (SPEC-0030 §single-truth).
     /// Empty when no snapshot file exists (no worsened/improved projection possible).
     pub coverage_snapshot: BTreeMap<String, SnapshotCoverage>,
-    /// Parsed ledgers for local snapshots, including authoritative absence.
+    /// Selected policy ledgers and pinned lookups for local snapshots.
     /// Ordinary checkout-based analyses use `None`.
-    pub selected_policy: Option<crate::SelectedPolicy>,
+    pub local_source: Option<LocalAnalysis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

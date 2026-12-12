@@ -52,7 +52,7 @@ mod card_lookup;
 mod confirm;
 mod environment;
 mod first_pr;
-mod handoff;
+use unsafe_review_core::handoff;
 mod init;
 mod movement_section;
 mod scope;
@@ -4545,7 +4545,7 @@ mod tests {
             unresolved_diff_files: unresolved.iter().map(PathBuf::from).collect(),
             rejected_diff_files: rejected.iter().map(PathBuf::from).collect(),
             coverage_snapshot: BTreeMap::new(),
-            selected_policy: None,
+            local_source: None,
         }
     }
 

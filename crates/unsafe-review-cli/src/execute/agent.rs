@@ -62,15 +62,16 @@ fn run_tasks(options: &AgentTasksOptions) -> Result<(), String> {
     let set = snapshot.change_set();
     let root = work::command_root(set)?;
     let scope = set.scope.as_str();
-    let packet_prefix = format!(
-        "unsafe-review context --root {root} --{scope} --changeset {}",
-        set.digest
-    );
+    let packet_prefix = output
+        .local_source
+        .as_ref()
+        .and_then(|local| local.context_command_prefix.as_deref())
+        .ok_or("local context command requires a representable working selection")?;
     let index = assemble_task_index(
         &output,
         &set.digest,
         &recheck_command(options, scope, &root),
-        &packet_prefix,
+        packet_prefix,
         &filters,
     );
     let rendered = match options.format {

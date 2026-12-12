@@ -13,6 +13,57 @@ fn pair() -> LocalScope {
 }
 
 #[test]
+fn grouped_sdk_lookups_never_fall_back_to_the_checkout() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-grouped-lookups")?;
+    let source =
+        include_str!("../../../../fixtures/target_feature_simd_dispatch_repetition/src/lib.rs");
+    write(&dir, SRC, source)?;
+    for scope in [
+        LocalScope::Unstaged,
+        LocalScope::Worktree,
+        LocalScope::Staged,
+        pair(),
+    ] {
+        if scope == LocalScope::Staged {
+            git(&dir, &["add", SRC])?;
+        }
+        if scope == pair() {
+            git(&dir, &["commit", "-qm", "group"])?;
+            write(&dir, SRC, "pub fn checkout_only() {}\n")?;
+        }
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope.clone())?;
+        let set = snapshot.change_set();
+        let output = snapshot.analyze(None)?;
+        let card = output
+            .cards
+            .iter()
+            .find(|card| card.id.0.contains("sum-avx2"))
+            .ok_or("missing group representative")?;
+        let raw = unsafe_review_core::collect_context(&output, &card.id).ok_or("missing packet")?;
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
+        let members = value["target_feature_group"]["underlying_cards"]
+            .as_array()
+            .ok_or("missing group")?;
+        assert!(members.len() > 1);
+        for member in members {
+            if scope == pair() {
+                assert!(member.get("context_command").is_none());
+            } else {
+                let cmd = member["context_command"]
+                    .as_str()
+                    .ok_or("missing command")?;
+                assert!(cmd.contains(&format!(
+                    "--{} --changeset {} ",
+                    set.scope.as_str(),
+                    set.digest
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn policy_reports_use_only_the_selected_ledgers() -> Result<(), String> {
     use unsafe_review_core::evaluate_policy_report_from_output;
 

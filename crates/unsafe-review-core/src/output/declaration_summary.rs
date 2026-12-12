@@ -280,7 +280,7 @@ mod tests {
             unresolved_diff_files: BTreeSet::new(),
             rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
-            selected_policy: None,
+            local_source: None,
         }
     }
 

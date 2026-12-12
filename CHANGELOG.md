@@ -45,7 +45,7 @@ pre-publish #2250); not in the published 0.5.0 crates.
   worktree review. Follow-up commands for individual cards verify the original
   change set before showing details. Policy reports use the selected ledgers.
   Rust callers constructing an `AnalyzeOutput` literal for a checkout should
-  set the new `selected_policy` field to `None`. Empty or capped diffs no
+  set the new `local_source` field to `None`. Empty or capped diffs no
   longer mark unseen baseline entries as resolved.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 

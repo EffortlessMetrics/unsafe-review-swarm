@@ -161,6 +161,83 @@ fn unstaged_does_not_inherit_the_adjacent_staged_function() -> Result<(), Box<dy
     Ok(())
 }
 
+#[cfg(unix)]
+fn printed_command(command: &str) -> Result<Command, Box<dyn Error>> {
+    let suffix = command
+        .strip_prefix("unsafe-review ")
+        .ok_or("packet prefix")?;
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("exec \"$0\" {suffix}"))
+        .arg(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+    Ok(cmd)
+}
+
+#[test]
+fn grouped_sibling_commands_retain_the_staged_source() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("staged sibling 'quoted' root")?;
+    let source = root.join("src/lib.rs");
+    let fixture =
+        include_str!("../../../../fixtures/target_feature_simd_dispatch_repetition/src/lib.rs");
+    fs::write(&source, fixture)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(&source, format!("{}{fixture}", "\n".repeat(30)))?;
+    let index = agent_index(&root, &["--staged"])?;
+    let tasks = index["tasks"].as_array().ok_or("missing index")?;
+    let pin = index["changeset_digest"].as_str().ok_or("missing digest")?;
+    let id = tasks
+        .iter()
+        .filter_map(|task| task["card_id"].as_str())
+        .find(|id| id.contains("sum-avx2"))
+        .ok_or("missing grouped task")?;
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .args(["unsafe-review", "context", "--root"])
+            .arg(&root)
+            .args(["--staged", "--changeset", pin, id, "--json"]),
+    )?;
+    let packet: Value = serde_json::from_slice(&output.stdout)?;
+    let members = packet["target_feature_group"]["underlying_cards"]
+        .as_array()
+        .ok_or("missing siblings")?;
+    assert!(members.len() > 1);
+    for member in members {
+        let task = tasks
+            .iter()
+            .find(|t| t["card_id"] == member["card_id"])
+            .ok_or("missing sibling task")?;
+        let direct = task["packet_command"]
+            .as_str()
+            .ok_or("missing task command")?;
+        let command = member["context_command"]
+            .as_str()
+            .ok_or("missing context command")?;
+        assert_eq!(command, format!("{direct} --json"));
+    }
+    #[cfg(unix)]
+    {
+        let sibling = members
+            .iter()
+            .find(|m| m["card_id"] != id)
+            .ok_or("missing sibling")?;
+        let mut cmd = printed_command(sibling["context_command"].as_str().ok_or("command")?)?;
+        let child: Value = serde_json::from_slice(&checked_output(&mut cmd)?.stdout)?;
+        assert_eq!(child["card_id"], sibling["card_id"]);
+        assert_eq!(child["changeset"], index["changeset"]);
+        assert_eq!(child["analysis"]["scope"], "staged");
+        assert!(
+            child["context"]["line"]
+                .as_u64()
+                .is_some_and(|line| line < 30)
+        );
+        run_git(&root, &["add", "src/lib.rs"])?;
+        let rejected = cmd.output()?;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert_contains(&String::from_utf8(rejected.stderr)?, "stale changeset");
+    }
+    Ok(())
+}
+
 #[test]
 fn staged_packet_and_explanation_are_bound_to_the_selected_bytes() -> Result<(), Box<dyn Error>> {
     let (_temp, root) = work_fixture_repo("snapshot packet with 'quotes' and spaces")?;
@@ -196,15 +273,7 @@ fn staged_packet_and_explanation_are_bound_to_the_selected_bytes() -> Result<(),
     {
         // Run the actual printed command through the shell on a controlled
         // fixture; quoting and flag order are part of this contract.
-        let suffix = packet
-            .strip_prefix("unsafe-review ")
-            .ok_or("packet prefix")?;
-        let handoff = checked_output(
-            Command::new("sh")
-                .arg("-c")
-                .arg(format!("exec \"$0\" {suffix}"))
-                .arg(env!("CARGO_BIN_EXE_cargo-unsafe-review")),
-        )?;
+        let handoff = checked_output(&mut printed_command(packet)?)?;
         let packet: Value = serde_json::from_slice(&handoff.stdout)?;
         assert_eq!(packet["changeset"]["digest"], pin);
     }

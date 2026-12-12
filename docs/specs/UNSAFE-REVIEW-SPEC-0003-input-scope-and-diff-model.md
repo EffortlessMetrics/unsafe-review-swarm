@@ -73,7 +73,10 @@ cargo run --locked -p unsafe-review -- agent tasks --staged
 ```
 
 Use the printed `explain` or `context` command to inspect a card. Each command
-names the root, local scope and full `--changeset` digest. A mismatched digest
+names the root, local scope and full `--changeset` digest. This includes
+sibling lookups in grouped target-feature packets. For explicit commit pairs,
+the SDK omits sibling commands because the CLI cannot repeat that lookup.
+A mismatched digest
 or a changed input detected during acquisition or analysis requires a fresh
 review. Library callers delaying publication should call `verify_current`
 again. These checks detect observed changes without locking the checkout.

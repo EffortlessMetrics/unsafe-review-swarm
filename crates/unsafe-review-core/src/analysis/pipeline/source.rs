@@ -20,6 +20,7 @@ pub(super) struct Inputs<'a> {
     pub files: Vec<PathBuf>,
     pub package: String,
     pub policy: PolicyState,
+    pub local_source: Option<crate::LocalAnalysis>,
     pub receipts: receipts::ReceiptIndex,
     pub facts: receipts::CurrentTreeFacts,
     pub reach: ReachSources<'a>,
@@ -43,6 +44,7 @@ impl ScanSource<'_> {
         match self {
             Self::Snapshot(snapshot) => {
                 let set = snapshot.change_set();
+                let (policy, selected) = PolicyState::from_snapshot(snapshot)?;
                 // Existing receipts bind to a checkout, not an index or
                 // selected blob set. Never borrow them for a local snapshot.
                 Ok(Inputs {
@@ -56,7 +58,11 @@ impl ScanSource<'_> {
                         root,
                         snapshot.current_text(Path::new("Cargo.toml")),
                     ),
-                    policy: PolicyState::from_snapshot(snapshot)?,
+                    policy,
+                    local_source: Some(crate::LocalAnalysis {
+                        policy: selected,
+                        context_command_prefix: crate::handoff::context_prefix(set),
+                    }),
                     receipts: receipts::ReceiptIndex::default(),
                     facts: receipts::CurrentTreeFacts {
                         scope: set.scope.as_str().to_string(),
@@ -87,6 +93,7 @@ impl ScanSource<'_> {
                     files,
                     package: package_name(root),
                     policy,
+                    local_source: None,
                     receipts,
                     facts,
                     reach: ReachSources::new(root),

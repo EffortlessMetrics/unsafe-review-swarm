@@ -134,6 +134,7 @@ fn run(
         files: all_rust_files,
         package,
         policy: policy_state,
+        local_source,
         receipts: receipt_index,
         facts: tree_facts,
         reach: reach_sources,
@@ -333,7 +334,7 @@ fn run(
         unresolved_diff_files: unresolved_diff_files_set,
         rejected_diff_files: rejected_diff_files_set,
         coverage_snapshot: policy_state.coverage_snapshot,
-        selected_policy: policy_state.selected,
+        local_source,
     };
     // Emit a final status event.  A capped scan emits a partial status that
     // carries stop_reason=max_cards and cap=N so consumers and the gate
@@ -574,7 +575,8 @@ fn partial_analyze_output(
         unresolved_diff_files: unresolved_diff_files.clone(),
         rejected_diff_files: rejected_diff_files.clone(),
         coverage_snapshot: policy_state.coverage_snapshot.clone(),
-        selected_policy: policy_state.selected.clone(),
+        // Partial events are emitted only for checkout scans.
+        local_source: None,
     }
 }
 

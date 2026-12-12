@@ -9,6 +9,7 @@ pub mod api;
 mod candidate;
 mod domain;
 pub mod freshness;
+pub mod handoff;
 mod input;
 mod output;
 mod policy;
@@ -30,16 +31,16 @@ pub use output::lsp::{
     EditorPosition, EditorProjection, EditorRange, EditorReachEvidence, EditorSafetyCondition,
     EditorSimpleEvidence, EditorWitnessRoute, actions_for_card,
 };
-pub use policy::{SelectedPolicy, baseline_ledger_path};
+pub use policy::baseline_ledger_path;
 
 pub use api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, BaselineHealthCounts, BaselineHealthEntry,
     BaselineHealthReport, BaselineInitResult, BaselineRefreshPlan, ConfigurationArgs, DiffSource,
-    DiscoveryOptions, FILE_TIMINGS_CAP, HealthBucket, MovementReport, MovementSummary,
-    OutcomeReport, PerFileScanStats, PolicyMode, PolicyReport, Provenance, ReceiptAuditReport,
-    RefreshAction, RefreshPlanEntry, RefreshPlanSummary, RepoScanEvent, RepoScanPhase,
-    RepoScanStatus, RepoStopReason, ReviewCardConfirmationProjection, ScanCost, Scope,
-    SubjectMovement, SubjectMovementEntry, analyze, analyze_with_discovery,
+    DiscoveryOptions, FILE_TIMINGS_CAP, HealthBucket, LocalAnalysis, MovementReport,
+    MovementSummary, OutcomeReport, PerFileScanStats, PolicyMode, PolicyReport, Provenance,
+    ReceiptAuditReport, RefreshAction, RefreshPlanEntry, RefreshPlanSummary, RepoScanEvent,
+    RepoScanPhase, RepoScanStatus, RepoStopReason, ReviewCardConfirmationProjection, ScanCost,
+    Scope, SubjectMovement, SubjectMovementEntry, analyze, analyze_with_discovery,
     analyze_with_discovery_and_progress, analyze_with_discovery_and_repo_events,
     audit_witness_receipts, baseline_add, baseline_init, baseline_init_preview,
     baseline_refresh_preview, baseline_status, bless_fixture_card_goldens,

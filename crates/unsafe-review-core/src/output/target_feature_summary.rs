@@ -467,7 +467,7 @@ mod tests {
             unresolved_diff_files: StdBTreeSet::new(),
             rejected_diff_files: StdBTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
-            selected_policy: None,
+            local_source: None,
         }
     }
 
