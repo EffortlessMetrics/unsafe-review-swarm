@@ -17,6 +17,8 @@ mod endpoints;
 mod local_snapshot;
 #[path = "changeset_scopes/selection.rs"]
 mod selection;
+#[path = "changeset_scopes/shared_declarations.rs"]
+mod shared_declarations;
 use unsafe_review_core::{
     ChangeScopeKind, ChangedFile, DiscoverOptions, FileChangeKind, FileProvenance, OmissionReason,
     OmittedFile, RepoFacts, ScopeCompleteness, changeset_from_external_diff,

@@ -74,11 +74,16 @@ The analysis uses selected Rust sources and tests, the root manifest and
 tracked review policy. Local snapshots exclude imported checkout receipts.
 Policy reports derived from these outputs use the captured ledgers, including
 their absence. A complete repository scan can resolve entries for a
-deleted file even when other Rust files survive. All diffs, an
-interrupted or capped scan, an explicit file limit or selection filter,
-a parse error or a missing diff input leave unseen entries inherited.
-External `check --diff` also inherits unseen entries, including those
-in a different part of a file named in the diff.
+deleted file even when other Rust files survive. Interrupted, capped,
+explicitly filtered or parse-limited scans inherit unseen entries, as
+does a diff with missing inputs.
+
+An external `check --diff` preserves its normal selection. When a ledger
+card for an unambiguous selected path is absent from those hunks, the
+scanner verifies its identity against the full text it already read for
+that file. This comparison emits no additional cards. A surviving site
+elsewhere in the file remains inherited. Local snapshots use selected
+owners only and always inherit unseen entries.
 The JSON `changeset` names the Git identities, source digest, selected and
 omitted files, renames, and scope limitations. In a `work` report the outer
 `scope` describes the detector mode (`diff`). Use `changeset.scope` for the

@@ -118,3 +118,34 @@ fn external_diff_cannot_resolve_unseen_sites_in_the_same_file() -> Result<(), St
     check(&scoped, 0, 2)?;
     fs::remove_dir_all(&input.root).map_err(|err| err.to_string())
 }
+
+#[test]
+fn external_diff_cannot_resolve_the_same_path_suffix_in_another_module() -> Result<(), String> {
+    for name in ["other/src/alive.rs", "src_alive.rs"] {
+        let input = fixture(&[name])?;
+        let path = input.root.join("other.diff");
+        fs::write(&path, "--- a/src/alive.rs\n+++ b/src/alive.rs\n@@ -1 +1 @@\n-pub fn old() {}\n+pub fn alive() {}\n")
+            .map_err(|err| err.to_string())?;
+        let scoped = analyze(AnalyzeInput {
+            scope: Scope::Diff,
+            mode: AnalysisMode::Draft,
+            diff: DiffSource::File(path),
+            ..input.clone()
+        })?;
+        assert!(scoped.cards.is_empty());
+        check(&scoped, 0, 2)?;
+        fs::remove_dir_all(&input.root).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_ledger_rows_do_not_duplicate_resolutions() -> Result<(), String> {
+    let input = fixture(&["src/removed.rs"])?;
+    let path = crate::baseline_ledger_path(&input.root);
+    let entries = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    fs::write(&path, entries.repeat(2)).map_err(|err| err.to_string())?;
+    fs::remove_file(input.root.join("src/removed.rs")).map_err(|err| err.to_string())?;
+    check(&analyze(input.clone())?, 2, 0)?;
+    fs::remove_dir_all(&input.root).map_err(|err| err.to_string())
+}

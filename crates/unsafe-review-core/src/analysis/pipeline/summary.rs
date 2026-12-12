@@ -3,7 +3,6 @@ use crate::domain::coverage::CoverageBlock;
 use crate::domain::{ReviewCard, ReviewClass, SourceRole};
 use crate::policy::{PolicyState, SnapshotCoverage};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 /// Summarize card counts and compute SPEC-0030 movement fields.
 ///
@@ -24,7 +23,7 @@ use std::path::{Path, PathBuf};
 ///   is not already counted worsened.  An improved card is still advisory, still open, and
 ///   still present — it is NOT resolved, NOT safe, NOT UB-free, and NOT Miri-clean.
 /// - `resolved_gaps`: unmatched ledger entries whose absence was established
-///   by a complete repository scan. A diff can omit sites within a selected file.
+///   by the complete repository scan or a whole-file ledger comparison.
 /// - `inherited_gaps`: cards classified `BaselineKnown` (matched baseline, still open),
 ///   plus out-of-scope baseline IDs on a diff-scoped run.
 #[allow(
@@ -41,7 +40,7 @@ pub(super) fn summarize(
     scope: &Scope,
     baseline_ids: &BTreeSet<String>,
     policy_state: &PolicyState,
-    complete_repo: Option<(&Path, &[PathBuf])>,
+    coverage: Option<super::absence::Coverage<'_>>,
     scan_capped: bool,
     card_cap: Option<usize>,
 ) -> Summary {
@@ -111,10 +110,10 @@ pub(super) fn summarize(
     let unmatched = baseline_ids
         .iter()
         .filter(|id| !current_ids.contains(id.as_str()));
-    if let Some((root, files)) = complete_repo {
+    if let Some(coverage) = coverage {
         let missing = unmatched.cloned().collect::<BTreeSet<_>>();
         let count = missing.len();
-        summary.resolved_baseline_ids = super::absence::resolved_ids(root, files, missing);
+        summary.resolved_baseline_ids = coverage.resolved(missing);
         summary.resolved_gaps = summary.resolved_baseline_ids.len();
         summary.inherited_gaps += count - summary.resolved_gaps;
     } else {

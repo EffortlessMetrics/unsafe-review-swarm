@@ -1,4 +1,4 @@
-//! Establish which ledger entries a complete repository scan may resolve.
+//! Establish which ledger entries the current selection can resolve.
 //! A missing finding alone does not distinguish a deletion from an ignored
 //! source. Check names only, following possible path prefixes from the card
 //! identity. Never read excluded source or recurse into a nested checkout.
@@ -6,10 +6,33 @@ use crate::util::slug;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+mod external;
+pub(super) use external::ExternalLedger;
+
+/// Local snapshots and incomplete runs provide no disappearance proof.
+/// A complete repository has an inventory. An external diff has only
+/// the specific IDs verified against the full text of its selected files.
+pub(super) enum Coverage<'a> {
+    Repo(&'a Path, &'a [PathBuf]),
+    External(BTreeSet<String>),
+}
+
+impl Coverage<'_> {
+    pub(super) fn resolved(self, mut missing: BTreeSet<String>) -> BTreeSet<String> {
+        match self {
+            Self::Repo(root, files) => resolved_ids(root, files, missing),
+            Self::External(verified) => {
+                missing.retain(|id| verified.contains(id));
+                missing
+            }
+        }
+    }
+}
+
 const MAX_ENTRIES: usize = 100_000;
 const MAX_COMPARISONS: usize = 4_000_000;
 
-pub(super) fn resolved_ids(
+fn resolved_ids(
     root: &Path,
     scanned: &[PathBuf],
     mut unmatched: BTreeSet<String>,

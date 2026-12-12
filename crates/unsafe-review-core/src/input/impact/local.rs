@@ -42,48 +42,23 @@ fn spans(owners: &[OwnerRange]) -> Vec<(usize, usize, usize)> {
     fragments(owners, |owner| (owner.start_line, owner.end_line))
 }
 
-// Link removed lines to their original owner and carry the selection over
-// one of its surviving lines. The next line can belong to a nested item or
-// a neighbor. A completely deleted owner has no surviving representative.
-fn removal_anchors(previous: &str, changes: &imara_diff::Diff) -> BTreeSet<usize> {
-    let owners = owner_ranges(previous);
-    let mut lost = vec![false; owners.len()];
-    let mut survivor = vec![None; owners.len()];
-    let mut new_line = 1;
-    let mut mapping = Vec::with_capacity(previous.lines().count());
-    for hunk in changes.hunks() {
-        let common = hunk.before.start as usize - mapping.len();
-        mapping.extend(new_line..new_line + common);
-        // A one-for-one replacement is attributed more precisely below
-        // by its changed bytes. Do not also select a different function
-        // whose declaration happens to start on that line.
-        if hunk.before.len() == hunk.after.len() {
-            mapping.extend((hunk.after.start as usize + 1)..=(hunk.after.end as usize));
-        } else {
-            mapping.resize(hunk.before.end as usize, 0);
-        }
-        new_line = hunk.after.end as usize + 1;
-    }
-    for (start, end, id) in spans(&owners) {
-        for line in start..=end {
-            // The remaining suffix after the last hunk is unchanged.
-            match mapping.get(line - 1) {
-                Some(0) => lost[id] = true,
-                Some(&next) => {
-                    survivor[id].get_or_insert(next);
-                }
-                None => {
-                    survivor[id].get_or_insert(new_line + line - 1 - mapping.len());
-                    break;
-                }
-            }
+// Find each changed byte in its innermost syntax range. A nested
+// edit must not make the containing function look newly introduced.
+fn changed_lines(
+    owners: &[OwnerRange],
+    starts: &[usize],
+    edits: &[(usize, usize)],
+) -> Vec<Option<usize>> {
+    let mut result = vec![None; owners.len()];
+    for (start, end, id) in fragments(owners, |owner| (owner.syntax_start, owner.syntax_end - 1)) {
+        let visible = edits.partition_point(|&(first, _)| first <= end);
+        if let Some(&(_, last)) = edits[..visible].last()
+            && last >= start
+        {
+            result[id] = Some(offset_to_line(end.min(last), starts));
         }
     }
-    survivor
-        .into_iter()
-        .zip(lost)
-        .filter_map(|(line, changed)| line.filter(|_| changed))
-        .collect()
+    result
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,41 +99,46 @@ impl LocalOwners {
 }
 
 mod edits;
-use edits::byte_edits;
+use edits::Edits;
 
 pub(crate) fn changed_owner_ranges(
     text: &str,
     previous: &str,
     changes: &imara_diff::Diff,
 ) -> LocalOwners {
-    let removed = if changes.count_removals() == 0 {
-        BTreeSet::new()
-    } else {
-        removal_anchors(previous, changes)
-    };
-    let owners = owner_ranges(text);
-    let ranges = spans(&owners);
-    let mut impacts = vec![Impact::default(); owners.len()];
-    for &(start, end, id) in &ranges {
-        impacts[id].removed |= removed.range(start..=end).next().is_some();
-    }
     let starts = line_starts(text);
-    let edits = byte_edits(previous, text, &starts, changes);
-    for (start, end, id) in fragments(&owners, |owner| {
-        let first = if offset_to_line(owner.syntax_start, &starts) > owner.start_line {
-            starts[owner.start_line - 1]
-        } else {
-            owner.syntax_start
-        };
-        (first, owner.syntax_end - 1)
-    }) {
-        let visible = edits.partition_point(|&(first, _)| first <= end);
-        if let Some(&(_, last)) = edits[..visible].last()
-            && last >= start
-        {
-            impacts[id].last_added = Some(offset_to_line(end.min(last), &starts));
+    let old_starts = line_starts(previous);
+    let edits = Edits::new(previous, &old_starts, text, &starts, changes);
+    let mut removed = BTreeMap::<String, BTreeSet<usize>>::new();
+    if !edits.before.is_empty() {
+        let owners = owner_ranges(previous);
+        let lost = changed_lines(&owners, &old_starts, &edits.before);
+        for (owner, line) in owners.into_iter().zip(lost) {
+            // The next line can belong to a different item. Carry removal
+            // evidence across a surviving line of the same named owner.
+            if line.is_some()
+                && let Some(anchor) = edits.survivor(owner.start_line, owner.end_line)
+            {
+                removed.entry(owner.name).or_default().insert(anchor);
+            }
         }
     }
+    let owners = owner_ranges(text);
+    let ranges = spans(&owners);
+    let added = changed_lines(&owners, &starts, &edits.after);
+    let impacts: Vec<_> = owners
+        .iter()
+        .zip(added)
+        .map(|(owner, last_added)| Impact {
+            last_added,
+            removed: removed.get(&owner.name).is_some_and(|anchors| {
+                anchors
+                    .range(owner.start_line..=owner.end_line)
+                    .next()
+                    .is_some()
+            }),
+        })
+        .collect();
     LocalOwners {
         fragments: ranges
             .into_iter()

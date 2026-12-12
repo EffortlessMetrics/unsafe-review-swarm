@@ -216,6 +216,15 @@ fn run(
         false,
         None,
     ))?;
+    let mut external = absence::ExternalLedger::new(
+        &package,
+        policy_state.baseline_ids(),
+        if !snapshot && !repo_mode && diff_supplied && !candidate_files.is_empty() {
+            &all_rust_files
+        } else {
+            &[]
+        },
+    );
     for rel in &candidate_files {
         observer.status(repo_status(
             RepoScanPhase::Scanning,
@@ -227,7 +236,7 @@ fn run(
             false,
             None,
         ))?;
-        let file_result = source.scan(&input.root, rel, &diff_index, repo_mode)?;
+        let file_result = source.scan(&input.root, rel, &diff_index, repo_mode, &mut external)?;
         parse_limited |= file_result.parse_limited;
         if collect_timings {
             file_timings.push(PerFileScanStats {
@@ -308,8 +317,7 @@ fn run(
     };
     // Only a complete selection can establish the absence of a card.
     // In particular, selected owners never cover every site in their file.
-    let can_establish_absence = matches!(input.scope, Scope::Repo)
-        && !snapshot
+    let can_establish_absence = !snapshot
         && !scan_capped
         && !parse_limited
         && unresolved_diff_files_set.is_empty()
@@ -327,7 +335,10 @@ fn run(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        can_establish_absence.then_some((input.root.as_path(), candidate_files.as_slice())),
+        can_establish_absence.then_some(match input.scope {
+            Scope::Repo => absence::Coverage::Repo(&input.root, &candidate_files),
+            Scope::Diff => absence::Coverage::External(external.verified),
+        }),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.

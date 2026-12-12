@@ -7,7 +7,7 @@ claim_boundary = "Static advisory review of bounded local text. No execution, re
 linked_specs = ["UNSAFE-REVIEW-SPEC-0003", "UNSAFE-REVIEW-SPEC-0006", "UNSAFE-REVIEW-SPEC-0030"]
 
 [scope]
-included = ["Basis adc34e4be332fbacaff4ac14fd8250464a3e8f52", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Distinguish deletions from ignored files and inherit unseen entries in all diff views, including check --diff", "work, scope, agent tasks and exact local handoff queries"]
+included = ["Basis adc34e4be332fbacaff4ac14fd8250464a3e8f52", "Immutable source acquisition and verification for index, tracked worktree, combined worktree and commit pairs", "Canonical scanning, policy and related tests", "Distinguish deletions from ignored files, inherit unseen entries on local views, and verify missing IDs against selected external diff files", "work, scope, agent tasks and exact local handoff queries"]
 excluded = ["Persistent cache", "Editor overlays or patch application", "Changing the check --diff input format or scanner selection", "Cross-scope receipt import or history"]
 
 [[invariant]]
@@ -26,7 +26,7 @@ proof = ["cargo test --locked -p unsafe-review-core --test changeset_scopes", "c
 [[acceptance]]
 id = "AC-2"
 text = "Use real Git and CLI processes to cross-check cards and task identities, omissions, foreign roots, selected handoffs, pinned policy reports, closed output pipes and no writes."
-proof = ["cargo test --locked -p unsafe-review-cli --test e2e local_snapshot", "cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr"]
+proof = ["cargo test --locked -p unsafe-review-cli --test e2e local_snapshot", "cargo test --locked -p unsafe-review --test e2e resolved_corpus_case", "cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr"]
 
 [[integration]]
 surface = "Core analysis and local CLI projections"

@@ -48,8 +48,9 @@ pre-publish #2250); not in the published 0.5.0 crates.
   set the new `local_source` field to `None`. Working comparisons disable
   configured Git clean and process drivers and skip submodule contents.
   Complete repository scans distinguish deleted files from ignored files.
-  Diffs, restricted selections and scans with parse errors inherit unseen
-  baseline entries. Rust callers building a `Summary` literal should set
+  Local selections and incomplete scans inherit unseen baseline entries.
+  External diff review checks missing IDs against the selected file's
+  full text. Rust callers building a `Summary` literal should set
   `resolved_baseline_ids` or use `..Summary::default()`.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 

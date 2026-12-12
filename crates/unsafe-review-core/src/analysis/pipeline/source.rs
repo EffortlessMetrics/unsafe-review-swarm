@@ -108,8 +108,10 @@ impl ScanSource<'_> {
         path: &PathBuf,
         diff: &DiffIndex,
         repo: bool,
+        ledger: &mut super::absence::ExternalLedger<'_>,
     ) -> Result<scanner::FileScanResult, String> {
         match self {
+            Self::Checkout { .. } if !repo => ledger.scan(root, path, diff),
             Self::Checkout { .. } => scanner::scan_file(root, path, Some(diff), repo),
             Self::Snapshot(snapshot) => {
                 let text = snapshot

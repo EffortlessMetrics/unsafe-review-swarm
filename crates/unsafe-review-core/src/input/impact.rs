@@ -220,7 +220,9 @@ fn unsafe_block_lines(text: &str) -> Vec<usize> {
 /// cannot leak into the next owner's range. Used to extend an owner range
 /// upward over its contract docs however the parser places them.
 fn is_attached_line(line: &str) -> bool {
-    is_doc_line(line) || line.trim_start().starts_with("#[")
+    // An attribute followed by a declaration on the same line belongs
+    // to that declaration, never to the next (possibly nested) function.
+    is_doc_line(line) || (line.trim_start().starts_with("#[") && line.trim_end().ends_with(']'))
 }
 
 /// Enclosing `fn` items in one file with 1-based line ranges, via parsed

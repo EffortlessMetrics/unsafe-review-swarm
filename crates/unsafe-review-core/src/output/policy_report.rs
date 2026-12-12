@@ -129,6 +129,8 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
     };
     // Project the scanner's exact decision, including mixed ledgers where
     // one file was deleted and another was excluded from discovery.
+    let mut projected = std::collections::BTreeSet::new();
+    let mut duplicate = false;
     let resolved_baseline = baseline_entries
         .iter()
         .filter(|entry| {
@@ -137,9 +139,18 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
                 .resolved_baseline_ids
                 .contains(&entry.card_id)
         })
+        .filter(|entry| {
+            let first = projected.insert(&entry.card_id);
+            duplicate |= !first;
+            first
+        })
         .cloned()
         .map(PolicyLedgerEntry::from)
         .collect::<Vec<_>>();
+    let mut limitations = policy_report_limitations();
+    if duplicate {
+        limitations.push("The ledger repeats a resolved card ID. Only its first entry is shown. Review duplicate entries before cleanup.".to_string());
+    }
     let expired_suppressions = suppression_entries
         .iter()
         .filter(|entry| is_expired(entry.expires.as_deref(), audit_date))
@@ -213,7 +224,7 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
         policy: "advisory".to_string(),
         audit_date: audit_date.to_string(),
         trust_boundary: TRUST_BOUNDARY.to_string(),
-        limitations: policy_report_limitations(),
+        limitations,
         classification_explanations: PolicyReportClassificationExplanations::default(),
         summary,
         cards,
@@ -479,7 +490,7 @@ impl Default for PolicyReportClassificationExplanations {
             baseline_known: policy_reason(PolicyStatus::BaselineKnown).to_string(),
             suppressed: policy_reason(PolicyStatus::Suppressed).to_string(),
             resolved_baseline:
-                "A complete repository scan established that this baseline entry is absent."
+                "A complete comparison of the relevant source established that this baseline entry is absent."
                     .to_string(),
             expired_suppression:
                 "Suppression ledger entry expiry date is before the report audit date.".to_string(),

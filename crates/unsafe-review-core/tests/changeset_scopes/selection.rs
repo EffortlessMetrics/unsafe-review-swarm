@@ -1,32 +1,9 @@
-//! Working metadata and local owner selection at Git boundary cases.
+//! Working metadata, names, filters and submodule boundaries.
 use super::*;
 use unsafe_review_core::{LocalScope, LocalSourceSnapshot};
 
 const SRC: &str = "src/lib.rs";
 const FIRST: &str = "pub unsafe fn read(ptr: *const u8) -> u8 { unsafe { *ptr } }\n";
-
-#[test]
-fn enclosing_declaration_can_start_on_the_same_line_as_a_nested_item() -> Result<(), String> {
-    let dir = fresh_repo("snapshot-same-start")?;
-    let simple = "pub unsafe fn outer() { fn inner() {}\n}\n";
-    let edit = "pub unsafe fn outer() { fn inner() {}\n    let _ = 1;\n}\n";
-    write(&dir, SRC, simple)?;
-    git(&dir, &["commit", "-qam", "same line"])?;
-    write(&dir, SRC, edit)?;
-    git(&dir, &["add", SRC])?;
-    write(&dir, SRC, simple)?;
-    for (scope, added) in [(LocalScope::Staged, true), (LocalScope::Unstaged, false)] {
-        let selected = LocalSourceSnapshot::acquire(&dir, scope)?;
-        let output = selected.analyze(None)?;
-        let card = output
-            .cards
-            .iter()
-            .find(|card| card.id.0.contains("-outer-"))
-            .ok_or_else(|| format!("missing outer card for {:?}", selected.change_set().scope))?;
-        assert_eq!(card.site.changed, added);
-    }
-    Ok(())
-}
 
 #[cfg(unix)]
 #[test]
@@ -111,24 +88,6 @@ fn restored_checkout_compares_clean_bytes_but_retains_real_text() -> Result<(), 
         assert_eq!(changed.change_set().included_count(), 1);
         assert!(!changed.analyze(None)?.cards.is_empty());
     }
-    Ok(())
-}
-
-#[test]
-fn a_nested_edit_on_a_later_line_does_not_select_the_outer_declaration() -> Result<(), String> {
-    let dir = fresh_repo("snapshot-shared-declaration")?;
-    let before = "pub unsafe fn outer() { fn inner() {\n    let _ = 1;\n}\n}\n";
-    write(&dir, SRC, before)?;
-    git(&dir, &["commit", "-qam", "nested"])?;
-    write(&dir, SRC, &before.replace("= 1", "= 2"))?;
-    let selected = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
-    let output = selected.analyze(None)?;
-    assert!(
-        output
-            .cards
-            .iter()
-            .all(|card| !card.id.0.contains("-outer-"))
-    );
     Ok(())
 }
 
@@ -263,35 +222,6 @@ fn stat_only_or_untracked_non_rust_assets_need_no_display_name() -> Result<(), S
     Ok(())
 }
 
-#[test]
-fn direct_unsafe_declaration_edits_take_precedence_over_line_sharing() -> Result<(), String> {
-    for before in [
-        "pub fn outer() { fn inner() {}\n let _ = 1;\n}\n",
-        "pub fn outer() { fn inner() {} }\n",
-        "pub fn outer() {} pub fn inner() {}\n",
-        "pub fn outer() {\n    fn inner() {}\n}\n",
-    ] {
-        let dir = fresh_repo("direct-declaration")?;
-        write(&dir, SRC, before)?;
-        git(&dir, &["commit", "-qam", "safe"])?;
-        write(
-            &dir,
-            SRC,
-            &before.replace("pub fn outer", "pub unsafe fn outer"),
-        )?;
-        git(&dir, &["add", SRC])?;
-        let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?.analyze(None)?;
-        assert!(
-            output
-                .cards
-                .iter()
-                .any(|card| card.id.0.contains("-outer-") && card.site.changed),
-            "{before}"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
 fn nested_drivers_stay_idle_and_changed_gitlinks_remain_visible() -> Result<(), String> {
@@ -365,61 +295,5 @@ fn nested_drivers_stay_idle_and_changed_gitlinks_remain_visible() -> Result<(), 
             assert!(!marker.exists());
         }
     }
-    Ok(())
-}
-
-#[test]
-fn edits_inside_a_shared_line_select_only_the_modified_function() -> Result<(), String> {
-    let dir = fresh_repo("shared-function-line")?;
-    for before in [
-        "pub unsafe fn outer() { fn inner() {\n    let _ = 1;\n}\n}\n",
-        "pub unsafe fn outer() { fn inner() {} }\n",
-        "pub unsafe fn outer() {} fn inner() {}\n",
-        "pub unsafe fn outer() { fn inner() {}\n let _ = 1;\n}\n",
-    ] {
-        write(&dir, SRC, before)?;
-        git(&dir, &["commit", "-qam", "shared"])?;
-        for edit in ["fn other", "unsafe fn inner", "fn changed"] {
-            write(&dir, SRC, &before.replace("fn inner", edit))?;
-            let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?.analyze(None)?;
-            let owners: Vec<_> = output
-                .cards
-                .iter()
-                .filter_map(|card| card.site.owner.as_deref())
-                .collect();
-            assert!(
-                !owners.contains(&"outer"),
-                "unexpected outer on {before} => {edit}: {owners:?}"
-            );
-            if edit.starts_with("unsafe") {
-                assert!(
-                    owners.contains(&"inner"),
-                    "missing nested declaration on {before}"
-                );
-                assert!(output.cards.iter().any(|c| c.site.changed));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn distinct_unsafe_declarations_on_the_same_line_survive_deduplication() -> Result<(), String> {
-    let dir = fresh_repo("same-line-declarations")?;
-    write(
-        &dir,
-        SRC,
-        "pub unsafe fn outer() { unsafe fn inner() {} }\n",
-    )?;
-    git(&dir, &["add", SRC])?;
-    let output = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?.analyze(None)?;
-    let mut names: Vec<_> = output
-        .cards
-        .iter()
-        .filter_map(|c| c.site.owner.as_deref())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(names, ["inner", "outer"]);
-    assert!(output.cards.iter().all(|c| c.site.changed));
     Ok(())
 }
