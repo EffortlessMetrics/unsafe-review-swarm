@@ -110,10 +110,12 @@ pub(crate) fn changed_owner_ranges(
     let old_starts = line_starts(previous);
     let edits = Edits::new(previous, &old_starts, text, &starts, changes);
     let mut removed = BTreeMap::<String, BTreeSet<usize>>::new();
+    let mut shortened = BTreeSet::new();
     if !edits.before.is_empty() {
         let owners = owner_ranges(previous);
         let lost = changed_lines(&owners, &old_starts, &edits.before);
         for (owner, line) in owners.into_iter().zip(lost) {
+            shortened.extend(edits.shortened_signature(owner.syntax_start, owner.signature_end));
             // The next line can belong to a different item. Carry removal
             // evidence across a surviving line of the same named owner.
             if line.is_some()
@@ -130,7 +132,14 @@ pub(crate) fn changed_owner_ranges(
         .iter()
         .zip(added)
         .map(|(owner, last_added)| Impact {
-            last_added,
+            // A shortened function name cannot be matched by its old name.
+            // Use its surviving signature's byte range on this side instead.
+            last_added: last_added.max(
+                shortened
+                    .range(owner.syntax_start..=owner.signature_end)
+                    .next_back()
+                    .map(|&offset| offset_to_line(offset, &starts)),
+            ),
             removed: removed.get(&owner.name).is_some_and(|anchors| {
                 anchors
                     .range(owner.start_line..=owner.end_line)

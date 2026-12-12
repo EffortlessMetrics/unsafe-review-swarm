@@ -181,6 +181,8 @@ struct OwnerRange {
     /// Exact syntax byte range, used to distinguish functions sharing a line.
     syntax_start: usize,
     syntax_end: usize,
+    /// Exclusive end of the signature, before the opening body brace.
+    signature_end: usize,
     /// First line including attached doc and attribute lines.
     start_line: usize,
     /// First line of the function body block. Lines above it are the doc
@@ -256,19 +258,15 @@ fn owner_ranges(text: &str) -> Vec<OwnerRange> {
         // The body block start splits the doc prefix from the body. Without
         // a body (declarations), every line counts as prefix.
         let end_line = offset_to_line(text_size_to_usize(range.end()), &starts);
-        let body_line = func
+        let body_start = func
             .body()
-            .map(|body| {
-                offset_to_line(
-                    text_size_to_usize(body.syntax().text_range().start()),
-                    &starts,
-                )
-            })
-            .unwrap_or(end_line + 1);
+            .map(|body| text_size_to_usize(body.syntax().text_range().start()));
+        let body_line = body_start.map_or(end_line + 1, |pos| offset_to_line(pos, &starts));
         owners.push(OwnerRange {
             name: name.text().to_string(),
             syntax_start: text_size_to_usize(range.start()),
             syntax_end: text_size_to_usize(range.end()),
+            signature_end: body_start.unwrap_or_else(|| text_size_to_usize(range.end())),
             start_line,
             body_line,
             end_line,

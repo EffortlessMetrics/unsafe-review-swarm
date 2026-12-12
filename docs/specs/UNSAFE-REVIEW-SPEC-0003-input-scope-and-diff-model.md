@@ -64,7 +64,8 @@ function into review while the surviving operation remains unchanged.
 An edit confined to a nested function belongs to that inner function.
 When declarations share a line, the lookup uses their syntax byte
 ranges. A replacement excludes the common prefix and suffix. Changing
-the declaration itself on that line still counts as an added line.
+the declaration itself on that line still counts as an added line,
+including when a function name or parameter list is shortened.
 Changes spanning multiple declarations can select each of them.
 A removed guard belongs to its original function even if a nested item
 immediately follows it.

@@ -8,6 +8,9 @@ pub(super) struct Edits {
     // Hunks arrive in order. Store inclusive byte spans in that same order.
     pub before: Vec<(usize, usize)>,
     pub after: Vec<(usize, usize)>,
+    // A replaced line can lose bytes without gaining any. Keep the old
+    // half-open span and the corresponding edit point on the current line.
+    shortened: Vec<(usize, usize, usize)>,
     // (old first line, old last line, new first line), all one-based.
     surviving: Vec<(usize, usize, usize)>,
 }
@@ -71,7 +74,25 @@ impl Edits {
         }
         if left + right < b.len() {
             self.after.push((new + left, new + b.len() - right - 1));
+        } else if !b.is_empty() && a.len() > b.len() {
+            self.shortened
+                .push((old + left, old + a.len() - right, new + left));
         }
+    }
+
+    /// Only a deletion wholly within an old signature can directly edit
+    /// the new one. Guard removal before a nested item must stay with its
+    /// original owner even if the deletion ends at the nested declaration.
+    pub fn shortened_signature(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let first = self.shortened.partition_point(|&(left, _, _)| left < start);
+        self.shortened[first..]
+            .iter()
+            .take_while(move |&&(left, _, _)| left < end)
+            .filter_map(move |&(_, right, point)| (right <= end).then_some(point))
     }
 
     pub fn survivor(&self, start: usize, end: usize) -> Option<usize> {
