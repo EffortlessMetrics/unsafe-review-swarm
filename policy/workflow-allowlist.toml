@@ -36,9 +36,9 @@ path = ".github/workflows/policy-contracts.yml"
 permissions = "contents: read"
 actions = [
   "actions/checkout@v7",
-  "jdx/jactionlint@9e87e8f34edfc00b849a27807e26eff9d00b936d",
+  "jdx/jactionlint@72c00452809bcca05b8bc12acdcf15dd7a9c1c5e",
 ]
-reason = "Path-scoped source-of-truth scaffold workflow. It first runs pinned jactionlint 2.5.0 correctness checks offline with external ShellCheck/Pyflakes explicitly outside this initial semantic gate, then validates document, goal, package-boundary, and CI-lane ledgers when policy/spec/status/workflow/linter-config/xtask rails change. No new workflow, event type, required status, write permission, publication, witness execution, source edits, or blocking unsafe-review finding policy is introduced."
+reason = "Path-scoped source-of-truth scaffold workflow. It first runs pinned jactionlint 2.6.0 correctness checks offline with external ShellCheck/Pyflakes explicitly outside this initial semantic gate, then validates document, goal, package-boundary, and CI-lane ledgers when policy/spec/status/workflow/linter-config/xtask rails change. No new workflow, event type, required status, write permission, publication, witness execution, source edits, or blocking unsafe-review finding policy is introduced."
 created = "2026-05-20"
 review_after = "2026-07-01"
 
@@ -89,9 +89,9 @@ path = ".github/workflows/droid-pr-review.yml"
 permissions = "contents: read, id-token: write, pull-requests: write"
 actions = [
   "actions/checkout@v7",
-  "Factory-AI/droid-action@b46affde010c543aefc51b5d82618b8e825845ca",
+  "Factory-AI/droid-action@4d0c665021207c319f1a41027b7f01f1812142cd",
 ]
-reason = "Owner-requested advisory Droid PR review bot. It configures Factory BYOK with MiniMax M3 via the Anthropic-compatible MiniMax endpoint, uses Droid's shallow review preset with low reasoning effort, disables Droid security review blocking, passes the scoped workflow GitHub token to Droid, grants id-token: write for the pinned Factory Droid validator OIDC path, runs only on non-draft pull requests, bounds the Droid action step with a timeout and continue-on-error so review-bot failures stay advisory, cancels superseded PR review runs per PR, clears ambient Anthropic globals, posts advisory review/security comments through Factory, and does not run unsafe-review witnesses, edit source, publish artifacts, or make unsafe-correctness claims."
+reason = "Owner-requested advisory Droid PR review bot. It configures Factory BYOK with MiniMax M3 via the Anthropic-compatible MiniMax endpoint, uses Droid's shallow review preset with low reasoning effort, disables automatic fixes, thread resolution, check creation, reactions, incremental review, debug uploads and security review blocking, passes the scoped workflow GitHub token to Droid, grants id-token: write for the pinned Factory Droid validator OIDC path, runs only on non-draft pull requests, bounds the Droid action step with a timeout and continue-on-error so review-bot failures stay advisory, cancels superseded PR review runs per PR, clears ambient Anthropic globals, posts advisory review/security comments through Factory, and does not run unsafe-review witnesses, edit source, publish artifacts, or make unsafe-correctness claims."
 created = "2026-06-01"
 review_after = "2026-10-07"
 

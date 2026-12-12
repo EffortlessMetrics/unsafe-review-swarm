@@ -436,9 +436,10 @@ check-ci-lanes
 check-policy
 ```
 
-The workflow linter is jactionlint 2.5.0, pinned through action commit
-`9e87e8f34edfc00b849a27807e26eff9d00b936d`. It runs immediately after checkout,
-before Cargo installation, in the existing job. The correctness profile and
+The workflow linter is jactionlint 2.6.0, pinned through action commit
+`72c00452809bcca05b8bc12acdcf15dd7a9c1c5e`. It runs immediately after checkout,
+before Cargo installation, in the existing job. An explicit empty token keeps
+the public binary download anonymous. The correctness profile and
 offline mode are explicit; external ShellCheck and Pyflakes are outside this
 initial semantic gate rather than depending on which executables happen to be
 on the runner. Existing checker lanes are not removed or weakened.
