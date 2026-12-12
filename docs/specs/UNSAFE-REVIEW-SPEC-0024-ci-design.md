@@ -317,7 +317,12 @@ and recreated as a private unpredictable directory under the per-job
 `RUNNER_TEMP`: cleanup is followed immediately by `mkdir -m 700` for the
 private parent and then `mktemp -d` for unpredictable staging. The upload action receives only the exact `summary.md` and
 `metadata.json`, and optional `test-diagnostics.json` regular-file paths, never
-a workspace or staging directory. `test-diagnostics.json` is capped at 16 KiB
+a workspace or staging directory. The verdict must be one canonical decimal
+shell exit status (0–255) followed by a newline. Malformed verdicts fail the
+job without exposing their contents. The schema 1.0 metadata encoder preserves
+the selected command's quotes and the literal staging path as JSON strings,
+with a numeric exit code. Encoding or staging failure withholds both upload
+paths and leaves the failed verdict in force. `test-diagnostics.json` is capped at 16 KiB
 and contains no raw output, panic text, backtrace, source snippet, environment
 value, secret, or arbitrary path. It is a diagnostic projection only and can
 never alter the run/attempt-keyed `core_exit` verdict. The workflow invokes
@@ -331,7 +336,7 @@ also created atomically inside that private staging directory and verified as a
 regular non-symlink before any read; the workflow never uses the predictable
 workspace `target/ci-core/redacted-excerpt.txt` path, and a failed write or move
 suppresses evidence outputs rather than falling through to a stale read. The retained status summary
-accepts only the fixed step ids `fmt`, `clippy`, `test`, and `check-pr`, decimal
+accepts only the fixed step ids `fmt`, `clippy`, `test`, `doc` and `check-pr`, decimal
 timing/exit fields, and the literal `skipped`; it is capped at 80 lines and 16
 KiB. Arbitrary stdout/stderr, bare tokens, PEM blocks, and other `core.log`
 content have no projection into the artifact.

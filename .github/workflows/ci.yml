@@ -661,7 +661,14 @@ jobs:
             fi
             sleep 5
           done
-          core_exit="$(cat "$core_exit_path")"
+          # The producer writes one decimal shell status and a newline.
+          # Never echo a malformed verdict into the log or failure envelope.
+          core_exit="$(head -c 5 "$core_exit_path")"
+          if [[ ! "$core_exit" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( core_exit > 255 )) \
+            || ! printf '%s\n' "$core_exit" | cmp -s - "$core_exit_path"; then
+            echo "invalid core gate verdict" >&2
+            exit 1
+          fi
           echo "core_exit=${core_exit}"
           if [ "${core_exit}" != "0" ]; then
             # PR-controlled commands have finished. Discard any predictable
@@ -760,13 +767,28 @@ jobs:
             } > "$failure_summary_source"
             # Cap the final uploaded summary itself, including headings and
             # metadata, rather than bounding only its embedded status table.
-            head -n 80 "$failure_summary_source" | head -c 16384 > "$failure_summary_tmp"
-            printf '{"schema_version":"1.0","commit":"%s","command":"%s","exit_code":%s,"failed_step":"%s","result_path":"%s","summary_path":"%s"}\n' \
-              "${GITHUB_SHA}" "${core_command}" "${core_exit}" "${failed_step}" "${core_exit_path}" "$failure_summary_path" > "$failure_metadata_tmp"
-            rm -f "$failure_summary_source"
-            mv "$failure_summary_tmp" "$failure_summary_path"
-            mv "$failure_metadata_tmp" "$failure_metadata_path"
-            if [ -f "$failure_summary_path" ] && [ ! -L "$failure_summary_path" ] \
+            # The command includes literal quotes and the runner supplies
+            # the staging path. Encode both as data before publishing either file.
+            encode_metadata() {
+              python3 -I - "$GITHUB_SHA" "$core_command" "$core_exit" "$failed_step" \
+                "$core_exit_path" "$failure_summary_path" <<'PY'
+          import json
+          import sys
+
+          commit, command, code, step, result, summary = sys.argv[1:]
+          print(json.dumps({
+              "schema_version": "1.0", "commit": commit, "command": command,
+              "exit_code": int(code), "failed_step": step,
+              "result_path": result, "summary_path": summary,
+          }, separators=(",", ":")))
+          PY
+            }
+            if head -n 80 "$failure_summary_source" | head -c 16384 > "$failure_summary_tmp" \
+              && encode_metadata > "$failure_metadata_tmp" \
+              && rm -f "$failure_summary_source" \
+              && mv "$failure_summary_tmp" "$failure_summary_path" \
+              && mv "$failure_metadata_tmp" "$failure_metadata_path" \
+              && [ -f "$failure_summary_path" ] && [ ! -L "$failure_summary_path" ] \
               && [ -f "$failure_metadata_path" ] && [ ! -L "$failure_metadata_path" ]; then
               echo "summary_path=$failure_summary_path" >> "$GITHUB_OUTPUT"
               echo "metadata_path=$failure_metadata_path" >> "$GITHUB_OUTPUT"
@@ -774,7 +796,8 @@ jobs:
                 echo "diagnostics_path=$diagnostics_path" >> "$GITHUB_OUTPUT"
               fi
             else
-              echo "core failure evidence staging rejected non-regular output" >&2
+              echo "core failure evidence encoding or staging failed" >&2
+              staging_ready="false"
               rm -rf "$failure_root"
             fi
             fi
