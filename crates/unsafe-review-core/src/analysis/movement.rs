@@ -86,7 +86,7 @@ pub struct MovementReport {
 /// Canonical subject identity: the card identity without the per-run
 /// `-cN` counter suffix, which restarts every analysis and must never
 /// distinguish the same subject across base and head.
-pub(super) fn subject_base(id: &str) -> &str {
+pub(crate) fn subject_base(id: &str) -> &str {
     match id.rsplit_once("-c") {
         Some((base, count))
             if !base.is_empty()
@@ -108,6 +108,25 @@ fn side_covers_file(side: &AnalyzeOutput, file: &std::path::Path) -> bool {
         return true;
     }
     side.diff_scoped_files.contains(file)
+}
+
+/// Restrict uncertainty to subjects whose older grouping actually
+/// occurs on the other side. Two current scans stay fully comparable.
+pub(crate) fn regrouped_subjects<'a>(
+    splits: &BTreeMap<String, BTreeSet<String>>,
+    other_ids: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut uncertain = BTreeSet::new();
+    if !splits.is_empty() {
+        for subject in other_ids.map(subject_base) {
+            if let Some(members) = splits.get(subject)
+                && uncertain.insert(subject.to_string())
+            {
+                uncertain.extend(members.iter().cloned());
+            }
+        }
+    }
+    uncertain
 }
 
 pub(super) fn outside_subjects(ids: &BTreeSet<String>) -> BTreeSet<&str> {
@@ -210,6 +229,14 @@ pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -
         !base.summary.scan_limitations.is_empty() || !head.summary.scan_limitations.is_empty();
     let base_complete = base.can_confirm_absence();
     let head_complete = head.can_confirm_absence();
+    let mut regrouped = regrouped_subjects(
+        &base.summary.split_operation_subjects,
+        head.cards.iter().map(|card| card.id.0.as_str()),
+    );
+    regrouped.extend(regrouped_subjects(
+        &head.summary.split_operation_subjects,
+        base.cards.iter().map(|card| card.id.0.as_str()),
+    ));
     let outside_base = outside_subjects(&base.summary.outside_diff_ids);
     let outside_head = outside_subjects(&head.summary.outside_diff_ids);
     let mut base_by_subject: BTreeMap<String, Vec<&ReviewCard>> = BTreeMap::new();
@@ -244,6 +271,10 @@ pub fn evaluate_base_head_movement(base: &AnalyzeOutput, head: &AnalyzeOutput) -
         let base_cards = base_by_subject.get(&subject).map_or(&[][..], Vec::as_slice);
         let head_cards = head_by_subject.get(&subject).map_or(&[][..], Vec::as_slice);
         let entry = match (base_cards, head_cards) {
+            _ if (base_cards.is_empty() || head_cards.is_empty()) && regrouped.contains(&subject) => unknown_entry(
+                &subject, base_cards, head_cards,
+                "a whole-line card corresponds to separate operations, so movement is unknown",
+            ),
             _ if outside_base.contains(subject.as_str()) || outside_head.contains(subject.as_str()) => unknown_entry(
                 &subject, base_cards, head_cards,
                 "at least one occurrence is outside the diff window, so movement is unknown",

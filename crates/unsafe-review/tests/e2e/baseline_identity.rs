@@ -305,3 +305,60 @@ fn collision_counters_survive_reinit_and_file_removal() -> TestResult {
     assert_eq!(remaining["summary"]["new_gaps"], 0);
     Ok(())
 }
+
+#[test]
+fn splitting_a_legacy_line_card_is_not_a_repair_or_a_transfer_of_credit() -> TestResult {
+    let temp = TempDir::new("legacy-line-card")?;
+    let root = temp.path();
+    fs::create_dir(root.join("src"))?;
+    fs::create_dir(root.join("policy"))?;
+    write_manifest(root, "evolution")?;
+    let file = root.join("src/lib.rs");
+    let aggregate = "x.read() == y.read()";
+    fs::write(
+        &file,
+        format!(
+            "pub fn same(x: *const u8, y: *const u8) -> bool {{\n    unsafe {{\n        {aggregate}\n    }}\n}}\n"
+        ),
+    )?;
+    // Captured from the pre-split scanner on this exact source. Neither
+    // individual operation may receive the old line's baseline credit.
+    let id = "UR-evolution-src-lib-rs-same-operation-raw_pointer_read-read-6f919783bf75-pointer_validity-c1";
+    fs::write(
+        root.join("policy/unsafe-review-baseline.toml"),
+        format!(
+            "[[entries]]\ncard_id = \"{id}\"\nowner = \"team\"\nreason = \"prior scan\"\nevidence = \"prior scan\"\nreview_after = \"2099-12-31\"\n"
+        ),
+    )?;
+    let after = root.join("after.json");
+    let report = cli(root, &["repo"], &["--out", "after.json"])?;
+    assert_eq!(report["summary"]["cards"], 2);
+    assert_eq!(report["summary"]["new_gaps"], 2);
+    assert_eq!(report["summary"]["resolved_gaps"], 0);
+    assert_eq!(report["summary"]["inherited_gaps"], 1);
+    let health = cli(root, &["baseline", "status"], &[])?;
+    assert_eq!(health["counts"]["resolved"], 0);
+    assert_eq!(health["counts"]["identity_unmatched"], 1);
+    let mut old = report["cards"][0].clone();
+    old["id"] = Value::from(id);
+    old["operation"] = Value::from(aggregate);
+    old["site"]["snippet"] = Value::from(aggregate);
+    let before = root.join("before.json");
+    fs::write(
+        &before,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version":report["schema_version"], "scope":"repo",
+            "summary":{"cards":1, "open_actionable_gaps":1}, "cards":[old]
+        }))?,
+    )?;
+    for result in [compare(&before, &after)?, compare(&after, &before)?] {
+        assert_eq!(result["summary"]["resolved"], 0);
+        assert_eq!(result["summary"]["new"], 0);
+        assert_eq!(result["summary"]["unknown"], 3);
+    }
+    assert_eq!(compare(&after, &after)?["summary"]["unchanged"], 2);
+    fs::write(&file, "pub fn same() -> bool { true }\n")?;
+    let removed = cli(root, &["repo"], &[])?;
+    assert_eq!(removed["summary"]["resolved_gaps"], 1);
+    Ok(())
+}

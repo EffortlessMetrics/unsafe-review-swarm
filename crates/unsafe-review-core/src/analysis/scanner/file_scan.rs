@@ -18,6 +18,9 @@ pub(crate) struct FileScanResult {
     /// Source-ordered candidates, including identities outside the diff.
     /// Use in_scope() when counting the sites selected for review.
     pub(crate) sites: Vec<ScannedSite>,
+    /// Earlier versions emitted one whole-line card for these operations.
+    /// Retain its identity for comparisons only, never as current evidence.
+    pub(crate) split_fallbacks: Vec<ScannedSite>,
     pub(crate) parse_errors: bool,
     /// Wall-clock milliseconds for parse + all detection passes on this file.
     /// Diagnostic only — not a proof, coverage claim, or performance guarantee.
@@ -73,6 +76,7 @@ pub(crate) fn scan_file(
         syntax_index: &syntax_index,
         nonnull: &nonnull,
         entries: Vec::new(),
+        split_fallbacks: Vec::new(),
     };
     let mut out = fallback_scan::sites(
         rel,
@@ -84,6 +88,7 @@ pub(crate) fn scan_file(
         &mut seen,
     );
     let fallback_entries = dispatch.entries;
+    let split_fallbacks = dispatch.split_fallbacks;
     out.extend(syntax_scan::backfill_sites(
         rel,
         diff,
@@ -118,6 +123,7 @@ pub(crate) fn scan_file(
         .unwrap_or(u64::MAX);
     Ok(FileScanResult {
         sites: out,
+        split_fallbacks,
         parse_errors: !parsed.parse_errors.is_empty(),
         scan_ms,
         bytes: parsed.text.len() as u64,

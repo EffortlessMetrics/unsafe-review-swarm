@@ -47,6 +47,7 @@ pub(crate) struct FallbackDispatch<'a> {
     pub(crate) syntax_index: &'a super::syntax_scan::SyntaxSiteIndex,
     pub(crate) nonnull: &'a NonNullDecisions,
     pub(crate) entries: Vec<FallbackEntry>,
+    pub(crate) split_fallbacks: Vec<super::ScannedSite>,
 }
 
 impl NonNullDecisions {

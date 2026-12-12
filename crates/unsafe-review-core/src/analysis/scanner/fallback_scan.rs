@@ -92,8 +92,8 @@ pub(super) fn sites(
         }) {
             continue;
         }
-        seen.insert(site_key(line_no, &kind, &family));
-        out.push(scan_site::fallback_site(scan_site::FallbackSiteInput {
+        let key = site_key(line_no, &kind, &family);
+        let site = scan_site::fallback_site(scan_site::FallbackSiteInput {
             rel,
             diff,
             repo_mode,
@@ -104,7 +104,13 @@ pub(super) fn sites(
             detection_trimmed,
             kind,
             family,
-        }));
+        });
+        if syntax_index.has_multiple_spans(&key) {
+            dispatch.split_fallbacks.push(site);
+        } else {
+            seen.insert(key);
+            out.push(site);
+        }
     }
     out
 }
@@ -260,10 +266,7 @@ fn fallback_is_shadowed_by_syntax(input: FallbackShadowInput<'_>) -> bool {
     {
         return true;
     }
-    input
-        .syntax_index
-        .has_multiple_spans(&site_key(input.line_no, input.kind, input.family))
-        || syntax_site_covers_fallback(input.syntax_sites, input.line_no, input.kind, input.family)
+    syntax_site_covers_fallback(input.syntax_sites, input.line_no, input.kind, input.family)
         || (*input.kind == UnsafeSiteKind::Operation
             && *input.family == OperationFamily::Transmute
             && is_incomplete_multiline_transmute_copy(input.detection_trimmed)

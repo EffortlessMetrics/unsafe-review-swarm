@@ -92,6 +92,43 @@ impl PathSlugs {
     }
 }
 
+/// Keep legacy line identities separate from counted card IDs. Disjoint
+/// operations cannot inherit an ambiguous baseline or witness, and the
+/// disappearance of their old grouping is not evidence of a fix.
+pub(super) fn record_splits(
+    package: &str,
+    fallbacks: &[scanner::ScannedSite],
+    sites: &[scanner::ScannedSite],
+    groups: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if fallbacks.is_empty() {
+        return;
+    }
+    let subject = |site: &scanner::ScannedSite| {
+        let hazards = crate::analysis::obligations::hazards_for(&site.operation.family);
+        card_identity_base(package, site, &hazards)
+    };
+    let key = |site: &scanner::ScannedSite| {
+        (
+            site.site.location.line,
+            site.site.kind.as_str(),
+            site.operation.family.as_str(),
+        )
+    };
+    let by_line = fallbacks
+        .iter()
+        .map(|site| (key(site), subject(site)))
+        .collect::<BTreeMap<_, _>>();
+    for site in sites {
+        if let Some(legacy) = by_line.get(&key(site)) {
+            let precise = subject(site);
+            if precise != *legacy {
+                groups.entry(legacy.clone()).or_default().insert(precise);
+            }
+        }
+    }
+}
+
 fn card_identity_base(
     package: &str,
     scanned: &scanner::ScannedSite,

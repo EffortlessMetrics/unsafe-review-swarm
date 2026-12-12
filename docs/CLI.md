@@ -664,6 +664,12 @@ still load. When a legacy entry could refer to either file, review the
 ambiguity before accepting new debt. An ignored file still present on disk
 also prevents confirming its removal.
 
+A scanner upgrade can split a whole-line finding into several operations.
+Each operation needs its own evidence. The old entry stays inherited until
+the scan can confirm its removal. Check `baseline status` for
+`identity_unmatched` and review the new cards individually. Comparing the
+old and new reports with `outcome` marks the unmatched group as `unknown`.
+
 Repeating `baseline init` keeps coverage already recorded for existing debt.
 Use `baseline add` to update an individual entry and its coverage. Both files
 are prepared before the first rename. Each rename is atomic on its own. If

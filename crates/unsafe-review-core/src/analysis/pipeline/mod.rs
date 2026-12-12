@@ -247,6 +247,12 @@ fn analyze_with_receipts(
                 sites: file_result.in_scope().count() as u64,
             });
         }
+        card_identity::record_splits(
+            &package,
+            &file_result.split_fallbacks,
+            &file_result.sites,
+            &mut output.summary.split_operation_subjects,
+        );
         let first_card = cards.len();
         let mut build_ctx = card_builder::CardBuildContext {
             reach_sources: &reach_sources,

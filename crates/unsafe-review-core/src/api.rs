@@ -277,6 +277,9 @@ pub struct Summary {
     /// Detected in a candidate file but outside the diff window. These
     /// identities prevent false resolutions without emitting extra cards.
     pub outside_diff_ids: BTreeSet<String>,
+    /// Whole-line subjects replaced by distinct operations at the same site.
+    /// These aliases prevent false movement. They never confer policy credit.
+    pub split_operation_subjects: BTreeMap<String, BTreeSet<String>>,
     /// Scope and parser facts that affect absence-based decisions.
     pub scan_limitations: ScanLimitations,
     /// True when the scan emitted fewer cards than it discovered because the
@@ -1248,14 +1251,18 @@ fn baseline_status_with_date(root: &Path, today: &str) -> Result<BaselineHealthR
     // captured above, normalizing only path separators. This keeps the exception
     // fail-closed: a source scan, suppression-ledger, or other analyzer error cannot be
     // mistaken for the diagnosable baseline-entry failure.
-    let (current_cards, card_scan_error) = match analyze_result {
-        Ok(output) => (output.cards, output.summary.scan_notice()),
+    let (current_cards, card_scan_error, confirmed_resolutions) = match analyze_result {
+        Ok(output) => (
+            output.cards,
+            output.summary.scan_notice(),
+            Some(output.summary.resolved_baseline_ids),
+        ),
         Err(err)
             if strict_baseline_error
                 .as_deref()
                 .is_some_and(|expected| expected.replace('\\', "/") == err.replace('\\', "/")) =>
         {
-            (Vec::new(), Some(err))
+            (Vec::new(), Some(err), None)
         }
         Err(err) => return Err(err),
     };
@@ -1283,6 +1290,7 @@ fn baseline_status_with_date(root: &Path, today: &str) -> Result<BaselineHealthR
     };
 
     let input = baseline_health::BaselineHealthInput {
+        confirmed_resolutions: confirmed_resolutions.as_ref(),
         today,
         current_cards: &current_cards,
         ledger_entries: &ledger_entries,

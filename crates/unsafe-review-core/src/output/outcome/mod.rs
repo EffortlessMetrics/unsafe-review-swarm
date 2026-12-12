@@ -214,6 +214,8 @@ struct SnapshotSummary {
     scan_capped: Option<bool>,
     #[serde(default)]
     scan_limitations: ScanLimitations,
+    #[serde(default)]
+    split_operation_subjects: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -366,6 +368,7 @@ fn snapshot_from_manual_candidate(candidate: ManualCandidate) -> Snapshot {
             open_actionable_gaps: 1,
             scan_capped: None,
             scan_limitations: ScanLimitations::default(),
+            split_operation_subjects: BTreeMap::new(),
         },
         cards: vec![snapshot_card_from_manual_candidate(candidate)],
         scope: None,
@@ -421,6 +424,7 @@ fn snapshot_from_manual_candidate_index(
             open_actionable_gaps: count,
             scan_capped: None,
             scan_limitations: ScanLimitations::default(),
+            split_operation_subjects: BTreeMap::new(),
         },
         cards,
         scope: None,
@@ -481,6 +485,23 @@ fn compare_snapshots(before: Snapshot, after: Snapshot) -> Result<OutcomeReport,
     let after_summary = OutcomeSnapshotSummary::from(&after);
     let before_side = side_comparability(&before);
     let after_side = side_comparability(&after);
+    use crate::analysis::movement::{regrouped_subjects, subject_base};
+    let mut regrouped = regrouped_subjects(
+        &before.summary.split_operation_subjects,
+        after
+            .cards
+            .iter()
+            .filter(|card| !is_manual_card(card))
+            .map(|c| c.id.as_str()),
+    );
+    regrouped.extend(regrouped_subjects(
+        &after.summary.split_operation_subjects,
+        before
+            .cards
+            .iter()
+            .filter(|card| !is_manual_card(card))
+            .map(|c| c.id.as_str()),
+    ));
     let before_cards = cards_by_identity(before.cards, "before")?;
     let after_cards = cards_by_identity(after.cards, "after")?;
     let ids = before_cards
@@ -493,8 +514,19 @@ fn compare_snapshots(before: Snapshot, after: Snapshot) -> Result<OutcomeReport,
     for identity in ids {
         let before = before_cards.get(&identity);
         let after = after_cards.get(&identity);
-        let status = outcome_status(before, after, &before_side, &after_side);
-        let reason = outcome_reason(status, before, after, &before_side, &after_side);
+        let split = (before.is_none() || after.is_none())
+            && before
+                .or(after)
+                .is_some_and(|c| !is_manual_card(c) && regrouped.contains(subject_base(&c.id)));
+        let (status, reason) = if split {
+            ("unknown", "A whole-line card corresponds to separate operations. The change in grouping cannot establish movement.".to_string())
+        } else {
+            let status = outcome_status(before, after, &before_side, &after_side);
+            (
+                status,
+                outcome_reason(status, before, after, &before_side, &after_side),
+            )
+        };
         let card = OutcomeCard {
             card_id: before
                 .or(after)
@@ -913,6 +945,13 @@ fn snapshot_id(snapshot: &Snapshot) -> String {
     }
     if snapshot.summary.scan_capped == Some(true) {
         feed_hash(&mut hash, "scan_capped");
+    }
+    for (group, subjects) in &snapshot.summary.split_operation_subjects {
+        feed_hash(&mut hash, "split_operation");
+        feed_hash(&mut hash, group);
+        for member in subjects {
+            feed_hash(&mut hash, member);
+        }
     }
     let limits = snapshot.summary.scan_limitations;
     if !limits.is_empty() {

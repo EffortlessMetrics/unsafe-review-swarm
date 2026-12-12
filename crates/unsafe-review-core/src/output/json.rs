@@ -382,6 +382,8 @@ struct JsonSummary {
     card_cap: Option<usize>,
     #[serde(skip_serializing_if = "crate::api::ScanLimitations::is_empty")]
     scan_limitations: crate::api::ScanLimitations,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    split_operation_subjects: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
 impl From<&Summary> for JsonSummary {
@@ -413,6 +415,7 @@ impl From<&Summary> for JsonSummary {
             scan_capped: summary.scan_capped,
             card_cap: summary.card_cap,
             scan_limitations: summary.scan_limitations,
+            split_operation_subjects: summary.split_operation_subjects.clone(),
         }
     }
 }

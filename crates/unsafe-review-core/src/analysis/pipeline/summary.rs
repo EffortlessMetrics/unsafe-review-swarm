@@ -37,6 +37,9 @@ pub(super) fn summarize(
         }
         if can_resolve
             && !outside.contains(subject_base(id))
+            && !summary
+                .split_operation_subjects
+                .contains_key(subject_base(id))
             && policy.binding_for(id).is_none_or(|binding| {
                 binding.package == package
                     && (diff_discovery.is_none()

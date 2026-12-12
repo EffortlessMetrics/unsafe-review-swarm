@@ -783,3 +783,47 @@ fn matching_slugs_for_distinct_paths_do_not_prove_subject_identity() -> Result<(
     assert_eq!(report.summary.unknown, 2);
     Ok(())
 }
+
+#[test]
+fn a_change_in_grouping_only_obscures_the_operations_it_replaces() -> Result<(), String> {
+    let root = unique_root("split-site")?;
+    let source = "pub fn same(x: *const u8, y: *const u8) -> bool {\n    unsafe {\n        x.read() == y.read()\n    }\n}\n";
+    write_crate(&root, &format!("{source}{BASE_LIB}"))?;
+    let mut legacy = analyze_repo(&root, None)?;
+    write_crate(&root, source)?;
+    let current = analyze_repo(&root, None)?;
+    cleanup(&root)?;
+    assert_eq!(legacy.cards.len(), 4);
+    assert_eq!(current.cards.len(), 2);
+    let (old, members) = legacy
+        .summary
+        .split_operation_subjects
+        .pop_first()
+        .ok_or("missing whole-line identity")?;
+    assert_eq!(members.len(), 2);
+    // Model a previous scan that returned the two reads as one card.
+    legacy.cards.retain(|card| card.id != current.cards[1].id);
+    let combined = legacy
+        .cards
+        .iter_mut()
+        .find(|card| card.id == current.cards[0].id)
+        .ok_or("missing first read")?;
+    combined.id.0 = format!("{old}-c1");
+    legacy.summary.cards = legacy.cards.len();
+
+    for (base, head, introduced, resolved) in [
+        (&legacy, &current, 0, 2),
+        (&current, &legacy, 2, 0),
+        (&current, &current, 0, 0),
+    ] {
+        let report = evaluate_base_head_movement(base, head);
+        assert_reconciled(&report);
+        assert_eq!(
+            report.summary.unknown,
+            if introduced + resolved > 0 { 3 } else { 0 }
+        );
+        assert_eq!(report.summary.introduced, introduced);
+        assert_eq!(report.summary.resolved, resolved);
+    }
+    Ok(())
+}
