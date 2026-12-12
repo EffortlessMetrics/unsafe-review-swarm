@@ -1,13 +1,14 @@
 /target/
 /editors/vscode/node_modules/
 /editors/vscode/out/
-__pycache__/
 /.idea/
 /.vscode/.ropeproject/
 *.swp
 .DS_Store
 
 /fuzz/target/
+/fixtures/raw_pointer_alignment/target/
+__pycache__/
 /.claude/worktrees/
 /.claude/settings.local.json
 

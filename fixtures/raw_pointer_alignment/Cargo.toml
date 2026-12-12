@@ -2,3 +2,6 @@
 name = "raw-pointer-alignment-fixture"
 version = "0.1.0"
 edition = "2024"
+
+# The quickstart can be run directly without joining the product workspace.
+[workspace]
