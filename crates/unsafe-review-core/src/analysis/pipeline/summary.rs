@@ -1,13 +1,19 @@
+use super::card_identity::DiffFileScope;
 use crate::api::{AnalyzeOutput, Scope, Summary};
 use crate::domain::coverage::CoverageBlock;
 use crate::domain::{ReviewCard, ReviewClass, SourceRole};
 use crate::policy::{PolicyState, SnapshotCoverage};
-use crate::util::slug;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 /// Account for exactly the emitted cards, after spread selection. Only
 /// exact added-line sites can introduce debt in a diff (SPEC-0030).
-pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_scoped: bool) {
+pub(super) fn summarize(
+    output: &mut AnalyzeOutput,
+    policy: &PolicyState,
+    package: &str,
+    diff_discovery: Option<&[PathBuf]>,
+) {
     let can_resolve = output.can_confirm_absence();
     let summary = &mut output.summary;
     record_cards(summary, &output.scope, &output.cards, policy);
@@ -17,11 +23,9 @@ pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_s
 
     // An empty supplied diff covers no files. A full repo scan can also
     // confirm deletion of a file that no longer appears in discovery.
-    let file_markers: Vec<_> = output
-        .diff_scoped_files
-        .iter()
-        .map(|file| format!("-{}-", slug(&file.to_string_lossy())))
-        .collect();
+    let file_scope = diff_discovery
+        .filter(|_| can_resolve)
+        .map(|discovered| DiffFileScope::new(package, discovered, &output.diff_scoped_files));
     let current: BTreeSet<_> = output.cards.iter().map(|card| card.id.0.as_str()).collect();
     for id in policy.baseline_ids() {
         if current.contains(id.as_str()) {
@@ -29,7 +33,7 @@ pub(super) fn summarize(output: &mut AnalyzeOutput, policy: &PolicyState, diff_s
         }
         if can_resolve
             && !summary.outside_diff_ids.contains(id)
-            && (!diff_scoped || file_markers.iter().any(|marker| id.contains(marker)))
+            && file_scope.as_ref().is_none_or(|scope| scope.covers(id))
         {
             summary.resolved_baseline_ids.insert(id.clone());
         } else {

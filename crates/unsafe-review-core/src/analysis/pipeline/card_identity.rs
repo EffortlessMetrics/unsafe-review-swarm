@@ -1,7 +1,8 @@
 use crate::analysis::scanner;
 use crate::domain::{CardId, HazardKind, OperationFamily, UnsafeSiteKind};
 use crate::util::{slug, stable_hash_hex};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 pub(super) fn card_id(
     package: &str,
@@ -20,12 +21,7 @@ fn card_identity_base(
     scanned: &scanner::ScannedSite,
     hazards: &[HazardKind],
 ) -> String {
-    let file = scanned
-        .site
-        .location
-        .file
-        .to_string_lossy()
-        .replace(['/', '\\'], "_");
+    let file = file_slug(&scanned.site.location.file);
     let owner = scanned
         .site
         .owner
@@ -37,7 +33,7 @@ fn card_identity_base(
     format!(
         "UR-{}-{}-{}-{}-{}-{}-{}-{}",
         slug(package),
-        slug(&file),
+        file,
         slug(&owner),
         scanned.site.kind.as_str(),
         scanned.operation.family.as_str(),
@@ -45,6 +41,49 @@ fn card_identity_base(
         &snippet_hash[..12],
         hazard
     )
+}
+
+fn file_slug(file: &Path) -> String {
+    slug(&file.to_string_lossy())
+}
+
+/// Baseline entries only carry the card ID. Its package, file and owner
+/// components share a separator. Matching a substring would also resolve
+/// debt in a sibling crate or an unrelated owner with a similar name.
+pub(super) struct DiffFileScope {
+    prefix: String,
+    files: BTreeMap<String, bool>,
+}
+
+impl DiffFileScope {
+    pub(super) fn new(package: &str, discovered: &[PathBuf], scanned: &BTreeSet<PathBuf>) -> Self {
+        let mut files = BTreeMap::new();
+        for path in discovered {
+            // Distinct paths can collapse to one slug, e.g. src-lib.rs
+            // and src/lib.rs. Preserve debt when attribution is ambiguous.
+            files
+                .entry(file_slug(path))
+                .and_modify(|unique| *unique = false)
+                .or_insert_with(|| scanned.contains(path));
+        }
+        Self {
+            prefix: format!("UR-{}-", slug(package)),
+            files,
+        }
+    }
+
+    pub(super) fn covers(&self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        // Check complete components only. A second possible file prefix
+        // (src/lib.rs and src/lib.rs.rs) is also ambiguous.
+        let mut candidates = rest.match_indices('-').filter_map(|(end, _)| {
+            let prefix = &rest[..end];
+            self.files.get(prefix)
+        });
+        candidates.next() == Some(&true) && candidates.next().is_none()
+    }
 }
 
 fn normalize_snippet(value: &str) -> String {

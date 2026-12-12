@@ -247,6 +247,7 @@ fn sdk_default_scans_without_an_explicit_diff() -> TestResult {
     assert_eq!(quiet.summary.resolved_gaps, 0);
     Ok(())
 }
+
 #[test]
 fn mixed_removal_in_a_single_file_only_resolves_the_missing_site() -> TestResult {
     let temp = TempDir::new("unsafe-review-two-hunks")?;
@@ -280,5 +281,80 @@ fn mixed_removal_in_a_single_file_only_resolves_the_missing_site() -> TestResult
         policy["resolved_baseline"][0]["card_id"],
         full["cards"][0]["id"]
     );
+    Ok(())
+}
+
+#[test]
+fn diff_resolution_requires_an_unambiguous_package_and_file() -> TestResult {
+    // A file marker can also occur inside a longer path or in an owner.
+    // A path with the same slug leaves both baseline entries ambiguous.
+    for (other, expected_resolved) in [
+        ("nested/src/lib.rs", 1),
+        ("crate.rs", 1),
+        ("src/lib.rs.rs", 1),
+        ("src-lib.rs", 0),
+    ] {
+        let temp = TempDir::new("unsafe-review-file-markers")?;
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+        )?;
+        for (path, name) in [("src/lib.rs", "first"), (other, "read_src_lib_rs")] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().ok_or("expected a parent")?)?;
+            fs::write(
+                file,
+                format!(
+                    "pub fn {name}(v: &[u8], i: usize) -> u8 {{\n    unsafe {{ *v.get_unchecked(i) }}\n}}\n"
+                ),
+            )?;
+        }
+        init(root)?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn first(v: &[u8], i: usize) -> u8 {\n    v[i]\n}\n",
+        )?;
+        fs::write(
+            root.join("change.diff"),
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2 +2 @@\n-    unsafe { *v.get_unchecked(i) }\n+    v[i]\n",
+        )?;
+        let report = cli(root, &["policy", "report"], &["--diff", "change.diff"])?;
+        assert_eq!(
+            report["summary"]["resolved_baseline"], expected_resolved,
+            "{other}"
+        );
+        assert_eq!(
+            report["summary"]["inherited_gaps"],
+            2 - expected_resolved,
+            "{other}"
+        );
+        if expected_resolved == 1 {
+            assert!(
+                report["resolved_baseline"][0]["card_id"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("UR-sample-src-lib-rs-first-"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_cannot_resolve_a_different_packages_debt() -> TestResult {
+    let temp = baselined_pair()?;
+    let root = temp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"different-package\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(root.join("src/a.rs"), "pub fn a() {}\n")?;
+    fs::write(
+        root.join("change.diff"),
+        "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+pub fn a() {}\n",
+    )?;
+    let report = cli(root, &["check"], &["--diff", "change.diff"])?;
+    assert_eq!(report["summary"]["resolved_gaps"], 0);
+    assert_eq!(report["summary"]["inherited_gaps"], 2);
     Ok(())
 }

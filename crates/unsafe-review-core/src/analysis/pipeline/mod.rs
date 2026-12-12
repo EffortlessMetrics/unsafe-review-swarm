@@ -263,7 +263,12 @@ fn analyze_with_receipts(
     } else {
         AnalysisState::Current
     };
-    summarize(&mut output, &policy_state, diff_scoped);
+    summarize(
+        &mut output,
+        &policy_state,
+        &package,
+        diff_scoped.then_some(all_rust_files.as_slice()),
+    );
     progress.finish(output, timings)
 }
 

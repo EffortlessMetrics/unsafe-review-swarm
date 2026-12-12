@@ -9657,6 +9657,10 @@ fn copy_dir_all_skips_transient_target_dirs() -> Result<(), Box<dyn Error>> {
 }
 
 fn write_baseline(root: &Path, card_id: &str) -> Result<(), Box<dyn Error>> {
+    // The removed operation belongs to the same package and changed file.
+    let (package, _) = card_id
+        .split_once("-src-lib-rs-")
+        .ok_or("expected a src/lib.rs card")?;
     let policy = root.join("policy");
     fs::create_dir_all(&policy)?;
     fs::write(
@@ -9673,7 +9677,7 @@ evidence = "fixture card"
 review_after = "2026-08-01"
 
 [[entries]]
-card_id = "UR-resolved-src-lib-rs-owner-operation-raw_pointer_read-read-deadbeef1234-alignment-c1"
+card_id = "{package}-src-lib-rs-owner-operation-raw_pointer_read-read-deadbeef1234-alignment-c1"
 owner = "core/policy"
 reason = "resolved e2e baseline"
 evidence = "resolved fixture card"
