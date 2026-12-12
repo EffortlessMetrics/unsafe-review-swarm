@@ -31,7 +31,7 @@ pub use output::lsp::{
     EditorSimpleEvidence, EditorWitnessRoute, actions_for_card,
 };
 pub use output::markdown::{
-    GITHUB_SUMMARY_WORD_LIMIT, github_operation_preview, render_compact_github_summary,
+    GITHUB_SUMMARY_WORD_LIMIT, github_summary_preview, render_compact_github_summary,
 };
 pub use policy::baseline_ledger_path;
 

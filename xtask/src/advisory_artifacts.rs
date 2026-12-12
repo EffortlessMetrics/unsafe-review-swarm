@@ -6060,7 +6060,13 @@ fn require_markdown_top_card_projection(
             path.display()
         ));
     };
-    let expected_location = format!("{}:{}", card.path, card.line);
+    let compact = path.ends_with("github-summary.md") && top_card_build_this_first.is_none();
+    let expected_path = if compact {
+        unsafe_review_core::github_summary_preview(&card.path, "path")
+    } else {
+        card.path.clone()
+    };
+    let expected_location = format!("{}:{}", expected_path, card.line);
     require_expected_value(
         &actual_location,
         &expected_location,
@@ -6073,9 +6079,11 @@ fn require_markdown_top_card_projection(
             path.display()
         ));
     };
-    let compact = path.ends_with("github-summary.md") && top_card_build_this_first.is_none();
     let expected_operation = if compact {
-        unsafe_review_core::github_operation_preview(&card.operation)
+        unsafe_review_core::github_summary_preview(
+            &collapse_whitespace(&card.operation),
+            "operation",
+        )
     } else {
         card.operation.clone()
     };

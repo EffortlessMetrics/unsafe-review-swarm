@@ -830,15 +830,15 @@ fn render_pr_summary_reviewer_cockpit(out: &mut String, top_card: Option<&Review
     }
 }
 
-/// An unusually long expression can exhaust the GitHub budget by itself.
-/// Show both the receiver and the final operation, marking the omitted middle.
-pub fn github_operation_preview(expression: &str) -> String {
-    let words = expression.split_whitespace().collect::<Vec<_>>();
+/// A long expression or file path can exhaust the GitHub budget by itself.
+/// Show both ends and mark the omitted middle. Preserve short paths verbatim.
+pub fn github_summary_preview(value: &str, field: &str) -> String {
+    let words = value.split_whitespace().collect::<Vec<_>>();
     if words.len() <= 64 {
-        return words.join(" ");
+        return value.to_owned();
     }
     format!(
-        "{} … [full operation in pr-summary.md] … {}",
+        "{} … [full {field} in pr-summary.md] … {}",
         words[..24].join(" "),
         words[words.len() - 24..].join(" ")
     )
@@ -849,16 +849,13 @@ fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>, c
     if let Some(card) = top_card {
         out.push_str(&format!("- ID: `{}`\n", card.id));
         out.push_str(&format!("- Class: `{}`\n", card.class.as_str()));
-        out.push_str(&format!(
-            "- Location: {}:{}\n",
-            path_display(&card.site.location.file),
-            card.site.location.line
-        ));
-        let operation = if compact {
-            github_operation_preview(&card.operation.expression)
-        } else {
-            one_line(&card.operation.expression)
-        };
+        let mut path = path_display(&card.site.location.file);
+        let mut operation = one_line(&card.operation.expression);
+        if compact {
+            path = github_summary_preview(&path, "path");
+            operation = github_summary_preview(&operation, "operation");
+        }
+        out.push_str(&format!("- Location: {path}:{}\n", card.site.location.line));
         out.push_str(&format!("- Operation: `{operation}`\n"));
         out.push_str(&format!(
             "- Operation family: `{}`\n",
@@ -1548,6 +1545,33 @@ mod tests {
         assert!(summary.contains("Rerun standalone commands with `--format pr-summary`"));
         let full = render_pr_summary(&output);
         assert!(full.contains("file-899.rs") && full.contains("../outside.rs"));
+        Ok(())
+    }
+
+    #[test]
+    fn github_summary_keeps_the_filename_and_line_for_long_paths() -> Result<(), String> {
+        let mut output = fixture_output("raw_pointer_alignment")?;
+        let path = format!("src/{}lib.rs", "directory with spaces/".repeat(300));
+        output
+            .cards
+            .first_mut()
+            .ok_or("expected a card")?
+            .site
+            .location
+            .file = path.clone().into();
+        let summary = render_github_summary(&output);
+        assert!(summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT);
+        let location = summary
+            .lines()
+            .find(|line| line.starts_with("- Location:"))
+            .ok_or("missing location")?;
+        assert!(location.contains("[full path in pr-summary.md]"));
+        assert!(location.ends_with("lib.rs:8"));
+        assert!(render_pr_summary(&output).contains(&path));
+        assert_eq!(
+            github_summary_preview("src/two  spaces.rs", "path"),
+            "src/two  spaces.rs"
+        );
         Ok(())
     }
 
