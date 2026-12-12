@@ -5,20 +5,30 @@ use super::{LocalScope, LocalSourceSnapshot, SourceText, objects};
 use crate::input::changeset::{ChangeSet, FileChangeKind};
 use crate::input::changeset_local::{capture_unstaged, capture_worktree};
 use crate::input::scope_git::{
-    Capture, DiscoverOptions, RepoFacts, git_output, read_worktree_file,
+    Capture, DiscoverOptions, RepoFacts, git_command, git_listing, read_worktree_file,
 };
 use std::collections::BTreeSet;
 
 // Git may report no diff for a modified tracked file under these flags.
 // Never certify an empty working selection when Git has hidden source edits.
 fn ensure_visible_sources(root: &std::path::Path) -> Result<(), String> {
-    let files = git_output(root, &["ls-files", "-v", "-z"], "read working file flags")?;
-    for record in files.split_terminator('\0') {
-        let (status, path) = record.split_once(' ').ok_or("malformed Git file flags")?;
+    let files = git_listing(
+        git_command(root).args(["ls-files", "-v", "-z"]),
+        "read working file flags",
+    )?;
+    for record in files.split(|&byte| byte == 0).filter(|row| !row.is_empty()) {
+        let [status, b' ', name @ ..] = record else {
+            return Err("malformed Git file flags".into());
+        };
         let flag = match status {
-            "S" | "s" => "--skip-worktree (possibly a sparse checkout)",
-            "h" => "--assume-unchanged",
+            b'S' | b's' => "--skip-worktree (possibly a sparse checkout)",
+            b'h' => "--assume-unchanged",
             _ => continue,
+        };
+        let path = match std::str::from_utf8(name) {
+            Ok(path) => path,
+            Err(_) if !name.ends_with(b".rs") => continue,
+            Err(err) => return Err(format!("tracked source path is not UTF-8: {err}")),
         };
         if super::is_source(std::path::Path::new(path)) {
             return Err(format!(

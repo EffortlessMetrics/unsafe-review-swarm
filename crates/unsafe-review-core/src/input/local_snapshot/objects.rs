@@ -21,7 +21,7 @@ pub(super) fn index(root: &Path, expected: &str, renames: &[FileRename]) -> Resu
             "stale snapshot: index changed from {expected} to {digest}"
         ));
     }
-    parse_tree(raw.as_bytes(), true, renames)
+    parse_tree(&raw, true, renames)
 }
 
 pub(super) fn commit(
@@ -53,12 +53,22 @@ fn parse_tree(records: &[u8], index: bool, renames: &[FileRename]) -> Result<Tre
         let meta = std::str::from_utf8(parts.next().ok_or("missing Git record")?)
             .map_err(|err| format!("invalid Git record header: {err}"))?;
         let raw_name = parts.next().ok_or("invalid Git file record")?;
+        let mut fields = meta.split_ascii_whitespace();
+        let mode = fields.next().ok_or("missing Git file mode")?;
+        let second = fields.next().ok_or("missing Git object field")?;
+        let third = fields.next().ok_or("missing Git stage or object id")?;
+        if index && third != "0" {
+            let name = String::from_utf8_lossy(raw_name);
+            return Err(format!(
+                "unmerged index entry at {name:?}; no single staged source"
+            ));
+        }
         // Changed names have already passed the diff's UTF-8 check. An
-        // unrelated asset in a commit tree need not have an encodable name.
+        // unrelated asset in the index or a tree need not have an encodable name.
         // Retain every Rust source, including unchanged supporting tests.
         let name = match std::str::from_utf8(raw_name) {
             Ok(name) => name,
-            Err(_) if !index && !raw_name.ends_with(b".rs") => continue,
+            Err(_) if !raw_name.ends_with(b".rs") => continue,
             Err(err) => return Err(format!("snapshot path is not UTF-8: {err}")),
         };
         let path = Path::new(name);
@@ -68,15 +78,6 @@ fn parse_tree(records: &[u8], index: bool, renames: &[FileRename]) -> Result<Tre
                 .any(|c| !matches!(c, Component::Normal(_)))
         {
             return Err(format!("rejected snapshot path {name:?}"));
-        }
-        let mut fields = meta.split_ascii_whitespace();
-        let mode = fields.next().ok_or("missing Git file mode")?;
-        let second = fields.next().ok_or("missing Git object field")?;
-        let third = fields.next().ok_or("missing Git stage or object id")?;
-        if index && third != "0" {
-            return Err(format!(
-                "unmerged index entry at {name:?}; no single staged source"
-            ));
         }
         // A gitlink or symlink can be selected regardless of its suffix.
         // Keep the mode for omission accounting without loading its target.

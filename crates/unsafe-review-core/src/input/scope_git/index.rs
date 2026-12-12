@@ -1,5 +1,5 @@
 //! Git index identity and the corresponding staged file population.
-use super::{NameStatusRow, diff_name_status, git_output};
+use super::{NameStatusRow, diff_name_status, git_command, git_listing, git_output};
 use crate::sha256_hex_of;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -94,36 +94,51 @@ fn intent_paths(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
     Ok(delta.into_iter().map(|(path, _)| path).collect())
 }
 
-pub(crate) fn index_records(root: &Path) -> Result<(String, String), String> {
-    let mut records = git_output(root, &["ls-files", "--stage", "-z"], "read index")?;
+pub(crate) fn index_records(root: &Path) -> Result<(Vec<u8>, String), String> {
+    let mut records = stage_listing(root)?;
     let pending = intent_paths(root)?;
-    // Preserve Git's NUL framing. An empty record separates any intent names
-    // from the stage records and cannot be confused with a file name.
+    // Hash the complete raw listing, including unencodable asset names.
+    // Only the materialized source inventory excludes intent placeholders.
     if pending.is_empty() {
-        let digest = format!("index-sha256:{}", sha256_hex_of(records.as_bytes()));
+        let digest = format!("index-sha256:{}", sha256_hex_of(&records));
         return Ok((records, digest));
     }
-    let mut selected = String::new();
+    let mut selected = Vec::with_capacity(records.len());
     let mut seen = 0;
-    for record in records.split_terminator('\0') {
-        let (_, name) = record.split_once('\t').ok_or("invalid Git index record")?;
-        if pending.contains(Path::new(name)) {
+    for record in records.split_inclusive(|&byte| byte == 0) {
+        let (_, name) = stage_entry(&record[..record.len() - 1])?;
+        if std::str::from_utf8(name).is_ok_and(|name| pending.contains(Path::new(name))) {
             seen += 1;
         } else {
-            selected.push_str(record);
-            selected.push('\0');
+            selected.extend_from_slice(record);
         }
     }
     if seen != pending.len() {
         return Err("Git index changed while reading intent-to-add flags".into());
     }
-    records.push('\0');
+    // Empty NUL record separates sorted intent names from the stage listing.
+    records.push(0);
     for path in pending {
-        records.push_str(path.to_str().ok_or("non-UTF-8 intent path")?);
-        records.push('\0');
+        records.extend_from_slice(path.to_str().ok_or("non-UTF-8 intent path")?.as_bytes());
+        records.push(0);
     }
-    let digest = format!("index-sha256:{}", sha256_hex_of(records.as_bytes()));
+    let digest = format!("index-sha256:{}", sha256_hex_of(&records));
     Ok((selected, digest))
+}
+
+fn stage_listing(root: &Path) -> Result<Vec<u8>, String> {
+    git_listing(
+        git_command(root).args(["ls-files", "--stage", "-z"]),
+        "read index",
+    )
+}
+
+fn stage_entry(record: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let pos = record
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or("invalid Git index record")?;
+    Ok((&record[..pos], &record[pos + 1..]))
 }
 
 // Git can materialize a symlink as an ordinary file containing its target
@@ -143,15 +158,17 @@ pub(super) fn link_placeholders(root: &Path) -> Result<BTreeSet<PathBuf>, String
     if config == "true" {
         return Ok(BTreeSet::new());
     }
-    let files = git_output(root, &["ls-files", "--stage", "-z"], "read link modes")?;
-    files
-        .split_terminator('\0')
-        .filter(|record| record.starts_with("120000 "))
-        .map(|record| {
-            record
-                .split_once('\t')
-                .map(|(_, path)| PathBuf::from(path))
-                .ok_or_else(|| "invalid Git link entry".into())
-        })
-        .collect()
+    let mut links = BTreeSet::new();
+    let files = stage_listing(root)?;
+    for record in files
+        .split(|&byte| byte == 0)
+        .filter(|rec| rec.starts_with(b"120000 "))
+    {
+        let (_, name) = stage_entry(record)?;
+        // Selected paths are validated when parsing the diff.
+        if let Ok(path) = std::str::from_utf8(name) {
+            links.insert(PathBuf::from(path));
+        }
+    }
+    Ok(links)
 }

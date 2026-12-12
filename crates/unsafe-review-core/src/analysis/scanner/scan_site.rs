@@ -265,6 +265,15 @@ fn site_in_scope(
     kind: &UnsafeSiteKind,
 ) -> bool {
     diff.is_none_or(|d| {
+        if !repo_mode
+            && *kind == UnsafeSiteKind::UnsafeFn
+            && let Some(touched) = d
+                .local_owners
+                .get(rel)
+                .and_then(|owners| owners.function_touched(line, end_line))
+        {
+            return touched;
+        }
         repo_mode
             || if syntax_site_uses_exact_range(kind) {
                 d.in_changed_owner(rel, line)

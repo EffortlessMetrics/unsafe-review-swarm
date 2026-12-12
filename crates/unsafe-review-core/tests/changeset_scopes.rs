@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod endpoints;
 #[path = "changeset_scopes/local_snapshot.rs"]
 mod local_snapshot;
+#[path = "changeset_scopes/selection.rs"]
+mod selection;
 use unsafe_review_core::{
     ChangeScopeKind, ChangedFile, DiscoverOptions, FileChangeKind, FileProvenance, OmissionReason,
     OmittedFile, RepoFacts, ScopeCompleteness, changeset_from_external_diff,

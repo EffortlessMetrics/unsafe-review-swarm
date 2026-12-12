@@ -30,7 +30,9 @@ pub fn discover_staged(
 ) -> Result<ChangeSet, String> {
     let index_state = discover_index_state(toplevel)?;
     let rows = diff_name_status(toplevel, true, &[])?;
-    let unstaged_rows = diff_name_status(toplevel, false, &[])?;
+    // Working bytes are not an input to staged analysis. The count is
+    // advisory even if those files move between the two diff queries.
+    let unstaged_rows = diff_name_status(toplevel, false, &[]);
     let untracked = untracked_files(toplevel)?;
 
     let mut included = Vec::new();
@@ -67,14 +69,19 @@ pub fn discover_staged(
     }
 
     let mut limitations = Vec::new();
-    if !unstaged_rows.is_empty() {
-        limitations.push(ScopeLimitation {
+    match unstaged_rows {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => limitations.push(ScopeLimitation {
             kind: ScopeLimitationKind::OtherLocalStatePresent,
             detail: format!(
                 "{} file(s) have additional unstaged changes not part of this staged result",
-                unstaged_rows.len()
+                rows.len()
             ),
-        });
+        }),
+        Err(_) => limitations.push(ScopeLimitation {
+            kind: ScopeLimitationKind::UnreadableInput,
+            detail: "The unstaged file count could not be verified. This review uses the staged index only.".into(),
+        }),
     }
     if repo.head_commit.is_none() {
         limitations.push(ScopeLimitation {

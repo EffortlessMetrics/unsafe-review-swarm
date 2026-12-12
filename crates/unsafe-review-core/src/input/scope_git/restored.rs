@@ -4,7 +4,9 @@
 
 use super::{Blobs, NameStatusRow, git_command, git_listing, git_output, read_worktree_file};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 pub(in crate::input) fn unchanged_restorations(
     root: &Path,
@@ -59,12 +61,57 @@ pub(in crate::input) fn unchanged_restorations(
         let Ok(bytes) = read_worktree_file(root, path)? else {
             continue;
         };
-        if (!filemode || same_mode(&root.join(path), mode)?) && bytes == reader.read_blob(id)? {
+        if filemode && !same_mode(&root.join(path), mode)? {
+            continue;
+        }
+        if bytes == reader.read_blob(id)? || clean_matches(root, name, &bytes, id)? {
             same.insert(path.to_path_buf());
         }
     }
     reader.finish()?;
     Ok(same)
+}
+
+// Compare through Git's built-in clean conversion (including text/eol
+// and working-tree-encoding) without writing the blob or reopening the
+// path. Do not invoke a configured filter driver on an untracked file.
+// In that case only raw equality, checked by the caller, cancels a change.
+fn clean_matches(root: &Path, name: &str, bytes: &[u8], id: &str) -> Result<bool, String> {
+    let attrs = git_listing(
+        git_command(root).args(["check-attr", "-z", "--all", "--", name]),
+        "read restored path attributes",
+    )?;
+    // Each triple is path NUL attribute NUL value NUL.
+    if attrs
+        .split(|&byte| byte == 0)
+        .skip(1)
+        .step_by(3)
+        .any(|attr| attr == b"filter")
+    {
+        return Ok(false);
+    }
+    let mut child = git_command(root)
+        .args(["-c", "core.safecrlf=false", "hash-object", "--stdin"])
+        .arg(format!("--path={name}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("start Git clean comparison: {err}"))?;
+    let write = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing Git input"))
+        .and_then(|mut input| input.write_all(bytes));
+    // Always close stdin and reap the child, including on an early pipe close.
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("wait for Git clean comparison: {err}"))?;
+    write.map_err(|err| format!("send restored bytes to Git: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("Git could not normalize restored file {name:?}"));
+    }
+    Ok(output.stdout.strip_suffix(b"\n") == Some(id.as_bytes()))
 }
 
 #[cfg(unix)]

@@ -29,8 +29,11 @@ defines the bytes used for comparison, review cards and static evidence.
 
 The selected directory determines the Git checkout and its normal index.
 Explicit commit pairs need only the two selected commits and their trees.
-An unrelated asset with an unencodable path outside the change does not
-block a commit pair. Selected paths must be representable in UTF-8.
+An unchanged non-Rust asset with an unencodable path does not block a
+review. The full raw index still contributes to the identity. Selected
+paths and supporting Rust sources must be representable in UTF-8.
+A staged scan can report that the count of unrelated unstaged changes
+could not be verified. Working selections still require a stable listing.
 Repository paths, object directories and alternate indexes exported by a
 calling Git hook do not override that selection.
 
@@ -43,13 +46,17 @@ Renames keep the previous path and text. When the original Rust path is
 recreated as an untracked file, combined review treats the destination as
 new and compares the original path with its previous text. A regular-file
 deletion counts as a changed path and has no current text to scan.
-Restoring a path byte-for-byte with the original Git mode cancels its
-deletion. Local review examines selected owners within each file, so it
+A restoration cancels its deletion when both content and tracked mode
+match. Git's built-in clean conversion handles line endings without storing
+objects. If a restored path names an external filter, only byte equality
+cancels the deletion. Review and identity retain the actual working bytes. Local review examines selected owners within each file, so it
 inherits unmatched baseline entries even when another function in that
 file changed. Use a complete repository review to establish removal.
 Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
 An edit confined to a nested function belongs to that inner function.
+The declaration lookup uses both ends of the syntax range when an inner
+function shares the enclosing function's first line.
 A removed guard belongs to its original function even if a nested item
 immediately follows it.
 Line comparisons normalize CRLF. The identity covers the original bytes.

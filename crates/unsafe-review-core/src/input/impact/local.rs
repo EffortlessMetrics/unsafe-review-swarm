@@ -81,11 +81,16 @@ struct Impact {
 /// All fragments of one function share one selection. Its declaration may
 /// enclose other functions whose edits must not mark the declaration new.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LocalOwners(BTreeMap<usize, (usize, Impact)>);
+pub(crate) struct LocalOwners {
+    fragments: BTreeMap<usize, (usize, Impact)>,
+    // An enclosing declaration and a nested item can start on the same
+    // line. Key by end then start to distinguish their syntax ranges.
+    functions: BTreeMap<(usize, usize), Impact>,
+}
 
 impl LocalOwners {
     fn at(&self, line: usize) -> Option<Impact> {
-        let (_, &(end, impact)) = self.0.range(..=line).next_back()?;
+        let (_, &(end, impact)) = self.fragments.range(..=line).next_back()?;
         (line <= end).then_some(impact)
     }
 
@@ -94,12 +99,27 @@ impl LocalOwners {
             .is_some_and(|impact| impact.removed || impact.last_added.is_some())
     }
 
+    fn function(&self, start: usize, end: usize) -> Option<Impact> {
+        // A declaration can start after its attached attributes or docs.
+        self.functions
+            .range((end, 0)..=(end, start))
+            .next_back()
+            .map(|(_, &impact)| impact)
+    }
+
+    pub(crate) fn function_touched(&self, start: usize, end: usize) -> Option<bool> {
+        self.function(start, end)
+            .map(|impact| impact.removed || impact.last_added.is_some())
+    }
+
     pub(crate) fn function_added(&self, start: usize, end: usize) -> Option<bool> {
-        self.at(start).map(|impact| {
-            impact
-                .last_added
-                .is_some_and(|line| (start..=end).contains(&line))
-        })
+        self.function(start, end)
+            .or_else(|| self.at(start))
+            .map(|impact| {
+                impact
+                    .last_added
+                    .is_some_and(|line| (start..=end).contains(&line))
+            })
     }
 }
 
@@ -123,12 +143,17 @@ pub(crate) fn changed_owner_ranges(
             impacts[id].last_added = Some(last);
         }
     }
-    LocalOwners(
-        ranges
+    LocalOwners {
+        fragments: ranges
             .into_iter()
             .map(|(start, end, id)| (start, (end, impacts[id])))
             .collect(),
-    )
+        functions: owners
+            .iter()
+            .zip(impacts)
+            .map(|(owner, impact)| ((owner.end_line, owner.start_line), impact))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
