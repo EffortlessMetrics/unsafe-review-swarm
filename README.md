@@ -99,9 +99,10 @@ unsafe-review support
 
 `first-pr` writes the standard advisory bundle under `target/unsafe-review/`,
 including `cards.json`, `pr-summary.md`, `github-summary.md`, `cards.sarif`,
-`comment-plan.json`, `witness-plan.md`, and `lsp.json`. The full bundle is 18
-files indexed by `target/unsafe-review/review-kit.json`. It is advisory-only:
-it does not run witnesses, post comments, edit source, or enforce blocking
+`comment-plan.json`, `witness-plan.md`, and `lsp.json`. The manifest
+`target/unsafe-review/review-kit.json` indexes 18 files. The same directory
+also contains `movement.json`. The command runs in advisory mode without
+executing witnesses, posting comments, editing source, or enforcing a blocking
 policy.
 
 For the end-to-end maintainer path from first card to fix, witness receipt, and
