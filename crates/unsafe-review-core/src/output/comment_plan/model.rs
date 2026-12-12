@@ -14,10 +14,10 @@ use std::collections::BTreeSet;
 
 use super::selection::{
     GROUPED_REPETITION_REASON, MAX_COMMENT_BUDGET_REASON,
-    NOT_SELECTED_COVERED_BY_OPERATION_CARD_REASON, OPERATION_FAMILY_BUDGET_REASON,
-    ReviewBudgetReason, actionability, comment_body, coverage_gap, importance_rank,
-    non_selection_reason, owner_card_covered_by_specific_operation, relevance, selection_reason,
-    should_plan_comment, target_feature_grouped_repetition_ids,
+    NOT_SELECTED_COVERED_BY_OPERATION_CARD_REASON, NOT_SELECTED_POLICY_FALLBACK_REASON,
+    OPERATION_FAMILY_BUDGET_REASON, ReviewBudgetReason, actionability, comment_body, coverage_gap,
+    importance_rank, non_selection_reason, owner_card_covered_by_specific_operation, relevance,
+    selection_reason, should_plan_comment, target_feature_grouped_repetition_ids,
 };
 
 const MAX_PLANNED_COMMENTS: usize = 3;
@@ -40,79 +40,104 @@ pub(super) struct CommentPlan {
     pub(super) trust_boundary: &'static str,
 }
 
+pub(super) enum Decision {
+    Selected(String),
+    NotSelected(ReviewBudgetReason),
+    NotEligible,
+}
+
+/// Decide once per output surface, without building the full plan to project
+/// coverage statuses. Keep the prepared body only for selected cards.
+pub(super) fn plan(output: &AnalyzeOutput) -> Vec<(&ReviewCard, Decision)> {
+    // Partition cards into eligible and ineligible.
+    // Eligible candidates are sorted by importance before the family/obligation
+    // dedup and budget cap are applied, so the highest-importance unique card
+    // per family fills each budget slot rather than the first one in file order.
+    // The global card order (output.cards = file/line) is preserved for all
+    // other output surfaces; only the comment-plan candidate selection re-ranks.
+    let (all_eligible, ineligible): (Vec<&ReviewCard>, Vec<&ReviewCard>) = output
+        .cards
+        .iter()
+        .partition(|card| should_plan_comment(card));
+
+    // Group repetitions only within the eligible subset.
+    let repetition_omitted = target_feature_grouped_repetition_ids(output);
+    let (repetitive, mut eligible): (Vec<&ReviewCard>, Vec<&ReviewCard>) = all_eligible
+        .into_iter()
+        .partition(|card| repetition_omitted.contains(card.id.0.as_str()));
+    eligible.sort_by(|a, b| {
+        importance_rank(a)
+            .cmp(&importance_rank(b))
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
+
+    let mut keys = BTreeSet::new();
+    let mut anchors = BTreeSet::new();
+    let mut decisions = Vec::with_capacity(output.cards.len());
+    for card in eligible {
+        let key = comment_budget_key(card);
+        let anchor = (
+            path_display(&card.site.location.file),
+            card.site.location.line,
+        );
+        if keys.len() < MAX_PLANNED_COMMENTS
+            && !keys.contains(&key)
+            && !anchors.contains(&anchor)
+            && let Some(body) = comment_body(card)
+        {
+            keys.insert(key);
+            anchors.insert(anchor);
+            decisions.push((card, Decision::Selected(body)));
+        } else {
+            decisions.push((
+                card,
+                Decision::NotSelected(NOT_SELECTED_POLICY_FALLBACK_REASON),
+            ));
+        }
+    }
+    // A later card at a different location may still fill a family slot.
+    // Explain omissions against the completed set of selected comments.
+    for (card, choice) in &mut decisions {
+        if let Decision::NotSelected(reason) = choice {
+            if keys.contains(&comment_budget_key(card)) {
+                *reason = OPERATION_FAMILY_BUDGET_REASON;
+            } else if keys.len() == MAX_PLANNED_COMMENTS {
+                *reason = MAX_COMMENT_BUDGET_REASON;
+            }
+        }
+    }
+    decisions.extend(
+        ineligible
+            .into_iter()
+            .map(|card| (card, Decision::NotEligible)),
+    );
+    decisions.extend(
+        repetitive
+            .into_iter()
+            .map(|card| (card, Decision::NotSelected(GROUPED_REPETITION_REASON))),
+    );
+    decisions
+}
+
 impl From<&AnalyzeOutput> for CommentPlan {
     fn from(output: &AnalyzeOutput) -> Self {
         let mut comments = Vec::new();
         let mut not_selected = Vec::new();
-        let mut selected_budget_keys = BTreeSet::new();
-
-        // Partition cards into eligible and ineligible.
-        // Eligible candidates are sorted by importance before the family/obligation
-        // dedup and budget cap are applied, so the highest-importance unique card
-        // per family fills each budget slot rather than the first one in file order.
-        // The global card order (output.cards = file/line) is preserved for all
-        // other output surfaces; only the comment-plan candidate selection re-ranks.
-        let (all_eligible, ineligible): (Vec<&ReviewCard>, Vec<&ReviewCard>) = output
-            .cards
-            .iter()
-            .partition(|card| should_plan_comment(card));
-
-        // Non-representative ELIGIBLE members of a `target_feature`-
-        // repetition group (issue #1894, applied strictly after
-        // eligibility -- see `selection::target_feature_grouped_repetition_ids`).
-        // At most one eligible member per equivalent group (same file,
-        // class, movement, coverage state, structured unsatisfied-obligation
-        // set, and next action -- architecture/feature literal is metadata,
-        // not identity) competes for a budget slot below, chosen by the same
-        // importance-rank order the budget loop already uses. The rest are
-        // recorded with the `grouped_repetition` reason further down --
-        // never dropped, never merged into the survivor's card, and never
-        // applied to an ineligible sibling (that card keeps its own
-        // canonical `non_selection_reason` instead). Both this function and
-        // `card_statuses` (mod.rs, SPEC-0029 single-truth) call the exact
-        // same `target_feature_grouped_repetition_ids` so a card's
-        // `comment_plan_status` can never drift from its comment-plan.json
-        // disposition.
-        let repetition_omitted = target_feature_grouped_repetition_ids(output);
-        let (repetitive, mut eligible): (Vec<&ReviewCard>, Vec<&ReviewCard>) = all_eligible
-            .into_iter()
-            .partition(|card| repetition_omitted.contains(card.id.0.as_str()));
-        eligible.sort_by(|a, b| {
-            importance_rank(a)
-                .cmp(&importance_rank(b))
-                .then_with(|| a.id.0.cmp(&b.id.0))
-        });
-
-        for card in eligible {
-            let budget_key = comment_budget_key(card);
-            if selected_budget_keys.contains(&budget_key) {
-                not_selected.push(NotSelectedCard::from_reason(
-                    card,
-                    OPERATION_FAMILY_BUDGET_REASON,
-                ));
-            } else if comments.len() < MAX_PLANNED_COMMENTS {
-                selected_budget_keys.insert(budget_key);
-                comments.push(PlannedComment::from(card));
-            } else {
-                not_selected.push(NotSelectedCard::from_reason(
-                    card,
-                    MAX_COMMENT_BUDGET_REASON,
-                ));
-            }
-        }
-        for card in ineligible {
-            let reason = if owner_card_covered_by_specific_operation(card, &output.cards) {
-                NOT_SELECTED_COVERED_BY_OPERATION_CARD_REASON
-            } else {
-                non_selection_reason(card)
+        for (card, decision) in plan(output) {
+            let reason = match decision {
+                Decision::Selected(body) => {
+                    comments.push(PlannedComment::new(card, body));
+                    continue;
+                }
+                Decision::NotSelected(reason) => reason,
+                Decision::NotEligible
+                    if owner_card_covered_by_specific_operation(card, &output.cards) =>
+                {
+                    NOT_SELECTED_COVERED_BY_OPERATION_CARD_REASON
+                }
+                Decision::NotEligible => non_selection_reason(card),
             };
             not_selected.push(NotSelectedCard::from_reason(card, reason));
-        }
-        for card in repetitive {
-            not_selected.push(NotSelectedCard::from_reason(
-                card,
-                GROUPED_REPETITION_REASON,
-            ));
         }
 
         // Compute before moving comments/not_selected into the struct literal.
@@ -221,8 +246,8 @@ pub(super) struct PlannedComment {
     body: String,
 }
 
-impl From<&ReviewCard> for PlannedComment {
-    fn from(card: &ReviewCard) -> Self {
+impl PlannedComment {
+    fn new(card: &ReviewCard, body: String) -> Self {
         let selection_reason = selection_reason(card);
         let repair = CommentPlanRepairMetadata::from(card);
         Self {
@@ -254,7 +279,7 @@ impl From<&ReviewCard> for PlannedComment {
             repair_queue_bucket_reasons: repair.repair_queue_bucket_reasons,
             context_command: repair.context_command,
             trust_boundary: TRUST_BOUNDARY,
-            body: comment_body(card),
+            body,
         }
     }
 }

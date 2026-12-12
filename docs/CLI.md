@@ -249,6 +249,12 @@ and stops before writing the summary or bundle. Use `--format pr-summary`
 for a full standalone report or shorten long manual metadata before retrying
 `first-pr`.
 
+The comment planner selects at most one candidate per file and line.
+If a comment exceeds 220 words, the planner removes repeated descriptions
+of the operation and build steps. The structured fields retain the full
+recipe. If the shorter text still exceeds the limit, the card stays in
+`not_selected` and the next candidate can use the slot.
+
 When imported manual candidates are present, the terminal handoff and
 `review-kit.json` also point to `manual-candidates.json`,
 `manual-repair-queue.json`, `tokmd-packets.json`, and copy-only
