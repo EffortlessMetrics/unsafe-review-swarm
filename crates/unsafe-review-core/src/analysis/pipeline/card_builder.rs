@@ -50,7 +50,7 @@ fn guard_missing_message(evidence: &[ObligationEvidence]) -> String {
 }
 
 pub(super) struct CardBuildContext<'a> {
-    pub root: &'a std::path::Path,
+    pub test_reach: &'a evidence::TestReach<'a>,
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
@@ -72,8 +72,7 @@ pub(super) fn build_card(
     let contract = evidence::contract_evidence(&scanned_site);
     let contract_for_classification = operation_contract_override(&scanned_site.operation.family)
         .unwrap_or_else(|| contract.clone());
-    let (static_reach, related_tests) =
-        evidence::reach_evidence(ctx.root, scanned_site.site.owner.as_ref());
+    let (static_reach, related_tests) = ctx.test_reach.evidence(scanned_site.site.owner.as_deref());
     let id =
         super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
     // Probe routes from static reach carry the same commands as the final

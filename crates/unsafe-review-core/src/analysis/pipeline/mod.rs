@@ -9,7 +9,7 @@ use self::action_summary::next_action_summary;
 use self::card_identity::unsafe_call_path;
 use self::input_loading::{load_diff_index, package_name};
 use self::summary::summarize;
-use super::{receipts, scanner};
+use super::{evidence, receipts, scanner};
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
     PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope,
@@ -187,6 +187,12 @@ fn analyze_with_receipts(
         (BTreeSet::new(), BTreeSet::new())
     };
 
+    let test_files = if input.include_unchanged_tests {
+        &all_rust_files
+    } else {
+        &candidate_files
+    };
+    let test_reach = evidence::TestReach::new(&input.root, test_files);
     let mut cards = Vec::new();
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
@@ -243,7 +249,7 @@ fn analyze_with_receipts(
         }
         files_scanned += 1;
         let mut build_ctx = card_builder::CardBuildContext {
-            root: &input.root,
+            test_reach: &test_reach,
             package: &package,
             receipt_index: &receipt_index,
             policy_state: &policy_state,
