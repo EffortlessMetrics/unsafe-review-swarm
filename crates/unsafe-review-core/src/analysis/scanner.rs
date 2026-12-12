@@ -1553,12 +1553,10 @@ fn syntax_detection_text(compact: &str) -> String {
     normalize_call_spacing(line_for_text_detection(compact, &mut state).trim())
 }
 
-fn site_key(
-    line: usize,
-    kind: &UnsafeSiteKind,
-    family: &OperationFamily,
-) -> (usize, String, String) {
-    (line, kind.as_str().to_string(), family.as_str().to_string())
+type SiteKey = (usize, &'static str, &'static str);
+
+fn site_key(line: usize, kind: &UnsafeSiteKind, family: &OperationFamily) -> SiteKey {
+    (line, kind.as_str(), family.as_str())
 }
 
 fn visibility_for_snippet(snippet: &str) -> &'static str {

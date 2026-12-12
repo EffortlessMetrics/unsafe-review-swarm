@@ -225,9 +225,11 @@ pub(super) fn syntax_site(
     };
     let changed = match local {
         Some((false, _)) => return None,
-        Some((true, added)) => {
-            added && (detected.kind == UnsafeSiteKind::UnsafeFn || on_added_line())
-        }
+        Some((true, added)) if detected.kind == UnsafeSiteKind::UnsafeFn => added,
+        // The owner determines inclusion. The operation has its own line:
+        // removing comment markers or shortening an operand can introduce
+        // a finding even though the replacement added no bytes.
+        Some((true, _)) => on_added_line(),
         None if site_in_scope(
             diff,
             repo_mode,

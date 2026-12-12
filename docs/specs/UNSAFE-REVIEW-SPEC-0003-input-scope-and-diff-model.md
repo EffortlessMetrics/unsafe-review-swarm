@@ -75,7 +75,12 @@ A removed guard belongs to its original function even if a nested item
 immediately follows it. For syntax-detected operations the parsed
 function bounds also disambiguate an operation that follows a nested
 helper on the same line. Local, repository and external diff review use
-the same parsed owner. A corrected owner can change the card ID. Review
+the same parsed owner. An operation on a replacement line counts as
+changed even when the edit only removed bytes, such as comment markers.
+Removing a guard on a different line keeps the surviving operation
+unchanged. Functions on a shared line retain separate syntax findings
+even when both functions contain the same operation family.
+A corrected owner can change the card ID. Review
 the current finding before updating a baseline or reusing prior evidence.
 Line comparisons normalize CRLF. The identity covers the original bytes.
 

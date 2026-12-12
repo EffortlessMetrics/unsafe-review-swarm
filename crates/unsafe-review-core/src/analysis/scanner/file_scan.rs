@@ -85,7 +85,7 @@ pub(crate) fn scan_text(
         &lines,
         syntax_sites,
         &syntax_index,
-        &mut seen,
+        &seen,
     ));
     out.extend(js_buffer_reentry::detect_js_buffer_reentry_sites(
         rel, diff, repo_mode, &lines,

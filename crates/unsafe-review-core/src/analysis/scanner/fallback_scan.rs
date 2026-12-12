@@ -15,7 +15,7 @@ pub(super) fn sites(
     repo_mode: bool,
     lines: &[&str],
     dispatch: &mut super::disposition::FallbackDispatch<'_>,
-    seen: &mut BTreeSet<(usize, String, String)>,
+    seen: &mut BTreeSet<super::SiteKey>,
 ) -> Vec<ScannedSite> {
     let syntax_sites: &[_] = dispatch.syntax_sites;
     let syntax_index = dispatch.syntax_index;
@@ -113,19 +113,24 @@ pub(super) fn sites(
         {
             continue;
         }
-        if fallback_is_shadowed_by_syntax(FallbackShadowInput {
-            lines,
-            syntax_sites,
-            syntax_index,
-            idx,
-            line_no,
-            detection_trimmed,
-            kind: &kind,
-            family: &family,
-        }) {
+        // A whole-line fallback cannot identify which of several
+        // functions owns a finding. Defer to the parsed sites.
+        let key = site_key(line_no, &kind, &family);
+        if syntax_index.shares_key(key)
+            || fallback_is_shadowed_by_syntax(FallbackShadowInput {
+                lines,
+                syntax_sites,
+                syntax_index,
+                idx,
+                line_no,
+                detection_trimmed,
+                kind: &kind,
+                family: &family,
+            })
+        {
             continue;
         }
-        seen.insert(site_key(line_no, &kind, &family));
+        seen.insert(key);
         if let Some(site) = scan_site::fallback_site(scan_site::FallbackSiteInput {
             rel,
             diff,

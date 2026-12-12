@@ -326,6 +326,80 @@ fn adding_a_function_to_an_existing_file_introduces_its_operations() -> Result<(
 }
 
 #[test]
+fn deleting_bytes_can_introduce_a_parsed_operation() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-activated-operation")?;
+    let file = root.join("src/lib.rs");
+    let before = concat!(
+        "pub fn uncomment(p: *const u8) {\n    // unsafe { let _ = *p; }\n}\n",
+        "pub fn change(p: *const u8, p2: *const u8) -> u8 {\n    unsafe { *p2 }\n}\n",
+    );
+    fs::write(&file, before)?;
+    run_git(&root, &["commit", "-qam", "before"])?;
+    fs::write(&file, before.replace("// ", "").replace("*p2", "*p"))?;
+    for scope in ["--unstaged", "--worktree", "--staged"] {
+        if scope == "--staged" {
+            run_git(&root, &["add", "src/lib.rs"])?;
+        }
+        let work = work_json(&root, scope)?;
+        let index = agent_index(&root, &[scope])?;
+        let tasks = index["tasks"].as_array().ok_or("missing tasks")?;
+        assert_eq!(tasks.len(), 2, "{scope}");
+        assert_eq!(work["summary"]["new_gaps"], 2, "{scope}");
+        assert!(tasks.iter().all(|t| t["changed"] == true));
+    }
+    Ok(())
+}
+
+#[test]
+fn same_family_operations_do_not_hide_an_edited_owner() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("snapshot-shared-operations")?;
+    let file = root.join("src/lib.rs");
+    let before = concat!(
+        "fn a(p: *const u8) -> u8 { unsafe { *p } } fn b(q: *const u8) -> u8 { 0 }\n",
+        "fn outer(q: *const u8) -> u8 {\n",
+        "    fn inner(p: *const u8) -> u8 { unsafe { *p } } 0\n",
+        "}\n",
+    );
+    fs::write(&file, before)?;
+    run_git(&root, &["commit", "-qam", "before"])?;
+    fs::write(&file, before.replace(" 0", " unsafe { *q }"))?;
+    let full = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .args(["unsafe-review", "repo", "--root"])
+            .arg(&root)
+            .arg("--json"),
+    )?;
+    let repo: Value = serde_json::from_slice(&full.stdout)?;
+    let all = repo["cards"].as_array().ok_or("missing full scan")?;
+    assert_eq!(all.len(), 4);
+    for scope in ["--unstaged", "--worktree", "--staged"] {
+        if scope == "--staged" {
+            run_git(&root, &["add", "src/lib.rs"])?;
+        }
+        let work = work_json(&root, scope)?;
+        let index = agent_index(&root, &[scope])?;
+        let cards = work["cards"].as_array().ok_or("missing cards")?;
+        let tasks = index["tasks"].as_array().ok_or("missing tasks")?;
+        assert_eq!(tasks.len(), 2, "{scope}");
+        assert_eq!(cards.len(), 2, "{scope}");
+        for name in ["b", "outer"] {
+            let card = cards
+                .iter()
+                .find(|c| c["site"]["owner"] == name)
+                .ok_or("missing owner")?;
+            assert_eq!(card["site"]["snippet"], "*q");
+            assert!(all.iter().any(|c| c["id"] == card["id"]));
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t["card_id"] == card["id"] && t["changed"] == true)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unstaged_does_not_inherit_the_adjacent_staged_function() -> Result<(), Box<dyn Error>> {
     let (_temp, root) = work_fixture_repo("snapshot-adjacent")?;
     fs::write(root.join("src/lib.rs"), STAGED)?;
