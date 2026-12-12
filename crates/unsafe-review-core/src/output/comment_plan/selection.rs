@@ -77,6 +77,7 @@ fn gap_severity_rank(card: &ReviewCard) -> u8 {
 }
 
 const PLAN_BOUNDARY: &str = "Plan boundary: artifact-only inline comment candidate; unsafe-review did not post this comment, run witnesses, or make a policy decision.";
+const COMPACT_REVIEWCARD_TRUST_BOUNDARY: &str = "Static unsafe contract review only. Not memory-safety proof, not UB-free status, not Miri-clean status, not site-execution proof.";
 
 /// Maximum word count for a comment-plan comment body.
 ///
@@ -509,7 +510,7 @@ fn render_body(card: &ReviewCard, compact: bool) -> String {
     body.push_str("\n\n");
     body.push_str("Trust boundary: ");
     body.push_str(if compact {
-        "Static unsafe contract review only. Not memory-safety proof, not UB-free status, not Miri-clean status, not site-execution proof."
+        COMPACT_REVIEWCARD_TRUST_BOUNDARY
     } else {
         REVIEWCARD_TRUST_BOUNDARY
     });
