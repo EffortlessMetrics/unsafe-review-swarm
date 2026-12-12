@@ -194,7 +194,7 @@ pub(super) fn syntax_site(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
-    detected: DetectedSyntaxSite,
+    detected: DetectedSyntaxSite<'_>,
 ) -> ScannedSite {
     let in_scope = site_in_scope(
         diff,
@@ -215,8 +215,8 @@ pub(super) fn syntax_site(
 
     let idx = detected.line.saturating_sub(1);
     let owner = syntax_owner(&detected, lines, idx);
-    let visibility = visibility_for_snippet(&detected.source_snippet).to_string();
-    let public_api_surface = is_public_api_surface(&detected.kind, &detected.source_snippet);
+    let visibility = visibility_for_snippet(detected.source_snippet).to_string();
+    let public_api_surface = is_public_api_surface(&detected.kind, detected.source_snippet);
     let context_before = context_before_site(lines, idx);
     let is_ffi_call = detected.kind == UnsafeSiteKind::FfiCall;
     let bound_name = if is_ffi_call {

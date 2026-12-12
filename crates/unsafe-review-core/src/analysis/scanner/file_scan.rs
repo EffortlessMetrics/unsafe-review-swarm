@@ -50,7 +50,7 @@ pub(crate) fn scan_file(
     let abs = root.join(rel);
     let text =
         fs::read_to_string(&abs).map_err(|err| format!("read {} failed: {err}", abs.display()))?;
-    let parsed = super::super::syntax::parse_source(text);
+    let parsed = super::super::syntax::parse_source(&text);
     let lines: Vec<&str> = parsed.text.lines().collect();
     let masked = masked_lines(&lines);
     let extern_names = extern_fn_names(&lines);
@@ -58,7 +58,7 @@ pub(crate) fn scan_file(
     let local_static_muts = static_mut_names(&lines);
     let local_modules = local_module_names(&lines);
     let unions = union_declarations(&lines);
-    let (syntax_sites, nonnull) = detect_syntax_sites(
+    let (syntax_sites, nonnull, syntax_index) = detect_syntax_sites(
         &parsed,
         &extern_names,
         &extern_statics,
@@ -66,7 +66,6 @@ pub(crate) fn scan_file(
         &local_modules,
         &unions,
     );
-    let syntax_index = syntax_scan::SyntaxSiteIndex::new(&parsed, &syntax_sites);
     let mut seen = BTreeSet::new();
 
     let mut dispatch = disposition::FallbackDispatch {

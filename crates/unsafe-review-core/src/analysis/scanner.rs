@@ -22,6 +22,7 @@ use super::vec_operation::vec_operation_family;
 use super::zeroed_operation::zeroed_operation_family;
 use crate::domain::{OperationFamily, SourceLocation, UnsafeOperation, UnsafeSite, UnsafeSiteKind};
 use crate::input::diff::DiffIndex;
+use ra_ap_syntax::SyntaxKind;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -69,7 +70,14 @@ fn contains_any(line: &str, needles: &[&str]) -> bool {
 }
 
 fn one_line(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(value.len());
+    for word in value.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 fn first_non_ws_column(line: &str) -> usize {
@@ -707,7 +715,7 @@ fn is_ident_continue(ch: char) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct DetectedSyntaxSite {
+pub(super) struct DetectedSyntaxSite<'src> {
     line: usize,
     end_line: usize,
     column: usize,
@@ -716,17 +724,21 @@ pub(super) struct DetectedSyntaxSite {
     kind: UnsafeSiteKind,
     family: OperationFamily,
     card_snippet: String,
-    source_snippet: String,
+    source_snippet: &'src str,
 }
 
-fn detect_syntax_sites(
-    parsed: &ParsedSource,
+fn detect_syntax_sites<'src>(
+    parsed: &ParsedSource<'src>,
     extern_names: &BTreeSet<String>,
     extern_statics: &ExternStaticNames,
     local_static_muts: &BTreeSet<String>,
     local_modules: &BTreeSet<String>,
     unions: &UnionDeclarations,
-) -> (Vec<DetectedSyntaxSite>, disposition::NonNullDecisions) {
+) -> (
+    Vec<DetectedSyntaxSite<'src>>,
+    disposition::NonNullDecisions,
+    syntax_scan::SyntaxSiteIndex,
+) {
     let mut sites = Vec::new();
     let unsafe_block_ranges = unsafe_block_ranges(parsed);
     let unsafe_fn_ranges = unsafe_fn_ranges(parsed);
@@ -740,7 +752,7 @@ fn detect_syntax_sites(
     for fact in &parsed.nodes {
         let Some((kind, family)) = detect_syntax_site(SyntaxSiteCtx {
             fact,
-            source: &parsed.text,
+            source: parsed.text,
             unsafe_block_ranges: &unsafe_block_ranges,
             unsafe_fn_ranges: &unsafe_fn_ranges,
             operation_block_ranges: &operation_block_ranges,
@@ -753,8 +765,7 @@ fn detect_syntax_sites(
         }) else {
             continue;
         };
-        let _span_len = fact.end.saturating_sub(fact.start);
-        let card_snippet = card_snippet_for(fact, &kind, &family, &parsed.text);
+        let card_snippet = card_snippet_for(fact, &kind, &family, parsed.text);
         sites.push(DetectedSyntaxSite {
             line: fact.line,
             end_line: fact.line + fact.snippet.lines().count().saturating_sub(1),
@@ -764,7 +775,7 @@ fn detect_syntax_sites(
             kind,
             family,
             card_snippet,
-            source_snippet: fact.snippet.clone(),
+            source_snippet: fact.snippet,
         });
     }
     sites = without_parent_duplicate_operations(sites);
@@ -773,10 +784,22 @@ fn detect_syntax_sites(
             .cmp(&right.line)
             .then(left.column.cmp(&right.column))
     });
-    (sites, nonnull)
+    let operation_lines = parsed
+        .nodes
+        .iter()
+        .filter(|fact| {
+            fact.kind == SyntaxKind::BLOCK_EXPR
+                && operation_block_ranges.contains(&(fact.start, fact.end))
+        })
+        .map(|fact| fact.line)
+        .collect();
+    let index = syntax_scan::SyntaxSiteIndex::new(&sites, operation_lines);
+    (sites, nonnull, index)
 }
 
-fn without_parent_duplicate_operations(sites: Vec<DetectedSyntaxSite>) -> Vec<DetectedSyntaxSite> {
+fn without_parent_duplicate_operations(
+    sites: Vec<DetectedSyntaxSite<'_>>,
+) -> Vec<DetectedSyntaxSite<'_>> {
     let mut operation_indices: Vec<usize> = sites
         .iter()
         .enumerate()
@@ -820,17 +843,17 @@ fn without_parent_duplicate_operations(sites: Vec<DetectedSyntaxSite>) -> Vec<De
         .collect()
 }
 
-fn syntax_owner(site: &DetectedSyntaxSite, lines: &[&str], idx: usize) -> Option<String> {
+fn syntax_owner(site: &DetectedSyntaxSite<'_>, lines: &[&str], idx: usize) -> Option<String> {
     match site.kind {
-        UnsafeSiteKind::UnsafeFn => parse_fn_name(&site.source_snippet),
-        UnsafeSiteKind::UnsafeTrait => parse_trait_name(&site.source_snippet),
+        UnsafeSiteKind::UnsafeFn => parse_fn_name(site.source_snippet),
+        UnsafeSiteKind::UnsafeTrait => parse_trait_name(site.source_snippet),
         UnsafeSiteKind::UnsafeImpl
         | UnsafeSiteKind::UnsafeImplSend
-        | UnsafeSiteKind::UnsafeImplSync => parse_impl_owner(&site.source_snippet),
+        | UnsafeSiteKind::UnsafeImplSync => parse_impl_owner(site.source_snippet),
         UnsafeSiteKind::ExternBlock => {
-            parse_fn_name(&site.source_snippet).or_else(|| find_extern_block_owner(lines, idx))
+            parse_fn_name(site.source_snippet).or_else(|| find_extern_block_owner(lines, idx))
         }
-        UnsafeSiteKind::StaticMut => parse_static_mut_name(&site.source_snippet),
+        UnsafeSiteKind::StaticMut => parse_static_mut_name(site.source_snippet),
         UnsafeSiteKind::Operation if site.family == OperationFamily::TargetFeature => {
             find_following_fn_owner(lines, idx)
         }
@@ -840,7 +863,7 @@ fn syntax_owner(site: &DetectedSyntaxSite, lines: &[&str], idx: usize) -> Option
 }
 
 fn syntax_site_covers_fallback(
-    syntax_sites: &[DetectedSyntaxSite],
+    syntax_sites: &[DetectedSyntaxSite<'_>],
     line: usize,
     kind: &UnsafeSiteKind,
     family: &OperationFamily,
@@ -875,7 +898,7 @@ fn syntax_site_covers_fallback(
 }
 
 fn syntax_operation_covers_fallback(
-    syntax_sites: &[DetectedSyntaxSite],
+    syntax_sites: &[DetectedSyntaxSite<'_>],
     line: usize,
     family: &OperationFamily,
 ) -> bool {
@@ -958,7 +981,7 @@ fn syntax_site_uses_exact_range(kind: &UnsafeSiteKind) -> bool {
 }
 
 struct SyntaxSiteCtx<'a> {
-    fact: &'a SyntaxNodeFact,
+    fact: &'a SyntaxNodeFact<'a>,
     source: &'a str,
     unsafe_block_ranges: &'a [(usize, usize)],
     unsafe_fn_ranges: &'a [(usize, usize)],
@@ -985,10 +1008,16 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         unions,
         nonnull,
     } = ctx;
-    if !syntax_kind_can_be_unsafe_site(&fact.kind) {
+    if matches!(fact.kind, SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR)
+        || (fact.kind == SyntaxKind::BLOCK_EXPR && !starts_unsafe_block(fact.snippet))
+        || (matches!(
+            fact.kind,
+            SyntaxKind::FN | SyntaxKind::TRAIT | SyntaxKind::IMPL
+        ) && !fact.snippet.contains("unsafe"))
+    {
         return None;
     }
-    let compact = compact_whitespace(&fact.snippet);
+    let compact = one_line(fact.snippet);
     if compact.starts_with("//") {
         return None;
     }
@@ -1001,7 +1030,7 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
     let masked_compact_for_ffi = || syntax_detection_text(&compact);
     // Bare extern-static family for this block, computed once and skipped
     // entirely when the file declares no extern statics.
-    let extern_static_family = (fact.kind == "BLOCK_EXPR"
+    let extern_static_family = (fact.kind == SyntaxKind::BLOCK_EXPR
         && (!extern_statics.immutable.is_empty() || !extern_statics.mutable.is_empty())
         && compact.starts_with("unsafe {")
         && !operation_block_ranges.contains(&(fact.start, fact.end)))
@@ -1015,7 +1044,7 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
     .flatten();
     // Bare file-local `static mut` family for this block, computed once and
     // skipped entirely when the file declares no file-local `static mut`.
-    let local_static_mut_family = (fact.kind == "BLOCK_EXPR"
+    let local_static_mut_family = (fact.kind == SyntaxKind::BLOCK_EXPR
         && !local_static_muts.is_empty()
         && compact.starts_with("unsafe {")
         && !operation_block_ranges.contains(&(fact.start, fact.end)))
@@ -1027,21 +1056,21 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         )
     })
     .flatten();
-    let union_field_family = (fact.kind == "BLOCK_EXPR"
+    let union_field_family = (fact.kind == SyntaxKind::BLOCK_EXPR
         && !unions.is_empty()
         && compact.starts_with("unsafe {")
         && !operation_block_ranges.contains(&(fact.start, fact.end)))
     .then(|| union_field_use_family(&masked_compact_for_ffi(), unions, source, fact.start))
     .flatten();
-    match fact.kind.as_str() {
-        "FN" if declaration.contains("unsafe fn") => {
+    match fact.kind {
+        SyntaxKind::FN if declaration.contains("unsafe fn") => {
             Some((UnsafeSiteKind::UnsafeFn, OperationFamily::UnsafeDeclaration))
         }
-        "TRAIT" if declaration.contains("unsafe trait") => Some((
+        SyntaxKind::TRAIT if declaration.contains("unsafe trait") => Some((
             UnsafeSiteKind::UnsafeTrait,
             OperationFamily::UnsafeDeclaration,
         )),
-        "IMPL"
+        SyntaxKind::IMPL
             if declaration.contains("unsafe impl")
                 && parse_impl_trait_name(declaration).as_deref() == Some("Send") =>
         {
@@ -1050,7 +1079,7 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
                 OperationFamily::UnsafeImplSendSync,
             ))
         }
-        "IMPL"
+        SyntaxKind::IMPL
             if declaration.contains("unsafe impl")
                 && parse_impl_trait_name(declaration).as_deref() == Some("Sync") =>
         {
@@ -1059,16 +1088,16 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
                 OperationFamily::UnsafeImplSendSync,
             ))
         }
-        "IMPL" if declaration.contains("unsafe impl") => {
+        SyntaxKind::IMPL if declaration.contains("unsafe impl") => {
             Some((UnsafeSiteKind::UnsafeImpl, OperationFamily::Unknown))
         }
-        "EXTERN_BLOCK" if compact.contains("extern") => {
+        SyntaxKind::EXTERN_BLOCK if compact.contains("extern") => {
             Some((UnsafeSiteKind::ExternBlock, OperationFamily::Ffi))
         }
-        "STATIC" if compact.contains("static mut") => {
+        SyntaxKind::STATIC if compact.contains("static mut") => {
             Some((UnsafeSiteKind::StaticMut, OperationFamily::StaticMut))
         }
-        "BLOCK_EXPR"
+        SyntaxKind::BLOCK_EXPR
             if compact.starts_with("unsafe {")
                 && !operation_block_ranges.contains(&(fact.start, fact.end))
                 && ffi_boundary_applicability(
@@ -1085,29 +1114,29 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
         {
             Some((UnsafeSiteKind::FfiCall, OperationFamily::Ffi))
         }
-        "BLOCK_EXPR" if extern_static_family.is_some() => {
+        SyntaxKind::BLOCK_EXPR if extern_static_family.is_some() => {
             extern_static_family.map(|family| (UnsafeSiteKind::Operation, family))
         }
-        "BLOCK_EXPR" if local_static_mut_family.is_some() => {
+        SyntaxKind::BLOCK_EXPR if local_static_mut_family.is_some() => {
             local_static_mut_family.map(|family| (UnsafeSiteKind::Operation, family))
         }
-        "BLOCK_EXPR" if union_field_family.is_some() => {
+        SyntaxKind::BLOCK_EXPR if union_field_family.is_some() => {
             union_field_family.map(|family| (UnsafeSiteKind::Operation, family))
         }
-        "BLOCK_EXPR"
+        SyntaxKind::BLOCK_EXPR
             if compact.starts_with("unsafe {")
                 && !operation_block_ranges.contains(&(fact.start, fact.end))
                 && unsafe_block_contains_call(&compact) =>
         {
             Some((UnsafeSiteKind::Operation, OperationFamily::UnsafeFnCall))
         }
-        "BLOCK_EXPR"
+        SyntaxKind::BLOCK_EXPR
             if is_unknown_unsafe_block(&compact)
                 && !operation_block_ranges.contains(&(fact.start, fact.end)) =>
         {
             Some((UnsafeSiteKind::UnsafeBlock, OperationFamily::Unknown))
         }
-        "PREFIX_EXPR"
+        SyntaxKind::PREFIX_EXPR
             if is_raw_pointer_deref(&compact)
                 && !deref_operand_is_get_unchecked_call(&compact)
                 && is_inside_range(fact, unsafe_block_ranges) =>
@@ -1119,7 +1148,7 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
             };
             Some((UnsafeSiteKind::Operation, family))
         }
-        "CALL_EXPR" | "METHOD_CALL_EXPR" | "MACRO_EXPR" => {
+        SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
             let result = detect_site(&syntax_detection_text(&compact));
             // Gate bare-name call-site families on syntactic unsafe scope.
             // These operations are only legal inside `unsafe { }` blocks or `unsafe fn`
@@ -1178,21 +1207,6 @@ fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, Operati
     }
 }
 
-fn syntax_kind_can_be_unsafe_site(kind: &str) -> bool {
-    matches!(
-        kind,
-        "FN" | "TRAIT"
-            | "IMPL"
-            | "EXTERN_BLOCK"
-            | "STATIC"
-            | "BLOCK_EXPR"
-            | "PREFIX_EXPR"
-            | "CALL_EXPR"
-            | "METHOD_CALL_EXPR"
-            | "MACRO_EXPR"
-    )
-}
-
 fn declaration_prefix(compact: &str) -> &str {
     compact
         .split_once('{')
@@ -1200,12 +1214,12 @@ fn declaration_prefix(compact: &str) -> &str {
 }
 
 fn card_snippet_for(
-    fact: &SyntaxNodeFact,
+    fact: &SyntaxNodeFact<'_>,
     kind: &UnsafeSiteKind,
     family: &OperationFamily,
     source: &str,
 ) -> String {
-    let compact = compact_whitespace(&fact.snippet);
+    let compact = one_line(fact.snippet);
     match kind {
         UnsafeSiteKind::UnsafeBlock => "unsafe {".to_string(),
         UnsafeSiteKind::UnsafeFn
@@ -1220,7 +1234,7 @@ fn card_snippet_for(
             }),
         UnsafeSiteKind::Operation if family == &OperationFamily::RawPointerWrite => {
             source_line_at(source, fact.start)
-                .map(|line| compact_whitespace(line.trim()))
+                .map(|line| one_line(line.trim()))
                 .filter(|line| !line.is_empty())
                 .unwrap_or_else(|| normalize_call_spacing(&compact))
         }
@@ -1356,7 +1370,7 @@ fn paren_depth(text: &str) -> usize {
     depth
 }
 
-fn prefix_deref_is_assignment_target(fact: &SyntaxNodeFact, source: &str) -> bool {
+fn prefix_deref_is_assignment_target(fact: &SyntaxNodeFact<'_>, source: &str) -> bool {
     let Some(rest) = source.get(fact.end..) else {
         return false;
     };
@@ -1460,13 +1474,18 @@ fn line_contains_anchored_ptr_path(line: &str, suffix: &str) -> bool {
     false
 }
 
-fn unsafe_block_ranges(parsed: &ParsedSource) -> Vec<(usize, usize)> {
+// Equivalent to checking the whitespace-normalized prefix without
+// allocating a copy of every ordinary block body.
+fn starts_unsafe_block(snippet: &str) -> bool {
+    let mut words = snippet.split_whitespace();
+    words.next() == Some("unsafe") && words.next().is_some_and(|word| word.starts_with('{'))
+}
+
+fn unsafe_block_ranges(parsed: &ParsedSource<'_>) -> Vec<(usize, usize)> {
     parsed
         .nodes
         .iter()
-        .filter(|fact| {
-            fact.kind == "BLOCK_EXPR" && compact_whitespace(&fact.snippet).starts_with("unsafe {")
-        })
+        .filter(|fact| fact.kind == SyntaxKind::BLOCK_EXPR && starts_unsafe_block(fact.snippet))
         .map(|fact| (fact.start, fact.end))
         .collect()
 }
@@ -1474,53 +1493,47 @@ fn unsafe_block_ranges(parsed: &ParsedSource) -> Vec<(usize, usize)> {
 /// Byte ranges of `unsafe fn` declarations.  Used to determine whether a call
 /// expression is inside an unsafe fn body, where raw-pointer arithmetic is legal
 /// even without a nested `unsafe { }` block.
-fn unsafe_fn_ranges(parsed: &ParsedSource) -> Vec<(usize, usize)> {
+fn unsafe_fn_ranges(parsed: &ParsedSource<'_>) -> Vec<(usize, usize)> {
     parsed
         .nodes
         .iter()
         .filter(|fact| {
-            fact.kind == "FN" && compact_whitespace(&fact.snippet).contains("unsafe fn ")
+            fact.kind == SyntaxKind::FN
+                && fact.snippet.contains("unsafe")
+                && one_line(fact.snippet).contains("unsafe fn ")
         })
         .map(|fact| (fact.start, fact.end))
         .collect()
 }
 
 fn operation_block_ranges(
-    parsed: &ParsedSource,
+    parsed: &ParsedSource<'_>,
     unsafe_block_ranges: &[(usize, usize)],
 ) -> BTreeSet<(usize, usize)> {
     parsed
         .nodes
         .iter()
-        .filter(|fact| syntax_operation_in_unsafe_block(fact, unsafe_block_ranges))
-        .filter_map(|fact| containing_range(fact, unsafe_block_ranges))
-        .collect()
-}
-
-fn operation_block_start_lines(parsed: &ParsedSource) -> BTreeSet<usize> {
-    let unsafe_block_ranges = unsafe_block_ranges(parsed);
-    let operation_block_ranges = operation_block_ranges(parsed, &unsafe_block_ranges);
-    parsed
-        .nodes
-        .iter()
         .filter(|fact| {
-            fact.kind == "BLOCK_EXPR" && operation_block_ranges.contains(&(fact.start, fact.end))
+            matches!(
+                fact.kind,
+                SyntaxKind::PREFIX_EXPR
+                    | SyntaxKind::CALL_EXPR
+                    | SyntaxKind::METHOD_CALL_EXPR
+                    | SyntaxKind::MACRO_EXPR
+            )
         })
-        .map(|fact| fact.line)
+        .filter_map(|fact| {
+            let range = containing_range(fact, unsafe_block_ranges)?;
+            is_syntax_operation(fact).then_some(range)
+        })
         .collect()
 }
 
-fn syntax_operation_in_unsafe_block(
-    fact: &SyntaxNodeFact,
-    unsafe_block_ranges: &[(usize, usize)],
-) -> bool {
-    if !is_inside_range(fact, unsafe_block_ranges) {
-        return false;
-    }
-    let compact = compact_whitespace(&fact.snippet);
-    match fact.kind.as_str() {
-        "PREFIX_EXPR" => is_raw_pointer_deref(&compact),
-        "CALL_EXPR" | "METHOD_CALL_EXPR" | "MACRO_EXPR" => {
+fn is_syntax_operation(fact: &SyntaxNodeFact<'_>) -> bool {
+    let compact = one_line(fact.snippet);
+    match fact.kind {
+        SyntaxKind::PREFIX_EXPR => is_raw_pointer_deref(&compact),
+        SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::MACRO_EXPR => {
             matches!(
                 detect_site(&syntax_detection_text(&compact)),
                 Some((UnsafeSiteKind::Operation, _family))
@@ -1530,21 +1543,18 @@ fn syntax_operation_in_unsafe_block(
     }
 }
 
-fn containing_range(fact: &SyntaxNodeFact, ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+fn containing_range(
+    fact: &SyntaxNodeFact<'_>,
+    ranges: &[(usize, usize)],
+) -> Option<(usize, usize)> {
     ranges
         .iter()
         .copied()
         .find(|(start, end)| fact.start >= *start && fact.end <= *end)
 }
 
-fn is_inside_range(fact: &SyntaxNodeFact, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|(start, end)| fact.start >= *start && fact.end <= *end)
-}
-
-fn compact_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+fn is_inside_range(fact: &SyntaxNodeFact<'_>, ranges: &[(usize, usize)]) -> bool {
+    containing_range(fact, ranges).is_some()
 }
 
 fn normalize_call_spacing(text: &str) -> String {
@@ -1565,7 +1575,7 @@ fn site_key(
 }
 
 fn visibility_for_snippet(snippet: &str) -> &'static str {
-    let compact = compact_whitespace(snippet);
+    let compact = one_line(snippet);
     if is_restricted_pub_visibility(&compact) {
         // pub(crate), pub(super), pub(in path) — visible within the crate or
         // module but not part of the public API surface.
@@ -1603,7 +1613,7 @@ fn is_public_api_surface(kind: &UnsafeSiteKind, snippet: &str) -> bool {
     // Only unrestricted `pub` is the public API surface.  `pub(crate)`,
     // `pub(super)`, and `pub(in …)` are restricted-visibility and must not be
     // reported as public API.
-    let compact = compact_whitespace(snippet);
+    let compact = one_line(snippet);
     !is_restricted_pub_visibility(&compact)
         && (compact.starts_with("pub ") || compact.contains(" pub "))
 }
@@ -1628,7 +1638,7 @@ mod tests {
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::RawPointerRead,
             card_snippet: "unsafe { ptr.read() }".to_string(),
-            source_snippet: "unsafe { ptr.read() }".to_string(),
+            source_snippet: "unsafe { ptr.read() }",
         };
         let child = DetectedSyntaxSite {
             line: 1,
@@ -1639,7 +1649,7 @@ mod tests {
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::RawPointerRead,
             card_snippet: "ptr.read()".to_string(),
-            source_snippet: "ptr.read()".to_string(),
+            source_snippet: "ptr.read()",
         };
 
         let sites = without_parent_duplicate_operations(vec![parent, child]);
@@ -2333,7 +2343,7 @@ mod tests {
             column: 1,
             kind: UnsafeSiteKind::Operation,
             family: OperationFamily::TargetFeature,
-            source_snippet: "#[target_feature(enable = \"sse2\")]".to_string(),
+            source_snippet: "#[target_feature(enable = \"sse2\")]",
             card_snippet: "#[target_feature(enable = \"sse2\")]".to_string(),
             start: 0,
             end: 0,

@@ -1,5 +1,5 @@
 use super::{ScannedSite, fallback_unsafe_block_contains_specific_operation};
-use super::{operation_block_start_lines, scan_site, site_key};
+use super::{scan_site, site_key};
 use crate::domain::{OperationFamily, UnsafeSiteKind};
 use crate::input::diff::DiffIndex;
 use std::collections::BTreeSet;
@@ -12,15 +12,14 @@ pub(crate) struct SyntaxSiteIndex {
 
 impl SyntaxSiteIndex {
     pub(super) fn new(
-        parsed: &super::ParsedSource,
-        syntax_sites: &[super::DetectedSyntaxSite],
+        syntax_sites: &[super::DetectedSyntaxSite<'_>],
+        operation_block_lines: BTreeSet<usize>,
     ) -> Self {
         let operation_lines = syntax_sites
             .iter()
             .filter(|site| site.kind == UnsafeSiteKind::Operation)
             .map(|site| site.line)
             .collect::<BTreeSet<_>>();
-        let operation_block_lines = operation_block_start_lines(parsed);
         Self {
             operation_lines,
             operation_block_lines,
@@ -44,7 +43,7 @@ pub(super) fn backfill_sites(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
-    syntax_sites: Vec<super::DetectedSyntaxSite>,
+    syntax_sites: Vec<super::DetectedSyntaxSite<'_>>,
     syntax_index: &SyntaxSiteIndex,
     seen: &mut BTreeSet<(usize, String, String)>,
 ) -> Vec<ScannedSite> {

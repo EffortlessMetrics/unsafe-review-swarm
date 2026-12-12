@@ -1,26 +1,46 @@
-use ra_ap_syntax::{AstNode, Edition, SourceFile};
+use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedSource {
-    pub(crate) text: String,
+pub(crate) struct ParsedSource<'src> {
+    pub(crate) text: &'src str,
     pub(crate) parse_errors: Vec<String>,
-    pub(crate) nodes: Vec<SyntaxNodeFact>,
+    pub(crate) nodes: Vec<SyntaxNodeFact<'src>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SyntaxNodeFact {
-    pub(crate) kind: String,
+pub(crate) struct SyntaxNodeFact<'src> {
+    pub(crate) kind: SyntaxKind,
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) line: usize,
     pub(crate) column: usize,
-    pub(crate) snippet: String,
+    pub(crate) snippet: &'src str,
 }
 
-pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
-    let text = text.into();
-    let line_starts = line_starts(&text);
-    let parse = SourceFile::parse(&text, Edition::CURRENT);
+// Only these kinds participate in site detection, syntax-error disposition,
+// or source span checks. Keep spans into the file instead of cloning the
+// full subtree text for every nested syntax node.
+fn needs_fact(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::SOURCE_FILE
+            | SyntaxKind::ERROR
+            | SyntaxKind::FN
+            | SyntaxKind::TRAIT
+            | SyntaxKind::IMPL
+            | SyntaxKind::EXTERN_BLOCK
+            | SyntaxKind::STATIC
+            | SyntaxKind::BLOCK_EXPR
+            | SyntaxKind::PREFIX_EXPR
+            | SyntaxKind::CALL_EXPR
+            | SyntaxKind::METHOD_CALL_EXPR
+            | SyntaxKind::MACRO_EXPR
+    )
+}
+
+pub(crate) fn parse_source(text: &str) -> ParsedSource<'_> {
+    let line_starts = line_starts(text);
+    let parse = SourceFile::parse(text, Edition::CURRENT);
     let parse_errors = parse
         .errors()
         .iter()
@@ -30,18 +50,19 @@ pub(crate) fn parse_source(text: impl Into<String>) -> ParsedSource {
     let nodes = tree
         .syntax()
         .descendants()
+        .filter(|node| needs_fact(node.kind()))
         .map(|node| {
             let range = node.text_range();
             let start = text_size_to_usize(range.start());
             let end = text_size_to_usize(range.end());
-            let position = line_column(&text, start, &line_starts);
+            let position = line_column(text, start, &line_starts);
             SyntaxNodeFact {
-                kind: format!("{:?}", node.kind()),
+                kind: node.kind(),
                 start,
                 end,
                 line: position.line,
                 column: position.column,
-                snippet: snippet(&text, start, end),
+                snippet: text.get(start..end).unwrap_or_default(),
             }
         })
         .collect();
@@ -89,11 +110,6 @@ fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
     candidate
 }
 
-fn snippet(text: &str, start: usize, end: usize) -> String {
-    text.get(start..end)
-        .map_or_else(String::new, str::to_string)
-}
-
 fn text_size_to_usize(size: ra_ap_syntax::TextSize) -> usize {
     u32::from(size) as usize
 }
@@ -121,8 +137,31 @@ mod tests {
             parsed
                 .nodes
                 .iter()
-                .any(|node| node.kind == "FN" && node.snippet.contains("answer"))
+                .any(|node| node.kind == SyntaxKind::FN && node.snippet.contains("answer"))
         );
+    }
+
+    #[test]
+    fn facts_borrow_only_scanner_relevant_source_ranges() {
+        let source = String::from("fn sample(x: usize) { let y = (x + 1, 2); consume(y); }");
+        let parsed = parse_source(&source);
+        let kinds = parsed
+            .nodes
+            .iter()
+            .map(|node| node.kind)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                SyntaxKind::SOURCE_FILE,
+                SyntaxKind::FN,
+                SyntaxKind::BLOCK_EXPR,
+                SyntaxKind::CALL_EXPR
+            ]
+        );
+        for fact in parsed.nodes {
+            assert!(std::ptr::eq(fact.snippet, &source[fact.start..fact.end]));
+        }
     }
 
     #[test]
@@ -130,11 +169,9 @@ mod tests {
         let parsed =
             parse_source("fn outer() {\n    unsafe { core::ptr::read(0 as *const u8); }\n}\n");
 
-        let Some(call) = parsed
-            .nodes
-            .iter()
-            .find(|node| node.kind == "CALL_EXPR" && node.snippet.contains("core::ptr::read"))
-        else {
+        let Some(call) = parsed.nodes.iter().find(|node| {
+            node.kind == SyntaxKind::CALL_EXPR && node.snippet.contains("core::ptr::read")
+        }) else {
             return Err("expected a nested call expression node".to_string());
         };
 
@@ -160,7 +197,12 @@ mod tests {
         let parsed = parse_source("pub fn broken( {\n");
 
         assert!(!parsed.parse_errors.is_empty());
-        assert!(parsed.nodes.iter().any(|node| node.kind == "SOURCE_FILE"));
+        assert!(
+            parsed
+                .nodes
+                .iter()
+                .any(|node| node.kind == SyntaxKind::SOURCE_FILE)
+        );
     }
 
     fn unicode_line() -> impl Strategy<Value = String> {
@@ -224,9 +266,9 @@ mod tests {
         #[test]
         fn parsed_node_spans_are_valid_text_slices(chars in proptest::collection::vec(any::<char>(), 0..512)) {
             let text = chars.into_iter().collect::<String>();
-            let parsed = parse_source(text.clone());
+            let parsed = parse_source(&text);
 
-            prop_assert_eq!(parsed.text.as_str(), text.as_str());
+            prop_assert_eq!(parsed.text, text.as_str());
             prop_assert!(!parsed.nodes.is_empty());
 
             for node in &parsed.nodes {
@@ -236,7 +278,7 @@ mod tests {
                 prop_assert!(parsed.text.is_char_boundary(node.end));
                 prop_assert_eq!(
                     parsed.text.get(node.start..node.end),
-                    Some(node.snippet.as_str())
+                    Some(node.snippet)
                 );
                 prop_assert!(node.line >= 1);
                 prop_assert!(node.column >= 1);
