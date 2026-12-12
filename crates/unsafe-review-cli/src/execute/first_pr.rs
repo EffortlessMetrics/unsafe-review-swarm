@@ -9,12 +9,12 @@ use super::{normalize_shell_path, shell_arg};
 use crate::command::{CheckOptions, DiffInput};
 use serde_json::json;
 use unsafe_review_core::{
-    AnalyzeOutput, ManualCandidate, ReviewCard, Scope, manual_candidate_implementer_handoff,
-    project_review_card_confirmation, render_repair_queue,
+    AnalyzeOutput, GITHUB_SUMMARY_WORD_LIMIT, ManualCandidate, ReviewCard, Scope,
+    manual_candidate_implementer_handoff, project_review_card_confirmation,
+    render_compact_github_summary, render_repair_queue,
 };
 
 const MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT: usize = 5;
-const MANUAL_CANDIDATE_GITHUB_QUEUE_LIMIT: usize = 1;
 const REVIEW_CARD_REVIEW_KIT_QUEUE_LIMIT: usize = 5;
 const TOKMD_PACKET_PRESETS: [&str; 5] = [
     "bun-ub-handoff",
@@ -1341,6 +1341,7 @@ pub(super) fn manual_candidate_context_seed_projection(
 pub(super) fn render_first_pr_front_door_artifact(
     artifact_name: &str,
     rendered: String,
+    output: &AnalyzeOutput,
     root: &Path,
     manual_candidates: &[ManualCandidate],
 ) -> String {
@@ -1357,21 +1358,31 @@ pub(super) fn render_first_pr_front_door_artifact(
                 root,
                 manual_candidates,
                 &stable_byte_seed_ledger,
-                MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT,
-                false,
+                ManualPanel::Full,
             ),
         ),
-        "github-summary.md" => insert_before_section(
-            rendered,
-            "## Open next",
-            &render_manual_candidate_front_panel(
-                root,
-                manual_candidates,
-                &stable_byte_seed_ledger,
-                MANUAL_CANDIDATE_GITHUB_QUEUE_LIMIT,
-                true,
-            ),
-        ),
+        "github-summary.md" => {
+            let panel = |style| {
+                render_manual_candidate_front_panel(
+                    root,
+                    manual_candidates,
+                    &stable_byte_seed_ledger,
+                    style,
+                )
+            };
+            let summary =
+                insert_before_section(rendered, "## Open next", &panel(ManualPanel::GitHub));
+            if summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT {
+                return summary;
+            }
+            // Preserve the manual evidence. The short top card refers to the
+            // full reproduction steps, and all commands use the reviewed root.
+            insert_before_section(
+                render_compact_github_summary(output),
+                "## Open next",
+                &panel(ManualPanel::FromRoot),
+            )
+        }
         "witness-plan.md" => insert_before_section(
             rendered,
             "## Trust boundary",
@@ -1405,13 +1416,20 @@ fn insert_before_section(rendered: String, heading: &str, section: &str) -> Stri
     }
 }
 
+#[derive(Clone, Copy)]
+enum ManualPanel {
+    Full,
+    GitHub,
+    FromRoot,
+}
+
 fn render_manual_candidate_front_panel(
     root: &Path,
     manual_candidates: &[ManualCandidate],
     stable_byte_seed_ledger: &StableByteSeedLedger,
-    queue_limit: usize,
-    compact: bool,
+    style: ManualPanel,
 ) -> String {
+    let compact = !matches!(style, ManualPanel::Full);
     let mut out = String::new();
     out.push_str("## Manual candidates\n\n");
     out.push_str(&format!(
@@ -1450,14 +1468,18 @@ fn render_manual_candidate_front_panel(
                 explain_command(root, &candidate.id)
             ));
         }
-        out.push_str(&format!(
-            "- Agent context: `{}`\n",
-            context_command(root, &candidate.id)
-        ));
-        out.push_str(&format!(
-            "- Witness plan: `{}`\n",
-            candidate_witness_plan_command(root, &candidate.id)
-        ));
+        if matches!(style, ManualPanel::FromRoot) {
+            let id = shell_arg(&candidate.id);
+            out.push_str(&format!(
+                "- Agent context: `unsafe-review context {id} --json`\n- Witness plan: `unsafe-review candidate witness-plan {id}`\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Agent context: `{}`\n- Witness plan: `{}`\n",
+                context_command(root, &candidate.id),
+                candidate_witness_plan_command(root, &candidate.id),
+            ));
+        }
     }
     if !compact {
         append_manual_candidate_queue_preview(
@@ -1465,18 +1487,14 @@ fn render_manual_candidate_front_panel(
             root,
             manual_candidates,
             stable_byte_seed_ledger,
-            queue_limit,
+            MANUAL_CANDIDATE_REVIEW_KIT_QUEUE_LIMIT,
             true,
         );
     }
     if compact {
-        out.push_str(
-            "- Manual candidate index: `manual-candidates.json`; ReviewCard-only outputs clean.\n",
-        );
-        out.push_str("- Manual repair queue: `manual-repair-queue.json`; copy-only, separate from ReviewCard `repair-queue.json`; no agent was run.\n");
-        out.push_str(
-            "- Boundary: did not discover, did not run witnesses, edit source, or make policy inputs.\n\n",
-        );
+        // "Open next" and the footer already cover the index, policy and execution.
+        out.push_str("- Copy-only `manual-repair-queue.json`, separate from ReviewCard `repair-queue.json`.\n");
+        out.push_str("- unsafe-review did not discover these candidates. ReviewCard-only outputs exclude them.\n\n");
     } else {
         out.push_str("- Manual candidate index: `manual-candidates.json`; candidates stay out of ReviewCard-only outputs.\n");
         out.push_str("- Manual repair queue: `manual-repair-queue.json`; copy-only manual candidate repair handoff, separate from ReviewCard `repair-queue.json`; no agent was run.\n");
@@ -3283,13 +3301,33 @@ mod tests {
     }
 
     #[test]
+    fn manual_commands_have_a_working_directory_without_a_top_card() -> Result<(), String> {
+        let output = synthetic_output_with_cards(Vec::new());
+        let long_root = "folder with spaces/".repeat(100);
+        let summary = render_first_pr_front_door_artifact(
+            "github-summary.md",
+            unsafe_review_core::render_github_summary(&output),
+            &output,
+            Path::new(&long_root),
+            &[manual_candidate_fixture()?],
+        );
+        assert!(summary.split_whitespace().count() <= GITHUB_SUMMARY_WORD_LIMIT);
+        assert!(summary.contains("commands without `--root` from the reviewed repository root"));
+        assert!(summary.contains("`unsafe-review context R4R2-S001 --json`"));
+        assert!(summary.contains("`unsafe-review candidate witness-plan R4R2-S001`"));
+        Ok(())
+    }
+
+    #[test]
     fn first_pr_front_doors_surface_manual_candidate_handoff() -> Result<(), String> {
         let candidate = manual_candidate_fixture()?;
         let root = Path::new("fixtures/bun fork");
 
+        let output = fixture_output("raw_pointer_alignment")?;
         let github_summary = render_first_pr_front_door_artifact(
             "github-summary.md",
-            "## unsafe-review advisory summary\n\n## Top card\n\n## Open next\n\n".to_string(),
+            unsafe_review_core::render_github_summary(&output),
+            &output,
             root,
             std::slice::from_ref(&candidate),
         );
@@ -3338,7 +3376,7 @@ mod tests {
         assert!(github_summary.contains(
             "unsafe-review candidate witness-plan --root \"fixtures/bun fork\" R4R2-S001"
         ));
-        assert!(github_summary.contains("ReviewCard-only outputs clean"));
+        assert!(github_summary.contains("ReviewCard-only outputs exclude them"));
         assert!(github_summary.contains("manual-repair-queue.json"));
         assert!(github_summary.contains("separate from ReviewCard `repair-queue.json`"));
         assert!(github_summary.contains("no agent was run"));
@@ -3358,6 +3396,7 @@ mod tests {
         let pr_summary = render_first_pr_front_door_artifact(
             "pr-summary.md",
             "## Top card\n\n## Card table\n\n".to_string(),
+            &output,
             root,
             std::slice::from_ref(&candidate),
         );
@@ -3393,6 +3432,7 @@ mod tests {
             render_first_pr_front_door_artifact(
                 "cards.json",
                 cards_json.clone(),
+                &output,
                 root,
                 &[candidate]
             ),

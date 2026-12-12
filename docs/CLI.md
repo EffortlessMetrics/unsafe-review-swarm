@@ -232,6 +232,13 @@ hypothesis, build/run-this-first cue, minimal repro cue, and confirmation step.
 Those cues are recipes for external confirmation only; unsafe-review does not
 run them or observe runtime behavior.
 
+When the top card and manual handoff would exceed the GitHub summary's
+750-word budget, `github-summary.md` points to the same card in
+`pr-summary.md` for the full build and reproduction steps. It keeps the
+operation, next action and first confirmation step. Run commands without
+`--root` from the reviewed repository root. The full report retains
+explicit paths for manual candidates.
+
 When imported manual candidates are present, the terminal handoff and
 `review-kit.json` also point to `manual-candidates.json`,
 `manual-repair-queue.json`, `tokmd-packets.json`, and copy-only

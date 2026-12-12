@@ -545,6 +545,9 @@ fn render_pr_summary_build_this_first_lead(out: &mut String, card: Option<&Revie
     ));
 }
 
+/// Maximum words in the completed GitHub job summary, including CLI handoffs.
+pub const GITHUB_SUMMARY_WORD_LIMIT: usize = 750;
+
 /// Bounded summary fragment suitable for `GITHUB_STEP_SUMMARY`.
 ///
 /// Renders the same scope/cards/policy bullets and top-card section as
@@ -556,11 +559,25 @@ fn render_pr_summary_build_this_first_lead(out: &mut String, card: Option<&Revie
 /// The top-card selection uses the same `confirmation_ranked_cards` ordering as
 /// `render_pr_summary` so both surfaces always name the same headline card.
 pub(crate) fn render_github_summary(output: &AnalyzeOutput) -> String {
+    let summary = github_summary(output, false);
+    if summary.split_whitespace().count() > GITHUB_SUMMARY_WORD_LIMIT {
+        return render_compact_github_summary(output);
+    }
+    summary
+}
+
+/// Leave room for handoffs by referring to the same card in `pr-summary.md`
+/// instead of repeating its operation and reproduction steps.
+pub fn render_compact_github_summary(output: &AnalyzeOutput) -> String {
+    github_summary(output, true)
+}
+
+fn github_summary(output: &AnalyzeOutput, compact: bool) -> String {
     let ranked = confirmation_ranked_cards(output);
     let mut out = String::new();
     out.push_str("## unsafe-review advisory summary\n\n");
-    render_pr_summary_header_bullets(&mut out, output);
-    render_pr_summary_top_card(&mut out, ranked.first().copied());
+    render_pr_summary_header_bullets(&mut out, output, compact);
+    render_pr_summary_top_card(&mut out, ranked.first().copied(), compact);
     render_github_summary_open_next(&mut out);
     out.push_str("---\n\n");
     out.push_str(
@@ -593,7 +610,7 @@ fn render_github_summary_open_next(out: &mut String) {
     );
 }
 
-fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
+fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput, compact: bool) {
     out.push_str(&format!(
         "- Scope: `{}`\n",
         match output.scope {
@@ -626,7 +643,10 @@ fn render_pr_summary_header_bullets(out: &mut String, output: &AnalyzeOutput) {
         ));
     }
     out.push_str(&format!("- Policy mode: `{}`\n\n", output.policy.as_str()));
-    if !output.cards.is_empty() {
+    if compact {
+        // Manual candidates can supply commands even without any ReviewCards.
+        out.push_str("Run commands without `--root` from the reviewed repository root. Resolve relative `--root` where this bundle was generated.\n\n");
+    } else if !output.cards.is_empty() {
         // Saved summaries travel between checkouts. Keep machine-specific paths
         // out of the commands, but make the working directory explicit.
         out.push_str(
@@ -682,7 +702,7 @@ fn file_word(count: usize) -> &'static str {
 
 fn render_pr_summary_header(out: &mut String, output: &AnalyzeOutput) {
     out.push_str("# unsafe-review PR summary\n\n");
-    render_pr_summary_header_bullets(out, output);
+    render_pr_summary_header_bullets(out, output, false);
 }
 
 /// Capped related-test exemplars behind a reach count, so a reviewer can judge
@@ -805,7 +825,7 @@ fn render_pr_summary_reviewer_cockpit(out: &mut String, top_card: Option<&Review
     }
 }
 
-fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>) {
+fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>, compact: bool) {
     out.push_str("## Top card\n\n");
     if let Some(card) = top_card {
         out.push_str(&format!("- ID: `{}`\n", card.id));
@@ -824,15 +844,26 @@ fn render_pr_summary_top_card(out: &mut String, top_card: Option<&ReviewCard>) {
             card.operation.family.as_str()
         ));
         out.push_str(&format!("- Proof path: `{}`\n", card.proof_path.as_str()));
-        out.push_str(&format!(
-            "- Hypothesis to confirm: {}\n",
-            top_card_hypothesis(card)
-        ));
-        out.push_str(&format!(
-            "- Build/run this first: {}\n",
-            top_card_build_this_first(card)
-        ));
-        render_minimal_repro_cue(out, card, "- Minimal repro cue:", "  ");
+        if compact {
+            out.push_str(&format!(
+                "- Hypothesis to confirm: static `{}` ReviewCard. Confirm with external evidence before claiming observed runtime behavior.\n",
+                card.class.as_str()
+            ));
+            out.push_str(&format!(
+                "- Minimal repro cue: See `pr-summary.md` for build steps and limitations for `{}`.\n",
+                card.id
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Hypothesis to confirm: {}\n",
+                top_card_hypothesis(card)
+            ));
+            out.push_str(&format!(
+                "- Build/run this first: {}\n",
+                top_card_build_this_first(card)
+            ));
+            render_minimal_repro_cue(out, card, "- Minimal repro cue:", "  ");
+        }
         out.push_str(&format!("- Missing evidence: {}\n", missing_summary(card)));
         if let Some(route) = card.routes.first() {
             out.push_str(&format!(

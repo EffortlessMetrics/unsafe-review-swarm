@@ -17800,6 +17800,45 @@ Snapshot reports:
     }
 
     #[test]
+    fn compact_github_summary_requires_matching_full_repro() -> Result<(), String> {
+        let dir = first_pr_identity_fixture("unsafe-review-compact-repro")?;
+        let path = dir.join("github-summary.md");
+        let mut text = read_to_string(&path)?;
+        let start = text
+            .find("- Hypothesis to confirm:")
+            .ok_or("missing hypothesis")?;
+        let end = text.find("- Missing evidence:").ok_or("missing evidence")?;
+        text.replace_range(start..end, concat!(
+            "- Hypothesis to confirm: static `guard_missing` ReviewCard. Confirm with external evidence before claiming observed runtime behavior.\n",
+            "- Minimal repro cue: See `pr-summary.md` for build steps and limitations for `card-1`.\n",
+        ));
+        let write =
+            |file: &Path, contents: &str| fs::write(file, contents).map_err(|err| err.to_string());
+        write(&path, &text)?;
+        check_first_pr_artifacts(&dir)?;
+        write(
+            &path,
+            &text.replace("See `pr-summary.md`", "See `other.md`"),
+        )?;
+        assert!(check_first_pr_artifacts(&dir).is_err());
+
+        write(&path, &text)?;
+        let full_path = dir.join("pr-summary.md");
+        let full = read_to_string(&full_path)?;
+        write(
+            &full_path,
+            &full.replacen("- ID: `card-1`", "- ID: `card-2`", 1),
+        )?;
+        assert!(check_first_pr_artifacts(&dir).is_err());
+        write(
+            &full_path,
+            &full.replace("- Minimal repro cue:", "- Omitted:"),
+        )?;
+        assert!(finish_first_pr_identity_error(&dir)?.contains("minimal repro"));
+        Ok(())
+    }
+
+    #[test]
     fn first_pr_artifact_checker_rejects_github_summary_no_card_overclaim() -> Result<(), String> {
         let dir = unique_temp_dir("unsafe-review-first-pr-zero-card-github-overclaim")?;
         fs::create_dir_all(&dir).map_err(|err| format!("create temp dir failed: {err}"))?;

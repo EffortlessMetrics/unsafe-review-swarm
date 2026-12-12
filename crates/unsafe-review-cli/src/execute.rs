@@ -1985,6 +1985,7 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         let rendered = first_pr::render_first_pr_front_door_artifact(
             name,
             raw_rendered,
+            &output,
             &root,
             &manual_candidates,
         );

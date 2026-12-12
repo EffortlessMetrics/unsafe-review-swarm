@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use unsafe_review_core::{COMMENT_BODY_WORD_LIMIT as COMMENT_PLAN_BODY_WORD_LIMIT, ReviewClass};
+use unsafe_review_core::{
+    COMMENT_BODY_WORD_LIMIT as COMMENT_PLAN_BODY_WORD_LIMIT, GITHUB_SUMMARY_WORD_LIMIT, ReviewClass,
+};
 
 const GATE_MANIFEST_TRUST_BOUNDARY: &str =
     "static unsafe-review coverage evidence; not proof, not a merge verdict";
@@ -495,8 +497,6 @@ pub(crate) fn check_first_pr_artifacts(dir: &Path) -> Result<(), String> {
     println!("check-first-pr-artifacts: ok ({})", dir.display());
     Ok(())
 }
-
-const GITHUB_SUMMARY_WORD_LIMIT: usize = 750;
 
 fn check_manual_candidate_front_door_artifacts(
     dir: &Path,
@@ -6098,16 +6098,45 @@ fn require_markdown_top_card_projection(
             path.display()
         ));
     };
-    require_top_card_hypothesis_text(&actual_hypothesis, path, &card_id, card)?;
-
-    let Some(actual_build_this_first) = top_card_build_this_first else {
+    if let Some(build) = top_card_build_this_first {
+        require_top_card_hypothesis_text(&actual_hypothesis, path, &card_id, card)?;
+        require_top_card_build_this_first_text(&build, path, &card_id, card)?;
+        require_top_card_minimal_repro_text(top_card_text, path, &card_id, card)?;
+    } else if path.ends_with("github-summary.md") {
+        // Only the GitHub fragment can refer to the full recipe. The
+        // reviewer cockpit must still pass every projection check above.
+        require_expected_value(
+            &actual_hypothesis,
+            &format!(
+                "static `{}` ReviewCard. Confirm with external evidence before claiming observed runtime behavior.",
+                card.class_name
+            ),
+            &format!("{} compact top card hypothesis", path.display()),
+        )?;
+        super::require_text_contains(
+            top_card_text,
+            &format!(
+                "- Minimal repro cue: See `pr-summary.md` for build steps and limitations for `{card_id}`."
+            ),
+            path,
+        )?;
+        let full_path = path.with_file_name("pr-summary.md");
+        let full = super::read_to_string(&full_path)?;
+        let linked_id = markdown_top_card_section(&full).lines().find_map(|line| {
+            line.strip_prefix("- Top card: ")
+                .or_else(|| line.strip_prefix("- ID: "))
+        });
+        require_expected_value(
+            linked_id.unwrap_or_default(),
+            &format!("`{card_id}`"),
+            "pr-summary.md top card referenced by github-summary.md",
+        )?;
+    } else {
         return Err(format!(
             "{} must include a top ReviewCard build/run-this-first line",
             path.display()
         ));
-    };
-    require_top_card_build_this_first_text(&actual_build_this_first, path, &card_id, card)?;
-    require_top_card_minimal_repro_text(top_card_text, path, &card_id, card)?;
+    }
 
     let Some(actual_missing_evidence) = top_card_missing_evidence else {
         return Err(format!(
