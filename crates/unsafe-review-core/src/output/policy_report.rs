@@ -137,7 +137,7 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
         .into_iter()
         .filter(|entry| !current_ids.contains(&entry.card_id))
         .filter(|entry| {
-            if output.diff_scoped_files.is_empty() {
+            if output.scope == crate::api::Scope::Repo {
                 // Full scan: all unmatched baseline entries are resolved.
                 true
             } else {
@@ -892,6 +892,22 @@ review_after = "2026-08-01"
             format!("schema_version = \"0.1\"\nstatus = \"active\"\n\n{entries}"),
         )
         .map_err(|err| format!("write baseline failed: {err}"))?;
+
+        // An empty candidate list is an empty selection on diff runs.
+        let empty = analyze(AnalyzeInput {
+            root: root.clone(),
+            scope: Scope::Diff,
+            diff: DiffSource::Text(String::new()),
+            mode: AnalysisMode::Draft,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        })?;
+        let empty_report = evaluate_with_date(&empty, "2026-05-18")?;
+        assert_eq!(empty.summary.inherited_gaps, full.cards.len());
+        assert_eq!(empty.summary.resolved_gaps, 0);
+        assert!(empty_report.resolved_baseline.is_empty());
+        assert_eq!(empty_report.summary.resolved_baseline, 0);
 
         // --- Diff-scoped run: diff touches only src/a.rs (innocuous comment) ---
         let diff_text = "\

@@ -116,8 +116,8 @@ pub(super) fn summarize(
     // wrong — the PR is judged only on what it changed (SPEC-0030 §diff-scope constraint).
     // Such out-of-scope IDs are counted as `inherited` instead.
     //
-    // When `scanned_files` is empty (full repo scan or repo-mode) every unmatched baseline
-    // ID is resolved — the whole codebase was scanned.
+    // An empty candidate list is never evidence of removal in a diff.
+    // A complete repository scan may legitimately contain no Rust files.
     //
     // The file slug matching mirrors the card identity scheme: path separators are collapsed
     // to underscores, then `slug()` lowercases and collapses non-alphanumeric runs to dashes.
@@ -126,7 +126,7 @@ pub(super) fn summarize(
         let unmatched = baseline_ids
             .iter()
             .filter(|id| !current_ids.contains(id.as_str()));
-        if scanned_files.is_empty() {
+        if !diff_scoped && scanned_files.is_empty() {
             // Full scan: every unmatched baseline ID is resolved, no extra inherited.
             (unmatched.count(), 0usize)
         } else {

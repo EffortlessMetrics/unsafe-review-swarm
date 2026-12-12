@@ -22,8 +22,10 @@ impl LocalSourceSnapshot {
         let mut budget = MAX_DIFF_LINES;
         for file in &self.set.included_files {
             let path = &file.path;
+            // Keep all selected paths in the statistics. Candidate files
+            // intersect this set with the current source inventory.
+            index.changed_lines.entry(path.clone()).or_default();
             if !is_rust_path(path) {
-                index.changed_lines.entry(path.clone()).or_default();
                 continue;
             }
             // A deleted source contributes its identity, never a scan of old

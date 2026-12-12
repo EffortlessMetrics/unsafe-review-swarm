@@ -12,7 +12,9 @@ use super::changeset::{
 };
 use super::changeset_local::discover_staged;
 use super::changeset_spans::discover_commit_range;
-use super::scope_git::{DiscoverOptions, discover_repo, is_rust_path, verify_stable};
+use super::scope_git::{
+    DiscoverOptions, discover_repo, is_rust_path, repo_location, verify_stable,
+};
 use objects::{Blobs, Entry};
 use sources::{SourceText, is_source};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,20 +49,22 @@ impl LocalSourceSnapshot {
     /// Capture the selected state in memory, relative to the repository
     /// containing the supplied directory. No checkout or temporary tree.
     pub fn acquire(start: &Path, selected: LocalScope) -> Result<Self, String> {
-        let repo = discover_repo(start)?;
-        let root = &repo.toplevel;
         let mut current = SourceText::default();
-        let mut set = match &selected {
-            LocalScope::Staged => discover_staged(root, &repo, &DiscoverOptions::default())?,
-            LocalScope::CommitRange { base, head } => {
-                discover_commit_range(root, repo.shallow, base, head)?
-            }
-            LocalScope::Unstaged | LocalScope::Worktree => {
+        let (mut set, head_at_start) = if let LocalScope::CommitRange { base, head } = &selected {
+            let (root, shallow) = repo_location(start)?;
+            (discover_commit_range(&root, shallow, base, head)?, None)
+        } else {
+            let repo = discover_repo(start)?;
+            let set = if selected == LocalScope::Staged {
+                discover_staged(&repo.toplevel, &repo, &DiscoverOptions::default())?
+            } else {
                 worktree::capture(&repo, &selected, &mut |path, bytes| {
                     current.insert(path, bytes)
                 })?
-            }
+            };
+            (set, repo.head_commit)
         };
+        let root = &set.root;
         let mut reader = Blobs::open(root)?;
         if matches!(
             selected,
@@ -89,15 +93,10 @@ impl LocalSourceSnapshot {
                 }
             }
         }
-        reconcile_omissions(&mut set);
         let mut before = SourceText::default();
-        let old = match selected {
-            LocalScope::Unstaged => objects::index(root, required_index(&set)?, &set.renames)?,
-            LocalScope::CommitRange { .. } => {
-                objects::commit(root, set.identities.base_commit.as_deref(), &set.renames)?
-            }
-            _ => objects::commit(root, set.identities.head_commit.as_deref(), &set.renames)?,
-        };
+        let old = previous_tree(&selected, &set)?;
+        omit_deleted_links(&mut set, &old);
+        reconcile_omissions(&mut set);
         if matches!(selected, LocalScope::Unstaged | LocalScope::Worktree) {
             worktree::complete(&set, &old, &mut current)?;
         }
@@ -126,7 +125,7 @@ impl LocalSourceSnapshot {
         set.refresh_digest();
         let snapshot = Self {
             selected,
-            head_at_start: repo.head_commit,
+            head_at_start,
             set,
             before,
             current,
@@ -201,6 +200,32 @@ impl LocalSourceSnapshot {
                 Ok(())
             }
             LocalScope::Unstaged | LocalScope::Worktree => worktree::verify(self),
+        }
+    }
+}
+
+fn previous_tree(selected: &LocalScope, set: &ChangeSet) -> Result<objects::Tree, String> {
+    let root = &set.root;
+    match selected {
+        LocalScope::Unstaged => objects::index(root, required_index(set)?, &set.renames),
+        LocalScope::CommitRange { .. } => {
+            objects::commit(root, set.identities.base_commit.as_deref(), &set.renames)
+        }
+        _ => objects::commit(root, set.identities.head_commit.as_deref(), &set.renames),
+    }
+}
+
+// A deleted link has no current entry to supply its mode. Inspect the
+// selected base only for deletions. A replacement can be ordinary source.
+fn omit_deleted_links(set: &mut ChangeSet, old: &objects::Tree) {
+    for file in &set.included_files {
+        if file.kind == FileChangeKind::Deleted
+            && matches!(old.get(&file.path), Some(Entry::NonRegular))
+        {
+            set.omitted_files.push(OmittedFile {
+                path: file.path.clone(),
+                reason: OmissionReason::NonRegularFile,
+            });
         }
     }
 }

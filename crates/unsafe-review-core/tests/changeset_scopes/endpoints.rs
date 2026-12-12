@@ -1,0 +1,191 @@
+//! Endpoint identity, inclusion, omissions and truthful movement counts.
+use super::*;
+use unsafe_review_core::{LocalScope, LocalSourceSnapshot};
+
+const SRC: &str = "src/lib.rs";
+const FIRST: &str = "pub unsafe fn read(ptr: *const u8) -> u8 { unsafe { *ptr } }\n";
+
+fn pair() -> LocalScope {
+    LocalScope::CommitRange {
+        base: "HEAD^".into(),
+        head: "HEAD".into(),
+    }
+}
+
+#[test]
+fn empty_diff_cannot_resolve_baseline_entries() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-empty-baseline")?;
+    write(
+        &dir,
+        "policy/unsafe-review-baseline.toml",
+        r#"
+[[entries]]
+card_id = "UR-aa-src-lib-rs-read-c1"
+owner = "testing"
+reason = "tracked gap"
+evidence = "test: existing"
+review_after = "2027-12-01"
+"#,
+    )?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "ledger"])?;
+    for scope in [
+        LocalScope::Staged,
+        LocalScope::Unstaged,
+        LocalScope::Worktree,
+    ] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let output = snapshot.analyze(None)?;
+        assert_eq!(output.summary.changed_files, 0);
+        assert_eq!(output.summary.resolved_gaps, 0);
+        assert_eq!(output.summary.inherited_gaps, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn intent_to_add_after_unborn_move_keeps_only_the_final_path() -> Result<(), String> {
+    let dir = unique_dir("snapshot-unborn-move");
+    write(&dir, "first.rs", FIRST)?;
+    git(&dir, &["init", "-q"])?;
+    git(&dir, &["add", "first.rs"])?;
+    fs::rename(dir.join("first.rs"), dir.join("third.rs")).map_err(|err| err.to_string())?;
+    git(&dir, &["add", "-N", "third.rs"])?;
+    let snapshot = LocalSourceSnapshot::acquire(&dir, LocalScope::Worktree)?;
+    let files = &snapshot.change_set().included_files;
+    assert_eq!(files.len(), 1);
+    assert!(has_path(files, "third.rs"));
+    assert_eq!(files[0].kind, FileChangeKind::Added);
+    assert!(snapshot.change_set().omitted_files.is_empty());
+    assert_eq!(snapshot.current_text(Path::new("first.rs")), None);
+    assert_eq!(snapshot.current_text(Path::new("third.rs")), Some(FIRST));
+    assert!(!snapshot.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn available_commit_pair_is_independent_of_broken_checkout_head() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-detached-pair")?;
+    let base = git(&dir, &["rev-parse", "HEAD"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["commit", "-qam", "second"])?;
+    let head = git(&dir, &["rev-parse", "HEAD"])?;
+    // A detached checkout points at an object not present in this repository.
+    write(&dir, ".git/HEAD", &format!("{}\n", "a".repeat(head.len())))?;
+    assert!(LocalSourceSnapshot::acquire(&dir, LocalScope::Staged).is_err());
+    let snapshot = LocalSourceSnapshot::acquire(&dir, LocalScope::CommitRange { base, head })?;
+    assert_eq!(snapshot.current_text(Path::new(SRC)), Some(FIRST));
+    assert!(!snapshot.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_non_utf8_asset_does_not_block_an_explicit_pair() -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = fresh_repo("snapshot-asset")?;
+    let asset = dir.join(std::ffi::OsStr::from_bytes(b"image-\xff.bin"));
+    fs::write(&asset, b"\0").map_err(|err| err.to_string())?;
+    git(&dir, &["add", "."])?;
+    git(&dir, &["commit", "-qm", "unrelated asset"])?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["commit", "-qam", "review me"])?;
+    let snapshot = LocalSourceSnapshot::acquire(&dir, pair())?;
+    assert_eq!(snapshot.current_text(Path::new(SRC)), Some(FIRST));
+    assert!(!snapshot.analyze(None)?.cards.is_empty());
+    fs::write(asset, b"\0\0").map_err(|err| err.to_string())?;
+    git(&dir, &["commit", "-qam", "changed asset"])?;
+    assert!(LocalSourceSnapshot::acquire(&dir, pair()).is_err_and(|err| err.contains("UTF-8")));
+    Ok(())
+}
+
+#[test]
+fn deleted_source_counts_as_changed_without_scanning_absent_text() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-delete-stats")?;
+    git(&dir, &["rm", SRC])?;
+    for scope in [LocalScope::Staged, LocalScope::Worktree] {
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let result = snapshot.analyze(None)?;
+        assert_eq!(result.summary.changed_rust_files, 1);
+        assert_eq!(result.summary.changed_files, 1);
+        assert!(result.cards.is_empty());
+        assert!(result.diff_scoped_files.is_empty());
+        assert!(result.unresolved_diff_files.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn deleted_links_remain_omissions_while_replacements_are_reviewed() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-removed-link")?;
+    let link = "link.rs";
+    std::os::unix::fs::symlink(SRC, dir.join(link)).map_err(|e| e.to_string())?;
+    git(&dir, &["add", link])?;
+    git(&dir, &["commit", "-qm", "link"])?;
+    fs::remove_file(dir.join(link)).map_err(|e| e.to_string())?;
+    for scope in [
+        LocalScope::Unstaged,
+        LocalScope::Worktree,
+        LocalScope::Staged,
+        pair(),
+    ] {
+        if scope == LocalScope::Staged {
+            git(&dir, &["add", "-u"])?;
+        } else if scope == pair() {
+            git(&dir, &["commit", "-qm", "deleted"])?;
+        }
+        let snapshot = LocalSourceSnapshot::acquire(&dir, scope)?;
+        let set = snapshot.change_set();
+        assert_eq!(
+            omitted_as(&set.omitted_files, link),
+            Some(OmissionReason::NonRegularFile)
+        );
+        assert!(!has_path(&set.included_files, link));
+        assert!(!set.completeness.is_complete());
+        snapshot.verify_current()?;
+    }
+    write(&dir, link, FIRST)?;
+    git(&dir, &["add", link])?;
+    git(&dir, &["commit", "-qm", "regular source"])?;
+    let snapshot = LocalSourceSnapshot::acquire(
+        &dir,
+        LocalScope::CommitRange {
+            base: "HEAD^^".into(),
+            head: "HEAD".into(),
+        },
+    )?;
+    assert_eq!(snapshot.current_text(Path::new(link)), Some(FIRST));
+    assert!(!snapshot.analyze(None)?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn deleted_gitlink_is_explicit_even_without_a_rust_extension() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-deleted-gitlink")?;
+    let head = git(&dir, &["rev-parse", "HEAD"])?;
+    git(
+        &dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},dep"),
+        ],
+    )?;
+    git(&dir, &["commit", "-qm", "gitlink"])?;
+    git(&dir, &["update-index", "--force-remove", "dep"])?;
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    git(&dir, &["commit", "-qm", "remove gitlink"])?;
+    let committed = LocalSourceSnapshot::acquire(&dir, pair())?;
+    for snapshot in [staged, committed] {
+        let set = snapshot.change_set();
+        assert_eq!(
+            omitted_as(&set.omitted_files, "dep"),
+            Some(OmissionReason::NonRegularFile)
+        );
+        assert!(!set.completeness.is_complete());
+        assert_eq!(set.included_count(), 0);
+    }
+    Ok(())
+}

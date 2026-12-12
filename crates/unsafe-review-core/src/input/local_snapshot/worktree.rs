@@ -111,6 +111,15 @@ pub(super) fn verify(snapshot: &LocalSourceSnapshot) -> Result<(), String> {
         shallow: original.identities.shallow,
     };
     let mut observed = capture(&repo, &snapshot.selected, &mut |_, _| Ok(()))?;
+    if !original.omitted_files.is_empty()
+        && observed
+            .included_files
+            .iter()
+            .any(|file| file.kind == FileChangeKind::Deleted)
+    {
+        let old = super::previous_tree(&snapshot.selected, &observed)?;
+        super::omit_deleted_links(&mut observed, &old);
+    }
     super::reconcile_omissions(&mut observed);
     // Untracked files outside the scope can change independently. Comparing
     // the selected paths also catches pure deletions with no current bytes.

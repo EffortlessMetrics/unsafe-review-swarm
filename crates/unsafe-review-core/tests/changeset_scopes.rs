@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "changeset_scopes/endpoints.rs"]
+mod endpoints;
 #[path = "changeset_scopes/local_snapshot.rs"]
 mod local_snapshot;
 use unsafe_review_core::{

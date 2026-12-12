@@ -28,6 +28,9 @@ defines the bytes used for comparison, review cards and static evidence.
 | `scope --base B --head H` | Commit B | Commit H (defaults to HEAD) |
 
 The selected directory determines the Git checkout and its normal index.
+Explicit commit pairs need only the two selected commits and their trees.
+An unrelated asset with an unencodable path outside the change does not
+block a commit pair. Selected paths must be representable in UTF-8.
 Repository paths, object directories and alternate indexes exported by a
 calling Git hook do not override that selection.
 
@@ -36,7 +39,11 @@ working bytes and no staged content. Actually staging an empty file changes
 the index identity. Git links remain excluded even where `core.symlinks=false`
 stores a target path in a regular file.
 
-Renames keep the previous path and text. A deletion has no current text.
+Renames keep the previous path and text. When the original Rust path is
+recreated as an untracked file, combined review treats the destination as
+new and compares the original path with its previous text. A regular-file
+deletion counts as a changed path and has no current text to scan.
+An empty diff inherits unmatched baseline entries.
 Removing a guard or an attached safety contract may bring the enclosing
 function into review while the surviving operation remains unchanged.
 Line comparisons normalize CRLF. The identity covers the original bytes.
@@ -72,7 +79,8 @@ unavailable blobs and unresolved commit names produce an error. Working-file
 review also fails when `--assume-unchanged` or `--skip-worktree` could hide
 edits to a tracked input, including paths outside a sparse checkout.
 
-Selected links, submodules and unreadable working files appear as omissions.
+Selected links and submodules, including deletions, appear as omissions.
+Unreadable working files also appear as omissions.
 A change in these omissions invalidates the report. Only available history
 is used in a shallow clone. A failed local query never widens to a repository
 scan.

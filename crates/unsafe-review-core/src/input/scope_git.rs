@@ -67,13 +67,23 @@ pub struct RepoFacts {
 /// (no commits yet) is not an error: `head_commit` is `None` and scopes that
 /// need a commit report an unborn-head limitation instead.
 pub fn discover_repo(start: &Path) -> Result<RepoFacts, String> {
+    let (toplevel, shallow) = repo_location(start)?;
+    let head_commit = read_head(&toplevel)?;
+    Ok(RepoFacts {
+        toplevel,
+        head_commit,
+        shallow,
+    })
+}
+
+// An explicit commit pair needs the repository, not a working HEAD.
+pub(super) fn repo_location(start: &Path) -> Result<(PathBuf, bool), String> {
     let toplevel = git_output(
         start,
         &["rev-parse", "--show-toplevel"],
         "locate the repository toplevel",
     )?;
     let toplevel = PathBuf::from(toplevel);
-    let head_commit = read_head(&toplevel)?;
     let shallow = git_output(
         start,
         &["rev-parse", "--is-shallow-repository"],
@@ -81,11 +91,7 @@ pub fn discover_repo(start: &Path) -> Result<RepoFacts, String> {
     )?
     .trim()
         == "true";
-    Ok(RepoFacts {
-        toplevel,
-        head_commit,
-        shallow,
-    })
+    Ok((toplevel, shallow))
 }
 
 fn read_head(root: &Path) -> Result<Option<String>, String> {
@@ -155,14 +161,19 @@ pub(crate) fn verify_stable(
     before_head: Option<&str>,
     before_index: &str,
 ) -> Result<(), String> {
-    let after_head = read_head(toplevel)?;
-    if after_head.as_deref() != before_head {
-        return Err(
+    // Bracket the index read to catch HEAD movement during its Git queries.
+    // This detects observed changes without acquiring a repository lock.
+    let verify_head = || -> Result<(), String> {
+        if read_head(toplevel)?.as_deref() == before_head {
+            return Ok(());
+        }
+        Err(
             "repository changed during discovery (HEAD moved); the change set would mix source \
              generations. Re-run the scope command."
                 .to_string(),
-        );
-    }
+        )
+    };
+    verify_head()?;
     let after_index = discover_index_state(toplevel)?;
     if after_index != before_index {
         return Err(
@@ -171,7 +182,7 @@ pub(crate) fn verify_stable(
                 .to_string(),
         );
     }
-    Ok(())
+    verify_head()
 }
 
 /// One row of `git diff --name-status -M -z` output.
@@ -554,7 +565,7 @@ fn bounded_output(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
+pub(super) fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
     let bytes = bounded_output(cmd, step)?;
     if !bytes.is_empty() && bytes.last() != Some(&0) {
         return Err(format!("truncated {step} listing"));
@@ -606,6 +617,8 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let dir = unique_dir("scope-git-labels")?;
+        run_git(&dir, &["init", "-q"])?;
+        run_git(&dir, &["config", "core.symlinks", "false"])?;
         let first = OsStr::from_bytes(b"a\xff.rs");
         let second = OsStr::from_bytes(b"a\xfe.rs");
         std::fs::write(dir.join(first), "same bytes\n")

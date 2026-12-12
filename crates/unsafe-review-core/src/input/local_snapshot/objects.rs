@@ -3,7 +3,7 @@
 
 use super::{MAX_FILES, SourceText, is_source};
 use crate::input::changeset::FileRename;
-use crate::input::scope_git::{MAX_FILE_BYTES, git_command, git_output, index_records};
+use crate::input::scope_git::{MAX_FILE_BYTES, git_command, git_listing, index_records};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +22,7 @@ pub(super) fn index(root: &Path, expected: &str, renames: &[FileRename]) -> Resu
             "stale snapshot: index changed from {expected} to {digest}"
         ));
     }
-    parse_tree(&raw, true, renames)
+    parse_tree(raw.as_bytes(), true, renames)
 }
 
 pub(super) fn commit(
@@ -31,15 +31,14 @@ pub(super) fn commit(
     renames: &[FileRename],
 ) -> Result<Tree, String> {
     let Some(id) = id else { return Ok(Tree::new()) };
-    let listing = git_output(
-        root,
-        &["ls-tree", "-r", "-z", id, "--"],
+    let listing = git_listing(
+        git_command(root).args(["ls-tree", "-r", "-z", id, "--"]),
         "read snapshot tree",
     )?;
     parse_tree(&listing, false, renames)
 }
 
-fn parse_tree(records: &str, index: bool, renames: &[FileRename]) -> Result<Tree, String> {
+fn parse_tree(records: &[u8], index: bool, renames: &[FileRename]) -> Result<Tree, String> {
     // A renamed Rust file may have had another extension in the base tree.
     let previous: BTreeSet<_> = renames
         .iter()
@@ -47,8 +46,22 @@ fn parse_tree(records: &str, index: bool, renames: &[FileRename]) -> Result<Tree
         .map(|rename| rename.from.as_path())
         .collect();
     let mut tree = Tree::new();
-    for record in records.split_terminator('\0') {
-        let (meta, name) = record.split_once('\t').ok_or("invalid Git file record")?;
+    for record in records
+        .split(|&byte| byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let mut parts = record.splitn(2, |&byte| byte == b'\t');
+        let meta = std::str::from_utf8(parts.next().ok_or("missing Git record")?)
+            .map_err(|_| "invalid Git record header")?;
+        let raw_name = parts.next().ok_or("invalid Git file record")?;
+        // Changed names have already passed the diff's UTF-8 check. An
+        // unrelated asset in a commit tree need not have an encodable name.
+        // Retain every Rust source, including unchanged supporting tests.
+        let name = match std::str::from_utf8(raw_name) {
+            Ok(name) => name,
+            Err(_) if !index && !raw_name.ends_with(b".rs") => continue,
+            Err(err) => return Err(format!("snapshot path is not UTF-8: {err}")),
+        };
         let path = Path::new(name);
         if name.is_empty()
             || path

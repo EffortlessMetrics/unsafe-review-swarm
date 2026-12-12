@@ -263,7 +263,14 @@ pub(crate) fn capture_worktree(
 ) -> Result<ChangeSet, String> {
     let index_state = discover_index_state(toplevel)?;
     let staged_rows = diff_name_status(toplevel, true, &[])?;
-    let unstaged_rows = diff_name_status(toplevel, false, &[])?;
+    // With an empty base we need separate D and A rows for a staged
+    // source moved to an intent-to-add destination. A rename row loses
+    // both endpoints when constructing the initial file list below.
+    let unstaged_rows = if repo.head_commit.is_none() {
+        diff_name_status(toplevel, false, &["--no-renames"])?
+    } else {
+        diff_name_status(toplevel, false, &[])?
+    };
     // Net change kinds come from a direct worktree-vs-HEAD comparison: a file
     // staged as modified and then deleted is finally deleted (not modified),
     // and a file staged as deleted and then recreated carries its recreated
