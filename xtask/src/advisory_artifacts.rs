@@ -471,12 +471,7 @@ pub(crate) fn check_first_pr_artifacts(dir: &Path) -> Result<(), String> {
         &summary.card_projections,
         &summary.repair_queue_projections,
     )?;
-    check_first_pr_markdown_card_identity(
-        dir,
-        &summary.card_ids,
-        &summary.card_projections,
-        &summary.repair_queue_projections,
-    )?;
+    check_first_pr_markdown_card_identity(dir, &summary)?;
     check_review_kit_manifest(
         dir,
         &summary.scope,
@@ -1204,10 +1199,10 @@ fn check_policy_report_artifacts(
         ));
     }
     let new_gaps = super::json_usize_at(&report, "/summary/new_gaps", "policy-report.json")?;
-    if new_gaps != summary.open_actionable_gaps {
+    if new_gaps != summary.movement.new_gaps {
         return Err(format!(
-            "policy-report.json summary.new_gaps is {new_gaps}, but cards.json open_actionable_gaps is {}",
-            summary.open_actionable_gaps
+            "policy-report.json summary.new_gaps is {new_gaps}, but cards.json summary.new_gaps is {}",
+            summary.movement.new_gaps
         ));
     }
     let limitations = super::json_array_at(&report, "/limitations", "policy-report.json")?;
@@ -9334,19 +9329,7 @@ fn expected_actionability(class_name: &str) -> &'static str {
 }
 
 fn class_is_actionable(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "guarded_unwitnessed"
-            | "contract_missing"
-            | "guard_missing"
-            | "reachable_unwitnessed"
-            | "unsafe_unreached"
-            | "requires_loom"
-            | "requires_sanitizer"
-            | "requires_kani_or_crux"
-            | "miri_unsupported"
-            | "static_unknown"
-    )
+    review_class_from_name(class_name, "comment-plan.json").is_ok_and(|class| class.is_actionable())
 }
 
 const KNOWN_RELEVANCE_VALUES: &[&str] = &["high", "medium", "low"];
@@ -9825,14 +9808,28 @@ fn require_witness_plan_verify_commands(
 
 fn check_first_pr_markdown_card_identity(
     dir: &Path,
-    card_ids: &BTreeSet<String>,
-    card_projections: &BTreeMap<String, CardProjection>,
-    repair_queue_projections: &BTreeMap<String, RepairQueueProjection>,
+    summary: &AdvisoryArtifactSummary,
 ) -> Result<(), String> {
+    let card_ids = &summary.card_ids;
+    let card_projections = &summary.card_projections;
+    let repair_queue_projections = &summary.repair_queue_projections;
     let pr_summary_path = dir.join("pr-summary.md");
     let pr_summary = super::read_to_string(&pr_summary_path)?;
     require_text_mentions_only_known_card_ids(&pr_summary, &pr_summary_path, card_ids)?;
-    require_text_mentions_all_card_ids(&pr_summary, &pr_summary_path, card_ids)?;
+    // The PR summary groups owner obligations. The standalone witness plan
+    // below still has to name every individual card, including those owners.
+    let mut owners = Vec::new();
+    let mut individuals = Vec::new();
+    for id in &summary.card_order {
+        let card = card_projections
+            .get(id)
+            .ok_or_else(|| format!("missing cards.json projection for `{id}`"))?;
+        match card.operation_family.as_str() {
+            "unsafe_declaration" | "unknown" => owners.push(card),
+            _ => individuals.push(card),
+        }
+    }
+    require_pr_summary_owner_group(&pr_summary, &pr_summary_path, &owners)?;
     require_markdown_top_card_projection(&pr_summary, &pr_summary_path, card_projections)?;
     require_pr_summary_top_card_repair_queue_projection(
         &pr_summary,
@@ -9840,8 +9837,8 @@ fn check_first_pr_markdown_card_identity(
         card_ids,
         repair_queue_projections,
     )?;
-    require_pr_summary_card_table_projection(&pr_summary, &pr_summary_path, card_projections)?;
-    require_pr_summary_witness_plan_projection(&pr_summary, &pr_summary_path, card_projections)?;
+    require_pr_summary_card_table_projection(&pr_summary, &pr_summary_path, &individuals)?;
+    require_pr_summary_witness_plan_projection(&pr_summary, &pr_summary_path, &individuals)?;
 
     let witness_plan_path = dir.join("witness-plan.md");
     let witness_plan = super::read_to_string(&witness_plan_path)?;
@@ -9924,16 +9921,83 @@ fn render_backtick_list(values: &[String]) -> String {
         .join(", ")
 }
 
+fn pr_summary_card_table(text: &str) -> &str {
+    text.split_once("## Card table\n")
+        .and_then(|(_, rest)| rest.split_once("\n## "))
+        .map(|(rows, _)| rows)
+        .unwrap_or_default()
+}
+
+fn require_pr_summary_owner_group(
+    text: &str,
+    path: &Path,
+    owners: &[&CardProjection],
+) -> Result<(), String> {
+    let count = owners.len();
+    let rows = pr_summary_card_table(text)
+        .lines()
+        .filter(|row| row.starts_with("| (grouped)"));
+    let entries = pr_summary_witness_plan_section(text)
+        .unwrap_or_default()
+        .split("\n- ")
+        .filter(|entry| entry.starts_with("(grouped)"))
+        .map(str::trim_end);
+    if count == 0 {
+        if rows.count() != 0 || entries.count() != 0 {
+            return Err(format!(
+                "{} has an unexpected owner-contract group",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let mut locations = owners
+        .iter()
+        .take(3)
+        .map(|card| format!("{}:{}", card.path, card.line))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if count > 3 {
+        locations.push_str(&format!(" and {} more", count - 3));
+    }
+    let families = owners
+        .iter()
+        .map(|card| card.operation_family.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let plural = if count == 1 { "" } else { "s" };
+    let description = format!(
+        "{count} owner-contract obligation{plural} across {count} unsafe declaration site{plural} — see `cards.json` for full list"
+    );
+    let row = format!(
+        "| (grouped) | owner_contract | — | {} | `{families}` | {description} | — | — | — | — |",
+        markdown_table_cell(&locations)
+    );
+    let entry = format!(
+        "(grouped) {description}\n  - Route: `human-deep-review` — add a `# Safety` section naming caller obligations for each site."
+    );
+    if !rows.eq([row.as_str()]) || !entries.eq([entry.as_str()]) {
+        return Err(format!(
+            "{} must have one matching owner-contract group in both the card table and witness plan for {count} obligations",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn require_pr_summary_card_table_projection(
     text: &str,
     path: &Path,
-    card_projections: &BTreeMap<String, CardProjection>,
+    card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    if card_projections.is_empty() {
-        return Ok(());
-    }
-    super::require_text_contains(text, "## Card table", path)?;
-    for (card_id, card) in card_projections {
+    let rows = pr_summary_card_table(text)
+        .lines()
+        .filter(|row| row.starts_with("| `"))
+        .collect::<Vec<_>>();
+    for card in card_projections {
+        let card_id = &card.id;
         let expected = format!(
             "| `{}` | `{}` | `{}` | {} | `{}` | `{}` | {} | `{}` | {} |",
             markdown_table_cell(card_id),
@@ -9948,12 +10012,15 @@ fn require_pr_summary_card_table_projection(
                 .map_or("human", |route| route.kind.as_str()),
             markdown_table_cell(&card.next_action)
         );
-        if !text.contains(&expected) {
+        if !rows.iter().any(|row| row.starts_with(&expected)) {
             return Err(format!(
                 "{} card table row for `{card_id}` must include `{expected}`",
                 path.display()
             ));
         }
+    }
+    if rows.len() != card_projections.len() {
+        return Err(format!("{} has extra card table rows", path.display()));
     }
     Ok(())
 }
@@ -9969,23 +10036,24 @@ fn markdown_table_cell(value: &str) -> String {
 fn require_pr_summary_witness_plan_projection(
     text: &str,
     path: &Path,
-    card_projections: &BTreeMap<String, CardProjection>,
+    card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    if card_projections.is_empty() {
-        return Ok(());
-    }
-    let section = pr_summary_witness_plan_section(text).ok_or_else(|| {
-        format!(
-            "{} must include a `## Witness plan` section before `## Trust boundary`",
-            path.display()
-        )
-    })?;
-    for (card_id, card) in card_projections {
+    let entries = pr_summary_witness_plan_section(text)
+        .unwrap_or_default()
+        .split("\n- ")
+        .filter(|entry| entry.starts_with('`'))
+        .collect::<Vec<_>>();
+    for card in card_projections {
+        let card_id = &card.id;
         let expected = format!(
-            "- `{card_id}` hypothesis: static `{}` ReviewCard",
+            "`{card_id}` hypothesis: static `{}` ReviewCard",
             card.class_name
         );
-        require_pr_summary_witness_line(section, path, card_id, "hypothesis", &expected)?;
+        let section = entries.iter().find(|entry| entry.starts_with(&expected))
+            .ok_or_else(|| format!(
+                "{} pr-summary witness plan for `{card_id}` hypothesis must include `{expected}`",
+                path.display()
+            ))?;
         require_pr_summary_witness_line(
             section,
             path,
@@ -10005,9 +10073,21 @@ fn require_pr_summary_witness_plan_projection(
             &expected_build_this_first,
         )?;
         require_pr_summary_witness_minimal_repro(section, path, card_id, card)?;
+        let expected_route = card.witness_routes.first().map_or_else(
+            || "  - Route: no witness route was selected; route this to human review.".to_string(),
+            |route| format!("  - Route: `{}` because {}", route.kind, route.reason),
+        );
+        if !section
+            .lines()
+            .filter(|line| line.starts_with("  - Route:"))
+            .eq([expected_route.as_str()])
+        {
+            return Err(format!(
+                "{} pr-summary witness plan for `{card_id}` must include exactly one matching route: `{expected_route}`",
+                path.display()
+            ));
+        }
         if let Some(route) = card.witness_routes.first() {
-            let expected = format!("  - Route: `{}` because {}", route.kind, route.reason);
-            require_pr_summary_witness_line(section, path, card_id, "primary route", &expected)?;
             if let Some(command) = &route.command {
                 let expected = format!("```bash\n{command}\n```");
                 require_pr_summary_witness_line(
@@ -10026,10 +10106,13 @@ fn require_pr_summary_witness_plan_projection(
                     "  - No automatic command is available; route this to human review.",
                 )?;
             }
-        } else {
-            let expected = "  - Route: no witness route was selected; route this to human review.";
-            require_pr_summary_witness_line(section, path, card_id, "manual route", expected)?;
         }
+    }
+    if entries.len() != card_projections.len() {
+        return Err(format!(
+            "{} has extra individual PR witness entries",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -11811,6 +11894,60 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
         let cleanup = std::fs::remove_dir_all(&root).map_err(|err| err.to_string());
         result?;
         cleanup
+    }
+
+    #[test]
+    fn owner_contract_groups_require_matching_samples_counts_and_route() -> Result<(), String> {
+        let cards = (1..=4)
+            .map(|line| {
+                let mut card = minimal_comment_card_projection(
+                    &format!("id-{line}"),
+                    "unsafe_fn",
+                    "f",
+                    "unsafe_declaration",
+                );
+                card.line = line;
+                card
+            })
+            .collect::<Vec<_>>();
+        let owners = cards.iter().collect::<Vec<_>>();
+        let sample = concat!(
+            "## Card table\n\n",
+            "| (grouped) | owner_contract | — | src/lib.rs:1, src/lib.rs:2, src/lib.rs:3 and 1 more | `unsafe_declaration` | 4 owner-contract obligations across 4 unsafe declaration sites — see `cards.json` for full list | — | — | — | — |\n\n",
+            "## Witness plan\n\n",
+            "- (grouped) 4 owner-contract obligations across 4 unsafe declaration sites — see `cards.json` for full list\n",
+            "  - Route: `human-deep-review` — add a `# Safety` section naming caller obligations for each site.\n\n",
+            "## Trust boundary\n",
+        );
+        let check =
+            |text: &str| require_pr_summary_owner_group(text, Path::new("pr-summary.md"), &owners);
+        check(sample)?;
+        for cue in [
+            "src/lib.rs:2",
+            "and 1 more",
+            "`unsafe_declaration`",
+            "4 owner-contract",
+            "human-deep-review",
+        ] {
+            err_text(check(&sample.replace(cue, "incorrect")))?;
+        }
+        for marker in ["| (grouped)", "- (grouped)", "  - Route:"] {
+            let extra = format!("{marker} conflicting data\n{marker}");
+            err_text(check(&sample.replace(marker, &extra)))?;
+        }
+        err_text(require_pr_summary_owner_group(
+            sample,
+            Path::new("pr-summary.md"),
+            &[],
+        ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn actionability_matches_witness_mismatch_cards() {
+        assert!(class_is_actionable("witness_mismatch"));
+        assert!(!class_is_actionable("guarded_and_witnessed"));
+        assert!(!class_is_actionable("not_a_class"));
     }
 
     fn minimal_comment_card_projection(

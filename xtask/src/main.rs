@@ -17800,6 +17800,19 @@ Snapshot reports:
     }
 
     #[test]
+    fn first_pr_artifact_checker_compares_new_gaps_separately_from_open_gaps() -> Result<(), String>
+    {
+        let dir = first_pr_identity_fixture("unsafe-review-policy-new-gaps")?;
+        mutate_json_fixture(&dir.join("cards.json"), |cards| {
+            cards["summary"]["new_gaps"] = serde_json::json!(0);
+            Ok(())
+        })?;
+        let err = finish_first_pr_identity_error(&dir)?;
+        assert!(err.contains("policy-report.json summary.new_gaps"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn top_card_operation_preserves_quoted_binding_and_checks_the_suffix() -> Result<(), String> {
         let dir = first_pr_identity_fixture("unsafe-review-operation-quoted-binding")?;
         let original = "unsafe { ptr.cast::<Header>().read() }";
@@ -20161,6 +20174,28 @@ Snapshot reports:
         assert!(result.err().unwrap_or_default().contains(
             "top card `card-1` primary route command must include fenced command `cargo +nightly miri test card`"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn first_pr_artifact_checker_rejects_pr_summary_duplicate_projections() -> Result<(), String> {
+        for (prefix, expected) in [
+            ("| `card-1` |", "extra card table rows"),
+            ("  - Route:", "exactly one matching route"),
+            (
+                "- `card-1` hypothesis:",
+                "extra individual PR witness entries",
+            ),
+        ] {
+            let dir = first_pr_identity_fixture("unsafe-review-duplicate-projection")?;
+            let path = dir.join("pr-summary.md");
+            let summary = read_to_string(&path)?;
+            let duplicate = format!("{prefix} conflicting projection\n{prefix}");
+            fs::write(&path, summary.replacen(prefix, &duplicate, 1))
+                .map_err(|err| format!("write {} failed: {err}", path.display()))?;
+            let err = finish_first_pr_identity_error(&dir)?;
+            assert!(err.contains(expected), "{err}");
+        }
         Ok(())
     }
 
