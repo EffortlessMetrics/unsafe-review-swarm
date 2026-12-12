@@ -1,5 +1,8 @@
-use super::owner_context::{context_before_site, find_owner};
-use super::text_detection::{LineCommentState, line_for_text_detection};
+use super::js_context::{
+    JsLine, OwnerLines, is_js_backed_byte_capture, is_simple_identifier, let_binding_name,
+    line_mentions_identifier,
+};
+use super::owner_context::context_before_site;
 use super::{
     ScannedSite, contains_any, contains_call_name, context_slice, first_non_ws_column, one_line,
     visibility_for_snippet,
@@ -8,50 +11,41 @@ use crate::domain::{
     OperationFamily, SourceLocation, SourceRole, UnsafeOperation, UnsafeSite, UnsafeSiteKind,
 };
 use crate::input::diff::DiffIndex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-
-#[derive(Clone, Debug)]
-struct JsBufferLine {
-    idx: usize,
-    line_no: usize,
-    text: String,
-    owner: String,
-}
 
 pub(super) fn detect_js_buffer_reentry_sites(
     rel: &PathBuf,
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
+    by_owner: &OwnerLines,
 ) -> Vec<ScannedSite> {
-    let signals = js_buffer_reentry_lines(lines);
-    let helper_materializers = js_buffer_materializer_owners(&signals);
-    let mut by_owner = BTreeMap::<String, Vec<JsBufferLine>>::new();
-    for signal in signals {
-        by_owner
-            .entry(signal.owner.clone())
-            .or_default()
-            .push(signal);
-    }
-
+    let helper_materializers = by_owner
+        .iter()
+        .filter(|(_, lines)| {
+            lines
+                .iter()
+                .any(|line| is_js_buffer_materialization(&line.text))
+        })
+        .map(|(owner, _)| owner.clone())
+        .collect::<BTreeSet<_>>();
     let mut sites = Vec::new();
-    for (owner, mut owner_lines) in by_owner {
-        owner_lines.sort_by_key(|line| line.line_no);
+    for (owner, owner_lines) in by_owner {
         if let Some(site) = js_buffer_materialize_after_reentry_site(
             rel,
             diff,
             repo_mode,
             lines,
-            &owner,
-            &owner_lines,
+            owner,
+            owner_lines,
             &helper_materializers,
         ) {
             sites.push(site);
             continue;
         }
         if let Some(site) =
-            js_buffer_stale_span_use_site(rel, diff, repo_mode, lines, &owner, &owner_lines)
+            js_buffer_stale_span_use_site(rel, diff, repo_mode, lines, owner, owner_lines)
         {
             sites.push(site);
         }
@@ -65,7 +59,7 @@ fn js_buffer_materialize_after_reentry_site(
     repo_mode: bool,
     lines: &[&str],
     owner: &str,
-    owner_lines: &[JsBufferLine],
+    owner_lines: &[JsLine],
     helper_materializers: &BTreeSet<String>,
 ) -> Option<ScannedSite> {
     let capture_idx = owner_lines
@@ -132,7 +126,7 @@ fn js_buffer_stale_span_use_site(
     repo_mode: bool,
     lines: &[&str],
     owner: &str,
-    owner_lines: &[JsBufferLine],
+    owner_lines: &[JsLine],
 ) -> Option<ScannedSite> {
     let capture_idx = owner_lines
         .iter()
@@ -155,7 +149,7 @@ fn js_buffer_stale_span_use_site(
             {
                 return None;
             }
-            let span = js_buffer_let_binding(&line.text)?;
+            let span = let_binding_name(&line.text)?;
             Some((idx, span))
         })?;
     let reentry_idx = owner_lines
@@ -236,39 +230,9 @@ fn js_buffer_stale_span_use_site(
     })
 }
 
-fn js_buffer_reentry_lines(lines: &[&str]) -> Vec<JsBufferLine> {
-    let mut out = Vec::new();
-    let mut state = LineCommentState::default();
-    for (idx, raw) in lines.iter().enumerate() {
-        let detection_line = line_for_text_detection(raw, &mut state);
-        let text = detection_line.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let Some(owner) = find_owner(lines, idx) else {
-            continue;
-        };
-        out.push(JsBufferLine {
-            idx,
-            line_no: idx + 1,
-            text: text.to_string(),
-            owner,
-        });
-    }
-    out
-}
-
-fn js_buffer_materializer_owners(lines: &[JsBufferLine]) -> BTreeSet<String> {
-    lines
-        .iter()
-        .filter(|line| is_js_buffer_materialization(&line.text))
-        .map(|line| line.owner.clone())
-        .collect()
-}
-
 fn js_buffer_materialization_after_reentry(
     owner: &str,
-    lines: &[JsBufferLine],
+    lines: &[JsLine],
     reentry_idx: usize,
     helper_materializers: &BTreeSet<String>,
     capture_binding: Option<&str>,
@@ -302,9 +266,9 @@ fn js_buffer_reentry_changed(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     rel: &PathBuf,
-    capture: &JsBufferLine,
-    reentry: &JsBufferLine,
-    materialize: &JsBufferLine,
+    capture: &JsLine,
+    reentry: &JsLine,
+    materialize: &JsLine,
 ) -> bool {
     diff.is_none_or(|diff| {
         repo_mode
@@ -314,23 +278,11 @@ fn js_buffer_reentry_changed(
     })
 }
 
-fn is_js_buffer_descriptor_capture(line: &str) -> bool {
-    line.contains("StringOrBuffer::from_js")
+pub(super) fn is_js_buffer_descriptor_capture(line: &str) -> bool {
+    is_js_backed_byte_capture(line)
         || contains_call_name(line, "as_array_buffer")
         || (is_js_buffer_async_descriptor_helper(line)
             && contains_any(line, &["ArrayBuffer", "ArrayBufferView", "StringOrBuffer"]))
-        || (contains_call_name(line, "from_js")
-            && contains_any(
-                line,
-                &[
-                    "ArrayBuffer",
-                    "ArrayBufferView",
-                    "TypedArray",
-                    "JSArrayBuffer",
-                    "JSArrayBufferView",
-                    "StringOrBuffer",
-                ],
-            ))
 }
 
 fn is_js_buffer_async_descriptor_helper(line: &str) -> bool {
@@ -338,23 +290,12 @@ fn is_js_buffer_async_descriptor_helper(line: &str) -> bool {
         || contains_call_name(line, "from_js_with_encoding_maybe_async_into")
 }
 
-fn js_buffer_capture_binding(lines: &[JsBufferLine], capture_idx: usize) -> Option<String> {
+fn js_buffer_capture_binding(lines: &[JsLine], capture_idx: usize) -> Option<String> {
     let line = lines.get(capture_idx)?.text.as_str();
-    js_buffer_let_binding(line).or_else(|| js_buffer_struct_initializer_binding(lines, capture_idx))
+    let_binding_name(line).or_else(|| js_buffer_struct_initializer_binding(lines, capture_idx))
 }
 
-fn js_buffer_let_binding(line: &str) -> Option<String> {
-    let (before_assignment, _) = line.split_once('=')?;
-    let mut binding = before_assignment.trim().strip_prefix("let ")?.trim();
-    binding = binding.strip_prefix("mut ").unwrap_or(binding).trim();
-    let binding = binding.split(':').next().unwrap_or(binding).trim();
-    is_simple_identifier(binding).then(|| binding.to_string())
-}
-
-fn js_buffer_struct_initializer_binding(
-    lines: &[JsBufferLine],
-    capture_idx: usize,
-) -> Option<String> {
+fn js_buffer_struct_initializer_binding(lines: &[JsLine], capture_idx: usize) -> Option<String> {
     let capture = lines.get(capture_idx)?.text.trim();
     let (field, _) = capture.split_once(':')?;
     if !is_simple_identifier(field.trim()) {
@@ -363,41 +304,13 @@ fn js_buffer_struct_initializer_binding(
     for line in lines[..capture_idx].iter().rev() {
         let text = line.text.trim();
         if text.contains('{') {
-            return js_buffer_let_binding(text);
+            return let_binding_name(text);
         }
         if text.ends_with(';') || text == "}" || text == "}," {
             break;
         }
     }
     None
-}
-
-fn line_mentions_identifier(line: &str, identifier: &str) -> bool {
-    let mut cursor = line;
-    while let Some(pos) = cursor.find(identifier) {
-        let before = cursor[..pos].chars().next_back();
-        let after = &cursor[pos + identifier.len()..];
-        let starts_on_boundary = before.is_none_or(|ch| !is_ident_continue(ch));
-        let ends_on_boundary = after.chars().next().is_none_or(|ch| !is_ident_continue(ch));
-        if starts_on_boundary && ends_on_boundary {
-            return true;
-        }
-        cursor = &after[after.chars().next().map_or(after.len(), char::len_utf8)..];
-    }
-    false
-}
-
-fn is_simple_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-}
-
-fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphanumeric()
 }
 
 fn is_possible_js_reentry(line: &str) -> bool {
@@ -419,7 +332,7 @@ fn is_possible_js_reentry(line: &str) -> bool {
             && contains_call_name(line, "get"))
 }
 
-fn is_js_buffer_stability_boundary(capture: &JsBufferLine, line: &str) -> bool {
+fn is_js_buffer_stability_boundary(capture: &JsLine, line: &str) -> bool {
     is_possible_js_reentry(line)
         || (is_js_buffer_async_descriptor_helper(&capture.text)
             && is_async_scheduling_boundary(line))
@@ -517,11 +430,11 @@ fn is_span_passed_as_argument(line: &str, span_binding: &str) -> bool {
 }
 
 fn js_buffer_stale_span_expression(
-    capture: &JsBufferLine,
-    span: &JsBufferLine,
-    reentry: &JsBufferLine,
-    use_line: &JsBufferLine,
-    stale_guard: Option<&JsBufferLine>,
+    capture: &JsLine,
+    span: &JsLine,
+    reentry: &JsLine,
+    use_line: &JsLine,
+    stale_guard: Option<&JsLine>,
 ) -> String {
     let mut text = format!(
         "stable-byte-source-getter-reentry candidate; missing stable-byte evidence: no refetch, snapshot, or pin found after JS reentry; proof required: observable-red-green; JS-backed buffer span materialized before possible JS reentry and used afterward without re-fetch, re-validation, or pinning; capture: {}; span: {}; reentry: {}; use: {}",
@@ -539,7 +452,7 @@ fn js_buffer_stale_span_expression(
     text
 }
 
-fn js_buffer_stable_byte_family(capture: &JsBufferLine) -> OperationFamily {
+fn js_buffer_stable_byte_family(capture: &JsLine) -> OperationFamily {
     if is_js_buffer_async_descriptor_helper(&capture.text) {
         OperationFamily::StableByteSourceRabAsync
     } else {
@@ -548,9 +461,9 @@ fn js_buffer_stable_byte_family(capture: &JsBufferLine) -> OperationFamily {
 }
 
 fn js_buffer_stable_byte_expression(
-    capture: &JsBufferLine,
-    reentry: &JsBufferLine,
-    materialize: &JsBufferLine,
+    capture: &JsLine,
+    reentry: &JsLine,
+    materialize: &JsLine,
 ) -> String {
     if is_js_buffer_async_descriptor_helper(&capture.text) {
         format!(

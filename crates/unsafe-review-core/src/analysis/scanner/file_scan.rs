@@ -1,8 +1,8 @@
 use super::super::target_feature::{callee_target_feature, target_feature_callees};
 use super::{
     ScannedSite, detect_syntax_sites, disposition, extern_fn_names, extern_static_names,
-    fallback_scan, js_buffer_reentry, js_native_ffi_byte_source, js_shared_byte_source,
-    local_module_names, panic_from_safe_js, static_mut_names, syntax_scan, union_declarations,
+    fallback_scan, js_context, local_module_names, static_mut_names, syntax_scan,
+    text_detection::masked_lines, union_declarations,
 };
 use crate::domain::OperationFamily;
 use crate::input::diff::DiffIndex;
@@ -41,8 +41,9 @@ pub(crate) fn scan_file(
     let abs = root.join(rel);
     let text =
         fs::read_to_string(&abs).map_err(|err| format!("read {} failed: {err}", abs.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let parsed = super::super::syntax::parse_source(text.as_str());
+    let parsed = super::super::syntax::parse_source(text);
+    let lines: Vec<&str> = parsed.text.lines().collect();
+    let masked = masked_lines(&lines);
     let extern_names = extern_fn_names(&lines);
     let extern_statics = extern_static_names(&lines);
     let local_static_muts = static_mut_names(&lines);
@@ -65,7 +66,15 @@ pub(crate) fn scan_file(
         nonnull: &nonnull,
         entries: Vec::new(),
     };
-    let mut out = fallback_scan::sites(rel, diff, repo_mode, &lines, &mut dispatch, &mut seen);
+    let mut out = fallback_scan::sites(
+        rel,
+        diff,
+        repo_mode,
+        &lines,
+        &masked,
+        &mut dispatch,
+        &mut seen,
+    );
     let fallback_entries = dispatch.entries;
     out.extend(syntax_scan::backfill_sites(
         rel,
@@ -76,18 +85,7 @@ pub(crate) fn scan_file(
         &syntax_index,
         &mut seen,
     ));
-    out.extend(js_buffer_reentry::detect_js_buffer_reentry_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(js_shared_byte_source::detect_js_shared_byte_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(js_native_ffi_byte_source::detect_js_native_ffi_byte_sites(
-        rel, diff, repo_mode, &lines,
-    ));
-    out.extend(panic_from_safe_js::detect_panic_from_safe_js_sites(
-        rel, diff, repo_mode, &lines,
-    ));
+    out.extend(js_context::sites(rel, diff, repo_mode, &lines, &masked));
     let callees = target_feature_callees(&lines);
     if !callees.is_empty() {
         for site in &mut out {
@@ -112,7 +110,7 @@ pub(crate) fn scan_file(
     Ok(FileScanResult {
         sites: out,
         scan_ms,
-        bytes: text.len() as u64,
+        bytes: parsed.text.len() as u64,
         lines: lines.len() as u64,
         fallback_entries,
     })

@@ -14,20 +14,19 @@ pub(super) fn sites(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
+    masked: &[String],
     dispatch: &mut super::disposition::FallbackDispatch<'_>,
     seen: &mut BTreeSet<(usize, String, String)>,
 ) -> Vec<ScannedSite> {
     let syntax_sites: &[_] = dispatch.syntax_sites;
     let syntax_index = dispatch.syntax_index;
     let nonnull: &super::disposition::NonNullDecisions = dispatch.nonnull;
-    let in_unsafe_block = unsafe_block_scope_per_line(lines);
+    let in_unsafe_block = unsafe_block_scope_per_line(masked);
     let mut out = Vec::new();
-    let mut line_comment_state = super::LineCommentState::default();
     for (idx, raw) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw.trim();
-        let detection_line = line_for_text_detection(raw, &mut line_comment_state);
-        let detection_trimmed = detection_line.trim();
+        let detection_trimmed = masked[idx].trim();
         if detection_trimmed.is_empty() {
             continue;
         }
@@ -153,17 +152,14 @@ pub(super) fn sites(
 ///   previous `unsafe {`, or
 /// - `unsafe {` appears somewhere on the same line before the operation marker would
 ///   appear (conservatively: if any `unsafe {` is opened on this line we mark it true).
-fn unsafe_block_scope_per_line(lines: &[&str]) -> Vec<bool> {
+fn unsafe_block_scope_per_line(lines: &[String]) -> Vec<bool> {
     let mut result = vec![false; lines.len()];
     // Stack of brace depths *before* the matching `unsafe {` was opened.
     // The line is in scope when current brace_depth > *stack.last().
     let mut unsafe_stack: Vec<usize> = Vec::new();
     let mut brace_depth: usize = 0;
-    let mut state = super::LineCommentState::default();
 
-    for (idx, raw) in lines.iter().enumerate() {
-        let detection = line_for_text_detection(raw, &mut state);
-
+    for (idx, detection) in lines.iter().enumerate() {
         // Is this line already in scope from a previous `unsafe {`?
         let already_in_scope = unsafe_stack
             .last()

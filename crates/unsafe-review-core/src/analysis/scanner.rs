@@ -30,6 +30,7 @@ mod fallback_scan;
 mod file_scan;
 mod item_names;
 mod js_buffer_reentry;
+mod js_context;
 mod js_native_ffi_byte_source;
 mod js_shared_byte_source;
 mod owner_context;
