@@ -345,6 +345,7 @@ mod tests {
             unresolved_diff_files: BTreeSet::from([PathBuf::from("gone.rs")]),
             rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: std::collections::BTreeMap::new(),
+            selected_policy: None,
         }
     }
 

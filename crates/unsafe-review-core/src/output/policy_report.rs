@@ -6,8 +6,8 @@ use crate::policy::{
 };
 use crate::util::slug;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TRUST_BOUNDARY: &str = "Advisory no-new-debt policy report only; this is static unsafe contract review over existing ReviewCards and policy ledgers. It does not execute witnesses, is not a proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim unless a matching witness receipt says so, and does not enforce blocking policy.";
@@ -110,20 +110,25 @@ pub(crate) fn evaluate(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
 }
 
 fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<PolicyReport, String> {
-    let baseline_entries = ledger_entries(
-        &output
-            .root
-            .join("policy")
-            .join("unsafe-review-baseline.toml"),
-        LedgerKind::Baseline,
-    )?;
-    let suppression_entries = ledger_entries(
-        &output
-            .root
-            .join("policy")
-            .join("unsafe-review-suppressions.toml"),
-        LedgerKind::Suppression,
-    )?;
+    let (baseline_entries, suppression_entries) = match &output.selected_policy {
+        Some(selected) => (
+            Cow::Borrowed(selected.baseline.as_slice()),
+            Cow::Borrowed(selected.suppressions.as_slice()),
+        ),
+        None => {
+            let policy = output.root.join("policy");
+            (
+                Cow::Owned(load_ledger_entries(
+                    &crate::baseline_ledger_path(&output.root),
+                    LedgerKind::Baseline,
+                )?),
+                Cow::Owned(load_ledger_entries(
+                    &policy.join("unsafe-review-suppressions.toml"),
+                    LedgerKind::Suppression,
+                )?),
+            )
+        }
+    };
     let current_ids = output
         .cards
         .iter()
@@ -134,7 +139,7 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
     // is absent because the PR didn't touch that file — not because the gap was fixed.
     // (SPEC-0030 §diff-scope constraint; mirrors the summary.rs resolved_count logic.)
     let resolved_baseline = baseline_entries
-        .into_iter()
+        .iter()
         // The analyzer withholds absence claims on selected-owner and
         // incomplete scans, even if the same file appears in the report.
         .filter(|entry| output.summary.resolved_gaps != 0 && !current_ids.contains(&entry.card_id))
@@ -151,10 +156,14 @@ fn evaluate_with_date(output: &AnalyzeOutput, audit_date: &str) -> Result<Policy
                 })
             }
         })
+        .cloned()
+        .map(PolicyLedgerEntry::from)
         .collect::<Vec<_>>();
     let expired_suppressions = suppression_entries
-        .into_iter()
+        .iter()
         .filter(|entry| is_expired(entry.expires.as_deref(), audit_date))
+        .cloned()
+        .map(PolicyLedgerEntry::from)
         .collect::<Vec<_>>();
     let cards = output
         .cards
@@ -426,10 +435,6 @@ fn render_ledger_section(out: &mut String, title: &str, entries: &[PolicyLedgerE
     out.push('\n');
 }
 
-fn ledger_entries(path: &Path, kind: LedgerKind) -> Result<Vec<PolicyLedgerEntry>, String> {
-    load_ledger_entries(path, kind).map(|entries| entries.into_iter().map(From::from).collect())
-}
-
 impl From<PolicyLedgerRecord> for PolicyLedgerEntry {
     fn from(entry: PolicyLedgerRecord) -> Self {
         Self {
@@ -554,7 +559,7 @@ mod tests {
     use super::*;
     use crate::api::{AnalysisMode, AnalyzeInput, DiffSource, PolicyMode, Scope, analyze};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

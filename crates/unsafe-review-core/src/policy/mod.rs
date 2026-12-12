@@ -95,8 +95,17 @@ impl From<&CoverageBlock> for SnapshotCoverage {
     }
 }
 
+/// Ledgers parsed from the exact same input as a local analysis. Even an
+/// empty selection is authoritative. Reports must never fall back to disk.
+#[derive(Clone, Debug)]
+pub struct SelectedPolicy {
+    pub(crate) baseline: Vec<LedgerEntry>,
+    pub(crate) suppressions: Vec<LedgerEntry>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PolicyState {
+    pub(crate) selected: Option<SelectedPolicy>,
     baseline_ids: BTreeSet<String>,
     suppression_ids: BTreeSet<String>,
     /// Coverage snapshot loaded from `policy/unsafe-review-baseline-snapshot.toml`.
@@ -118,6 +127,7 @@ impl PolicyState {
     pub(crate) fn load(root: &Path) -> Result<Self, String> {
         let policy_dir = root.join("policy");
         Ok(Self {
+            selected: None,
             baseline_ids: load_ledger_ids(&baseline_ledger_path(root), LedgerKind::Baseline)?,
             suppression_ids: load_ledger_ids(
                 &policy_dir.join("unsafe-review-suppressions.toml"),
@@ -130,15 +140,19 @@ impl PolicyState {
     }
 
     pub(crate) fn from_snapshot(snapshot: &crate::LocalSourceSnapshot) -> Result<Self, String> {
-        let ids = |name: &str, kind| -> Result<_, String> {
+        let entries = |name: &str, kind| {
             let path = Path::new(name);
-            let Some(text) = snapshot.current_text(path) else {
-                return Ok(BTreeSet::new());
-            };
-            Ok(parse_ledger_entries(path, kind, text)?
-                .into_iter()
-                .map(|entry| entry.card_id)
-                .collect())
+            snapshot.current_text(path).map_or_else(
+                || Ok(Vec::new()),
+                |text| parse_ledger_entries(path, kind, text),
+            )
+        };
+        let selected = SelectedPolicy {
+            baseline: entries("policy/unsafe-review-baseline.toml", LedgerKind::Baseline)?,
+            suppressions: entries(
+                "policy/unsafe-review-suppressions.toml",
+                LedgerKind::Suppression,
+            )?,
         };
         let path = Path::new("policy/unsafe-review-baseline-snapshot.toml");
         let coverage_snapshot = snapshot
@@ -147,11 +161,17 @@ impl PolicyState {
             .transpose()?
             .unwrap_or_default();
         Ok(Self {
-            baseline_ids: ids("policy/unsafe-review-baseline.toml", LedgerKind::Baseline)?,
-            suppression_ids: ids(
-                "policy/unsafe-review-suppressions.toml",
-                LedgerKind::Suppression,
-            )?,
+            baseline_ids: selected
+                .baseline
+                .iter()
+                .map(|entry| entry.card_id.clone())
+                .collect(),
+            suppression_ids: selected
+                .suppressions
+                .iter()
+                .map(|entry| entry.card_id.clone())
+                .collect(),
+            selected: Some(selected),
             coverage_snapshot,
         })
     }

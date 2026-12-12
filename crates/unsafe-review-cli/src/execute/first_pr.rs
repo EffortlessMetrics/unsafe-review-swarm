@@ -3175,6 +3175,7 @@ mod tests {
             unresolved_diff_files: std::collections::BTreeSet::new(),
             rejected_diff_files: std::collections::BTreeSet::new(),
             coverage_snapshot: std::collections::BTreeMap::new(),
+            selected_policy: None,
         };
         let check = CheckOptions {
             root: Path::new("fixtures/safe_code_no_cards").to_path_buf(),
@@ -4206,6 +4207,7 @@ mod tests {
             unresolved_diff_files: std::collections::BTreeSet::new(),
             rejected_diff_files: std::collections::BTreeSet::new(),
             coverage_snapshot: std::collections::BTreeMap::new(),
+            selected_policy: None,
         }
     }
 

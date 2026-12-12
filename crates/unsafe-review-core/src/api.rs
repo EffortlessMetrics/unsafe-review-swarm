@@ -343,6 +343,9 @@ pub struct AnalyzeOutput {
     /// from the same slot-level comparison the summary uses (SPEC-0030 §single-truth).
     /// Empty when no snapshot file exists (no worsened/improved projection possible).
     pub coverage_snapshot: BTreeMap<String, SnapshotCoverage>,
+    /// Parsed ledgers for local snapshots, including authoritative absence.
+    /// Ordinary checkout-based analyses use `None`.
+    pub selected_policy: Option<crate::SelectedPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,6 +418,8 @@ pub fn evaluate_policy_report(mut input: AnalyzeInput) -> Result<PolicyReport, S
     policy_report::evaluate(&output)
 }
 
+/// Local snapshots use their captured ledgers. Ordinary checkout analyses
+/// continue to read ledger metadata from the analysis root at report time.
 pub fn evaluate_policy_report_from_output(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
     policy_report::evaluate(output)
 }

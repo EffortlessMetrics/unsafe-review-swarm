@@ -56,6 +56,9 @@ Line comparisons normalize CRLF. The identity covers the original bytes.
 
 The analysis uses selected Rust sources and tests, the root manifest and
 tracked review policy. Local snapshots exclude imported checkout receipts.
+Policy reports derived from these outputs use the captured ledgers, including
+their absence. An empty diff, a capped scan or an interrupted scan inherits
+unseen baseline entries. The same rule applies to external `check --diff`.
 The JSON `changeset` names the Git identities, source digest, selected and
 omitted files, renames, and scope limitations. In a `work` report the outer
 `scope` describes the detector mode (`diff`). Use `changeset.scope` for the

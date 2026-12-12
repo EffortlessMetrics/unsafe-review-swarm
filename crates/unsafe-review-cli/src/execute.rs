@@ -4545,6 +4545,7 @@ mod tests {
             unresolved_diff_files: unresolved.iter().map(PathBuf::from).collect(),
             rejected_diff_files: rejected.iter().map(PathBuf::from).collect(),
             coverage_snapshot: BTreeMap::new(),
+            selected_policy: None,
         }
     }
 

@@ -43,7 +43,10 @@ pre-publish #2250); not in the published 0.5.0 crates.
 - Local review now reads staged code from the Git index, compares unstaged
   changes against that index, and includes untracked Rust files in combined
   worktree review. Follow-up commands for individual cards verify the original
-  change set before showing details.
+  change set before showing details. Policy reports use the selected ledgers.
+  Rust callers constructing an `AnalyzeOutput` literal for a checkout should
+  set the new `selected_policy` field to `None`. Empty or capped diffs no
+  longer mark unseen baseline entries as resolved.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
 
 ## 0.5.0 - 2026-09-17

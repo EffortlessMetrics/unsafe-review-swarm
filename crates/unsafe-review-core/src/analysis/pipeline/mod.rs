@@ -319,7 +319,6 @@ fn run(
         scan_capped,
         input.max_cards,
     );
-    let coverage_snapshot = policy_state.coverage_snapshot.clone();
     let output = AnalyzeOutput {
         analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
         schema_version: "0.1".to_string(),
@@ -333,7 +332,8 @@ fn run(
         diff_scoped_files: diff_scoped_files_set,
         unresolved_diff_files: unresolved_diff_files_set,
         rejected_diff_files: rejected_diff_files_set,
-        coverage_snapshot,
+        coverage_snapshot: policy_state.coverage_snapshot,
+        selected_policy: policy_state.selected,
     };
     // Emit a final status event.  A capped scan emits a partial status that
     // carries stop_reason=max_cards and cap=N so consumers and the gate
@@ -574,6 +574,7 @@ fn partial_analyze_output(
         unresolved_diff_files: unresolved_diff_files.clone(),
         rejected_diff_files: rejected_diff_files.clone(),
         coverage_snapshot: policy_state.coverage_snapshot.clone(),
+        selected_policy: policy_state.selected.clone(),
     }
 }
 

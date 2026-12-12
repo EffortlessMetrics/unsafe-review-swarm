@@ -13,6 +13,49 @@ fn pair() -> LocalScope {
 }
 
 #[test]
+fn policy_reports_use_only_the_selected_ledgers() -> Result<(), String> {
+    use unsafe_review_core::evaluate_policy_report_from_output;
+
+    let dir = fresh_repo("snapshot-policy-report")?;
+    write(&dir, SRC, FIRST)?;
+    git(&dir, &["add", SRC])?;
+    let ledger = "policy/unsafe-review-suppressions.toml";
+    let expired = r#"
+[[entries]]
+card_id = "UR-selected-only-c1"
+owner = "testing"
+reason = "known review"
+evidence = "test: selected"
+expires = "2020-01-01"
+"#;
+    write(&dir, ledger, expired)?;
+    let missing = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert!(missing.current_text(Path::new(ledger)).is_none());
+    let first = missing.analyze(None)?;
+    assert!(!first.cards.is_empty());
+    assert!(
+        evaluate_policy_report_from_output(&first)?
+            .expired_suppressions
+            .is_empty()
+    );
+
+    git(&dir, &["add", ledger])?;
+    let selected = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let output = selected.analyze(None)?;
+    write(&dir, ledger, "[broken")?;
+    write(&dir, "policy/unsafe-review-baseline.toml", "[broken")?;
+    selected.verify_current()?;
+    let report = evaluate_policy_report_from_output(&output)?;
+    assert_eq!(report.expired_suppressions.len(), 1);
+    assert_eq!(
+        report.expired_suppressions[0].card_id,
+        "UR-selected-only-c1"
+    );
+    assert!(report.resolved_baseline.is_empty());
+    Ok(())
+}
+
+#[test]
 fn empty_diff_cannot_resolve_baseline_entries() -> Result<(), String> {
     let dir = fresh_repo("snapshot-empty-baseline")?;
     write(
