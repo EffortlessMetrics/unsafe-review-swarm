@@ -136,6 +136,7 @@ fn repo_publishing_does_not_follow_old_artifact_symlinks() -> TestResult {
     }
     Ok(())
 }
+
 #[test]
 fn repo_recovery_after_mixed_directories_preserves_order_and_counts() -> TestResult {
     let temp = TempDir::new("repo-mixed-checkpoint")?;
@@ -191,5 +192,101 @@ fn repo_failed_promotion_does_not_expand_a_capped_report() -> TestResult {
     assert_eq!(partial["summary"]["unsafe_sites"], 2);
     assert_eq!(partial["summary"]["scan_capped"], true);
     assert_eq!(partial["summary"]["scan_limitations"]["incomplete"], true);
+    Ok(())
+}
+
+fn assert_latency_alias_rejected(root: &Path, output: &Path, latency: &Path) -> TestResult {
+    let result = run_failure([
+        OsString::from("repo"),
+        "--root".into(),
+        root.into(),
+        "--out".into(),
+        output.into(),
+        "--latency-out".into(),
+        latency.into(),
+    ])?;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8(result.stderr)?.contains("--latency-out"));
+    assert!(!output.with_file_name("unsafe-review-gate.json").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_rejects_latency_aliases_before_creating_report_or_sidecar() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new("repo-latency-alias")?;
+    let root = temp.path();
+    let dir = root.join("out");
+    let output = dir.join("new/report.json");
+    fs::create_dir(&dir)?;
+    symlink(&dir, root.join("alias"))?;
+    for filename in [
+        "report.json",
+        "report.json.status.json",
+        "report.json.partial",
+        "unsafe-review-gate.json",
+    ] {
+        let latency = root.join("alias/new").join(filename);
+        assert_latency_alias_rejected(root, &output, &latency)?;
+        assert!(!dir.join("new").exists());
+    }
+    let dangling = root.join("latency.json");
+    symlink(&output, &dangling)?;
+    assert_latency_alias_rejected(root, &output, &dangling)?;
+    assert!(dangling.is_symlink());
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
+fn repo_rejects_latency_hard_links_before_changing_either_file() -> TestResult {
+    let temp = TempDir::new("repo-latency-hard-link")?;
+    let root = temp.path();
+    let output = root.join("report.json");
+    let latency = root.join("receipt.json");
+    fs::write(&output, "previous run")?;
+    fs::hard_link(&output, &latency)?;
+    assert_latency_alias_rejected(root, &output, &latency)?;
+    assert_eq!(fs::read_to_string(output)?, "previous run");
+    assert_eq!(fs::read_to_string(latency)?, "previous run");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_replacements_never_broaden_existing_unix_permissions() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("repo-restricted")?;
+    let root = temp.path();
+    let names = [
+        "report.json",
+        "report.json.status.json",
+        "unsafe-review-gate.json",
+    ];
+    for name in names {
+        let path = root.join(name);
+        fs::write(&path, "previous")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    }
+    fs::write(root.join("lib.rs"), "fn quiet() {}\n")?;
+    super::run_success([
+        OsString::from("repo"),
+        "--root".into(),
+        root.into(),
+        "--format".into(),
+        "json".into(),
+        "--out".into(),
+        root.join(names[0]).into(),
+    ])?;
+    for name in names {
+        let path = root.join(name);
+        assert_eq!(
+            fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o400,
+            "{name}"
+        );
+        parse_json(&fs::read_to_string(path)?)?;
+    }
     Ok(())
 }

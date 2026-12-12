@@ -30,8 +30,12 @@ impl ReportPaths {
         }
     }
 
+    pub(super) fn write_partial(&self, rendered: &str) -> Result<(), String> {
+        replace_with_destination(&self.partial, rendered, Some(&self.report))
+    }
+
     pub(super) fn promote(&self, rendered: &str) -> Result<(), String> {
-        replace(&self.partial, rendered)?;
+        self.write_partial(rendered)?;
         fs::rename(&self.partial, &self.report).map_err(|err| {
             format!(
                 "rename partial repo report {} to {} failed: {err}",
@@ -67,12 +71,32 @@ pub(crate) fn repo_protected_outputs(
     ])
 }
 
-fn temporary_sibling(path: &Path) -> io::Result<(PathBuf, File)> {
+fn temporary_sibling(path: &Path, destination: Option<&Path>) -> io::Result<(PathBuf, File)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Set permissions at creation time, before writing any content.
+        // A partial must respect both its own mode and the final report's.
+        // New files still use the caller's umask. Never follow stale links.
+        let mut mode = 0o666;
+        for target in [Some(path), destination].into_iter().flatten() {
+            match target.symlink_metadata() {
+                Ok(meta) if meta.is_file() => mode &= meta.permissions().mode(),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = destination;
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     for _ in 0..64 {
         let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_file_name(format!(".unsafe-review-{}-{id}.tmp", std::process::id()));
-        match File::create_new(&tmp) {
+        match options.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -85,9 +109,17 @@ fn temporary_sibling(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 pub(super) fn replace(path: &Path, contents: &str) -> Result<(), String> {
+    replace_with_destination(path, contents, None)
+}
+
+fn replace_with_destination(
+    path: &Path,
+    contents: &str,
+    destination: Option<&Path>,
+) -> Result<(), String> {
     ensure_parent_dir(path)?;
-    let (tmp, mut file) =
-        temporary_sibling(path).map_err(|err| format!("stage {} failed: {err}", path.display()))?;
+    let (tmp, mut file) = temporary_sibling(path, destination)
+        .map_err(|err| format!("stage {} failed: {err}", path.display()))?;
     let written = file.write_all(contents.as_bytes());
     drop(file);
     if let Err(err) = written.and_then(|()| fs::rename(&tmp, path)) {

@@ -1014,6 +1014,7 @@ name = "unsafe-review-cli"
 version = "0.3.8"
 dependencies = [
  "futures",
+ "same-file",
  "serde_json",
  "signal-hook",
  "tokio",

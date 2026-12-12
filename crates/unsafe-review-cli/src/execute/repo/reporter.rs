@@ -154,7 +154,7 @@ impl Session {
         let mut retained = None;
         if let Some(output) = &checkpoint.output {
             let text = render_with_format(output, &self.format, self.short && signal.is_none());
-            match replace(&self.paths.partial, &text) {
+            match self.paths.write_partial(&text) {
                 Ok(()) => retained = Some(self.paths.partial.as_path()),
                 Err(err) => {
                     message.push_str(&format!("; failed to write partial repo report: {err}"))

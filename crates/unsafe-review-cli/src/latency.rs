@@ -309,34 +309,60 @@ pub(crate) fn running_binary_digest() -> String {
     }
 }
 
-/// Normalize `path` for collision comparison: absolutize relative paths
-/// against the current directory, then resolve filesystem aliases.
-/// `canonicalize` detects symlink aliases (including aliased parent
-/// directories) but requires the path to exist, so it applies only when it
-/// succeeds; otherwise fall back to lexical `.`/`..` resolution, which
-/// covers not-yet-created outputs.
-fn normalize_for_collision(path: &std::path::Path) -> std::path::PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
-            .join(path)
-    };
-    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
-        return canonical;
+/// Resolve existing aliases even when the output or some of its parent
+/// directories do not exist yet. A dangling link may start resolving as
+/// soon as the primary report is created, so it cannot establish separation.
+fn normalize_for_collision(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
     }
+    let absolute = std::path::absolute(path)
+        .map_err(|err| format!("--latency-out cannot resolve {}: {err}", path.display()))?;
     let mut normalized = std::path::PathBuf::new();
     for component in absolute.components() {
         match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::CurDir => {}
+            Component::ParentDir => {
                 normalized.pop();
+            }
+            Component::Normal(name) => {
+                normalized.push(name);
+                if normalized.is_symlink() {
+                    normalized = normalized.canonicalize().map_err(|err| {
+                        format!(
+                            "--latency-out cannot verify separation from unresolved link {}: {err}",
+                            normalized.display()
+                        )
+                    })?;
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
+}
+
+fn same_destination(left: &std::path::Path, right: &std::path::Path) -> Result<bool, String> {
+    if left == right
+        || (cfg!(any(windows, target_os = "macos"))
+            && left.as_os_str().eq_ignore_ascii_case(right.as_os_str()))
+    {
+        return Ok(true);
+    }
+    // Canonical names do not identify hard links. Only compare regular files
+    // so verifying names never opens a pipe or a device.
+    if left.is_file() && right.is_file() {
+        return same_file::is_same_file(left, right).map_err(|err| {
+            format!(
+                "--latency-out cannot compare {} and {}: {err}",
+                left.display(),
+                right.display()
+            )
+        });
+    }
+    Ok(false)
 }
 
 /// Reject a `--latency-out` destination that collides with a command output.
@@ -347,9 +373,9 @@ pub(crate) fn reject_latency_collision(
     latency_out: &std::path::Path,
     protected: &[(&str, &std::path::Path)],
 ) -> Result<(), String> {
-    let candidate = normalize_for_collision(latency_out);
+    let candidate = normalize_for_collision(latency_out)?;
     for (flag, path) in protected {
-        if candidate == normalize_for_collision(path) {
+        if same_destination(&candidate, &normalize_for_collision(path)?)? {
             return Err(format!(
                 "--latency-out must not overwrite the {flag} output (both resolve to {})",
                 candidate.display()
