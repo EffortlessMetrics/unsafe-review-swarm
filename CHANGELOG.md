@@ -36,6 +36,10 @@ pre-publish #2250); not in the published 0.5.0 crates.
   ([#2257](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2257))
 - Test harness: repo-signal pause wait instead of a fixed sleep.
   ([#2253](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2253))
+- CLI reports preserve advisory and policy exit codes when a reader closes
+  the pipe. An explicit `confirm` run stops if it cannot display the command
+  before execution. Local builds refresh the recorded Git commit when a
+  branch advances.
 - Repository and diff scans reuse a bounded inventory of test source within
   each request and skip partial reports when only progress is needed.
   Linked files and directories no longer contribute static test evidence.

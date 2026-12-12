@@ -28,29 +28,19 @@ fn main() {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .filter(|dir| dir.is_dir());
+    // --git-common-dir may return a path relative to the package directory
+    // or an absolute path, particularly in a linked worktree.
     let git_common = Command::new("git")
         .arg("rev-parse")
-        .arg("--absolute-git-common-dir")
+        .arg("--git-common-dir")
         .current_dir(&manifest_dir)
         .output()
         .ok()
+        .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .or_else(|| {
-            // Older git has no --absolute-git-common-dir: a linked worktree
-            // git dir ends in worktrees/<name>, two levels below the
-            // common .git.
-            git_dir.as_ref().and_then(|dir| {
-                let worktrees = dir.parent()?;
-                if worktrees.file_name()?.to_string_lossy() != "worktrees" {
-                    return None;
-                }
-                let common = worktrees.parent()?.to_path_buf();
-                common.is_dir().then_some(common)
-            })
-        });
+        .map(|dir| PathBuf::from(&manifest_dir).join(dir))
+        .filter(|dir| dir.is_dir());
     // Rebuild when the commit identity can move. The worktree HEAD file only
     // names the branch (its mtime survives commits), so track the branch ref
     // itself: the loose ref file, or packed-refs when refs are packed. A
@@ -62,9 +52,15 @@ fn main() {
         if let Some(branch) = head_content.trim().strip_prefix("ref: refs/heads/")
             && let Some(common) = &git_common
         {
-            let loose = common.join("refs/heads").join(branch);
+            let heads = common.join("refs/heads");
+            let loose = heads.join(branch);
             if loose.is_file() {
                 println!("cargo:rerun-if-changed={}", loose.display());
+            } else if heads.is_dir() {
+                // Committing on a packed branch creates a loose ref without
+                // modifying packed-refs. Watching a missing file directly
+                // would force a rebuild on every invocation.
+                println!("cargo:rerun-if-changed={}", heads.display());
             }
             let packed = common.join("packed-refs");
             if packed.is_file() {

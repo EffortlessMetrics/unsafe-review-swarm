@@ -980,7 +980,12 @@ instead. `--dry-run` with `--diff` stays allowed; it executes nothing.
 With `--allow-heavy`, `confirm` picks the `--command` override when given,
 otherwise the card's first witness route that carries a command. Cards that
 route only to `human-deep-review` (or carry no routed command) are refused
-before anything executes. The command runs without a shell: leading
+before anything executes. Before starting the child, `confirm` writes the
+command source, program, arguments and any environment assignments to
+standard output. If this preview cannot be written, even because the reader
+closed the pipe, `confirm` exits 2 without starting the child.
+
+The command runs without a shell. Leading
 `VAR=value` or `VAR='value with spaces'` tokens become environment
 assignments and the rest is whitespace-split into argv. The run is killed
 after `--timeout-seconds` (default 600).
@@ -1042,3 +1047,8 @@ review (check flags, diff path, and root). The stderr prefix names the category:
 Advisory policy (the default) always exits 0 when the review completes,
 regardless of findings. Exit 1 only fires when `--policy no-new-debt` is
 explicit and the diff adds or worsens coverage gaps.
+
+If a reader such as `head` closes the report pipe early, the CLI finishes
+the review and preserves its exit code, including exit 1 for a policy
+violation. Other output errors, such as a full disk, return exit 2.
+The pre-execution preview for `confirm --allow-heavy` must always succeed.

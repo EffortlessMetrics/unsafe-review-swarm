@@ -36,6 +36,51 @@ fn cargo_subcommand_alias_runs_check_json() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn build_commit_follows_branch_updates_without_source_changes() -> Result<(), Box<dyn Error>> {
+    // Exercise Cargo's real rerun decisions with the CLI build script but
+    // without rebuilding the workspace or touching the caller's Git refs.
+    let temp = TempDir::new("unsafe-review-build-commit")?;
+    let root = temp.path();
+    let package = root.join("nested");
+    fs::create_dir_all(package.join("src"))?;
+    fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'identity-probe'\nversion = '0.0.0'\nedition = '2024'\n",
+    )?;
+    fs::write(package.join("build.rs"), include_str!("../build.rs"))?;
+    fs::write(
+        package.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("UNSAFE_REVIEW_BUILD_COMMIT")); }"#,
+    )?;
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "build@example.test"])?;
+    run_git(root, &["config", "user.name", "build test"])?;
+    run_git(root, &["config", "commit.gpgsign", "false"])?;
+    let check_commit = || -> Result<(), Box<dyn Error>> {
+        let built = checked_output(
+            Command::new(env!("CARGO"))
+                .current_dir(&package)
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .args(["run", "--offline", "--quiet"]),
+        )?;
+        assert_eq!(
+            String::from_utf8(built.stdout)?.trim(),
+            run_git(root, &["rev-parse", "HEAD"])?
+        );
+        Ok(())
+    };
+    run_git(root, &["add", "nested"])?;
+    run_git(root, &["commit", "-qm", "initial"])?;
+    check_commit()?;
+    run_git(root, &["commit", "--allow-empty", "-qm", "loose"])?;
+    check_commit()?;
+    run_git(root, &["pack-refs", "--all"])?;
+    check_commit()?;
+    run_git(root, &["commit", "--allow-empty", "-qm", "after packing"])?;
+    check_commit()
+}
+
+#[test]
 fn cargo_subcommand_alias_writes_pr_summary_artifact() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
     let temp = TempDir::new("unsafe-review-cargo-alias-e2e")?;
