@@ -9,14 +9,19 @@ pub(crate) fn discover_rust_files(
     root: &Path,
     options: &DiscoveryOptions,
 ) -> Result<Vec<PathBuf>, String> {
-    discover_rust_files_with_progress(root, options, None)
+    Ok(discover_rust_files_with_progress(root, options, None)?.files)
+}
+
+pub(crate) struct Discovery {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) omitted_by_limit: usize,
 }
 
 pub(crate) fn discover_rust_files_with_progress(
     root: &Path,
     options: &DiscoveryOptions,
     mut progress: Option<DiscoveryProgressFn<'_>>,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Discovery, String> {
     let matcher = DiscoveryMatcher::new(options)?;
     let mut out = Vec::new();
     let root_for_filter = root.to_path_buf();
@@ -59,10 +64,14 @@ pub(crate) fn discover_rust_files_with_progress(
             .cmp(&rust_file_priority(right))
             .then(left.cmp(right))
     });
+    let matched = out.len();
     if let Some(max_files) = options.max_files {
         out.truncate(max_files);
     }
-    Ok(out)
+    Ok(Discovery {
+        omitted_by_limit: matched - out.len(),
+        files: out,
+    })
 }
 
 struct DiscoveryMatcher {

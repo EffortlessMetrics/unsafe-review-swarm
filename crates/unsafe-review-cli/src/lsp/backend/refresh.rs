@@ -78,7 +78,7 @@ impl Backend {
                 return;
             }
         };
-        let partial_notice = output.summary.capped_scan_notice();
+        let partial_notice = output.summary.scan_notice();
         let by_uri = diagnostics_by_uri(&root, &output);
         let Some((clear_uris, publish_batches)) = self
             .install_refresh_result(output, by_uri, document_versions, generation)

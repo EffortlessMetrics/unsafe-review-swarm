@@ -1,3 +1,7 @@
+mod scan;
+
+pub use scan::ScanLimitations;
+
 use crate::analysis::{movement, pipeline, receipts};
 use crate::domain::{CardId, ReviewCard};
 use crate::freshness::AnalysisIdentity;
@@ -269,6 +273,10 @@ pub struct Summary {
     pub improved_gaps: usize,
     pub resolved_gaps: usize,
     pub inherited_gaps: usize,
+    /// IDs underlying resolved_gaps. Policy ledger rows use this exact set.
+    pub resolved_baseline_ids: BTreeSet<String>,
+    /// Scope and parser facts that affect absence-based decisions.
+    pub scan_limitations: ScanLimitations,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded and spread-selection dropped the remainder
     /// (SPEC-0035 `stop_reason=max_cards`).
@@ -284,6 +292,14 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Report limits for surfaces that present one line alongside counts.
+    pub fn scan_notice(&self) -> Option<String> {
+        match (self.capped_scan_notice(), self.scan_limitations.notice()) {
+            (Some(cap), Some(limits)) => Some(format!("{cap} {limits}")),
+            (cap, limits) => cap.or(limits),
+        }
+    }
+
     /// One-line disclosure for a capped scan, or `None` when the scan was complete.
     ///
     /// Single source of the wording so the terminal, PR summary, and witness plan
@@ -1243,7 +1259,7 @@ fn baseline_status_with_date(root: &Path, today: &str) -> Result<BaselineHealthR
     // fail-closed: a source scan, suppression-ledger, or other analyzer error cannot be
     // mistaken for the diagnosable baseline-entry failure.
     let (current_cards, card_scan_error) = match analyze_result {
-        Ok(output) => (output.cards, None),
+        Ok(output) => (output.cards, output.summary.scan_notice()),
         Err(err)
             if strict_baseline_error
                 .as_deref()

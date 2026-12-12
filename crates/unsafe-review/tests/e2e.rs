@@ -12,6 +12,9 @@ use unsafe_review_core::{
     WitnessReceipt, evaluate_base_head_movement, parse_command_line,
 };
 
+#[path = "e2e/repo_scope.rs"]
+mod repo_scope;
+
 #[test]
 fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");

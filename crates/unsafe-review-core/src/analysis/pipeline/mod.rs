@@ -12,10 +12,11 @@ use self::summary::summarize;
 use super::{evidence, receipts, scanner};
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
-    PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope,
+    PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason,
+    ScanLimitations, Scope, Summary,
 };
 use crate::domain::ReviewCard;
-use crate::freshness::AnalysisIdentity;
+use crate::freshness::{AnalysisIdentity, AnalysisState};
 use crate::input::scope_git::{discover_repo, worktree_dirty};
 use crate::input::workspace;
 use crate::policy::PolicyState;
@@ -110,16 +111,14 @@ fn analyze_with_receipts(
             None,
         ),
     )?;
-    let mut discovered_files = 0usize;
-    let all_rust_files = {
+    let discovered = {
         let mut discovery_progress = |count: usize, path: &Path| {
-            discovered_files = count;
             emit_repo_status(
                 &mut events,
                 repo_status(
                     RepoScanPhase::Discovering,
                     &started,
-                    discovered_files,
+                    count,
                     0,
                     0,
                     Some(path.to_path_buf()),
@@ -134,7 +133,14 @@ fn analyze_with_receipts(
             Some(&mut discovery_progress),
         )?
     };
-    discovered_files = all_rust_files.len();
+    let all_rust_files = discovered.files;
+    let discovered_files = all_rust_files.len();
+    let scan_limitations = ScanLimitations {
+        filtered: !discovery.include.is_empty() || !discovery.exclude.is_empty(),
+        omitted_files: discovered.omitted_by_limit,
+        incomplete: true,
+        ..ScanLimitations::default()
+    };
     let package = package_name(&input.root);
     let policy_state = PolicyState::load(&input.root)?;
     let receipt_index = if import_receipts {
@@ -159,7 +165,8 @@ fn analyze_with_receipts(
     // not a repo-scan trigger).  Only NoneRepoScan means "no diff at all" and
     // should fall back to scanning everything.
     let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
-    let candidate_files = if repo_mode || !diff_supplied {
+    let diff_scoped = !repo_mode && diff_supplied;
+    let candidate_files = if !diff_scoped {
         all_rust_files.clone()
     } else {
         all_rust_files
@@ -168,7 +175,7 @@ fn analyze_with_receipts(
             .cloned()
             .collect::<Vec<_>>()
     };
-    let changed_rust_files = if repo_mode || !diff_supplied {
+    let changed_rust_files = if !diff_scoped {
         candidate_files.len()
     } else {
         diff_index.changed_rust_file_count()
@@ -180,12 +187,39 @@ fn analyze_with_receipts(
     // recorded separately: they keep the #1883 exit-0 contract and never
     // trigger the wrong-root fail-closed error. Computed before the scan loop
     // so partial status events carry both sets too.
-    let discovered: BTreeSet<&PathBuf> = all_rust_files.iter().collect();
-    let (unresolved_diff_files_set, rejected_diff_files_set) = if !repo_mode && diff_supplied {
-        diff_index.partition_unresolved(&input.root, &discovered)
+    let (unresolved_diff_files, rejected_diff_files) = if diff_scoped {
+        diff_index.partition_unresolved(&input.root, &all_rust_files.iter().collect())
     } else {
         (BTreeSet::new(), BTreeSet::new())
     };
+
+    let mut output = AnalyzeOutput {
+        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
+        schema_version: "0.1".to_string(),
+        tool: "unsafe-review".to_string(),
+        root: input.root.clone(),
+        scope: input.scope.clone(),
+        mode: input.mode.clone(),
+        policy: input.policy.clone(),
+        summary: Summary {
+            rust_files: discovered_files,
+            changed_files,
+            changed_rust_files,
+            changed_non_rust_files,
+            scan_limitations,
+            ..Summary::default()
+        },
+        cards: Vec::new(),
+        diff_scoped_files: if diff_scoped {
+            candidate_files.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        },
+        unresolved_diff_files,
+        rejected_diff_files,
+        coverage_snapshot: policy_state.coverage_snapshot.clone(),
+    };
+    output.analysis_identity.state = AnalysisState::Partial;
 
     let test_files = if input.include_unchanged_tests {
         &all_rust_files
@@ -237,7 +271,13 @@ fn analyze_with_receipts(
                 None,
             ),
         )?;
-        let file_result = scanner::scan_file(&input.root, rel, Some(&diff_index), repo_mode)?;
+        let file_result = scanner::scan_file(
+            &input.root,
+            rel,
+            diff_scoped.then_some(&diff_index),
+            repo_mode,
+        )?;
+        output.summary.scan_limitations.parse_error_files += usize::from(file_result.parse_errors);
         if collect_timings {
             file_timings.push(PerFileScanStats {
                 file: rel.clone(),
@@ -259,6 +299,7 @@ fn analyze_with_receipts(
         for scanned_site in file_result.sites {
             cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
         }
+        let checkpoint = events.is_some();
         emit_repo_event(
             &mut events,
             repo_status(
@@ -271,19 +312,14 @@ fn analyze_with_receipts(
                 false,
                 None,
             ),
-            Some(partial_analyze_output(
-                &input,
-                all_rust_files.len(),
-                changed_files,
-                changed_rust_files,
-                changed_non_rust_files,
-                &cards,
-                policy_state.baseline_ids(),
-                &policy_state,
-                &candidate_files,
-                &unresolved_diff_files_set,
-                &rejected_diff_files_set,
-            )),
+            checkpoint.then(|| {
+                let mut partial = output.clone();
+                partial.cards = cards.clone();
+                sort_cards(&mut partial.cards);
+                partial.summary.unsafe_sites = cards.len();
+                summarize(&mut partial, &policy_state, diff_scoped);
+                partial
+            }),
         )?;
         last_scanned_path = Some(rel.clone());
     }
@@ -309,44 +345,19 @@ fn analyze_with_receipts(
         None
     };
     sort_cards(&mut cards);
-    let diff_scoped_files_set: BTreeSet<PathBuf> = if !repo_mode && diff_supplied {
-        candidate_files.iter().cloned().collect()
+    output.cards = cards;
+    output.summary.unsafe_sites = scanned_sites;
+    output.summary.scan_limitations.incomplete = false;
+    output.summary.scan_capped = scan_capped;
+    output.summary.card_cap = scan_capped.then_some(max_cards);
+    output.analysis_identity.state = if scan_capped || scan_limitations.omitted_files > 0 {
+        AnalysisState::Capped
+    } else if !output.complete_for_declared_scope() {
+        AnalysisState::Partial
     } else {
-        BTreeSet::new()
+        AnalysisState::Current
     };
-    let summary = summarize(
-        all_rust_files.len(),
-        changed_files,
-        changed_rust_files,
-        changed_non_rust_files,
-        scanned_sites,
-        &cards,
-        &input.scope,
-        policy_state.baseline_ids(),
-        &policy_state,
-        &candidate_files,
-        // Carry the cap decision onto the summary so every consumer projects the
-        // same partial-scan truth the status event already reports, instead of
-        // re-deriving it from unsafe_sites > cards.
-        scan_capped,
-        input.max_cards,
-    );
-    let coverage_snapshot = policy_state.coverage_snapshot.clone();
-    let output = AnalyzeOutput {
-        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
-        schema_version: "0.1".to_string(),
-        tool: "unsafe-review".to_string(),
-        root: input.root.clone(),
-        scope: input.scope.clone(),
-        mode: input.mode.clone(),
-        policy: input.policy.clone(),
-        summary,
-        cards,
-        diff_scoped_files: diff_scoped_files_set,
-        unresolved_diff_files: unresolved_diff_files_set,
-        rejected_diff_files: rejected_diff_files_set,
-        coverage_snapshot,
-    };
+    summarize(&mut output, &policy_state, diff_scoped);
     // Emit a final status event.  A capped scan emits a partial status that
     // carries stop_reason=max_cards and cap=N so consumers and the gate
     // manifest cannot mistake a truncated scan for a complete one.
@@ -375,7 +386,9 @@ fn analyze_with_receipts(
             final_file_timings,
         )
     };
-    emit_repo_event(&mut events, final_status, Some(output.clone()))?;
+    if events.is_some() {
+        emit_repo_event(&mut events, final_status, Some(output.clone()))?;
+    }
     Ok(output)
 }
 
@@ -525,68 +538,6 @@ fn spread_select_cards(mut all_cards: Vec<ReviewCard>, budget: usize) -> Vec<Rev
     // `sort_cards`).  Only the SELECTION changed; the emitted order is stable.
     sort_cards(&mut all_cards);
     all_cards
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors summarize() signature; grouping into a struct would add churn without clarity gain"
-)]
-fn partial_analyze_output(
-    input: &AnalyzeInput,
-    rust_files: usize,
-    changed_files: usize,
-    changed_rust_files: usize,
-    changed_non_rust_files: usize,
-    cards: &[ReviewCard],
-    baseline_ids: &BTreeSet<String>,
-    policy_state: &PolicyState,
-    candidate_files: &[PathBuf],
-    unresolved_diff_files: &BTreeSet<PathBuf>,
-    rejected_diff_files: &BTreeSet<PathBuf>,
-) -> AnalyzeOutput {
-    let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
-    let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
-    let diff_scoped_files_set: BTreeSet<PathBuf> = if !repo_mode && diff_supplied {
-        candidate_files.iter().cloned().collect()
-    } else {
-        BTreeSet::new()
-    };
-    let mut cards = cards.to_vec();
-    sort_cards(&mut cards);
-    // For partial events the card slice has not yet been capped, so scanned_sites
-    // equals cards.len() — every site found so far has a corresponding card.
-    let scanned_sites = cards.len();
-    let summary = summarize(
-        rust_files,
-        changed_files,
-        changed_rust_files,
-        changed_non_rust_files,
-        scanned_sites,
-        &cards,
-        &input.scope,
-        baseline_ids,
-        policy_state,
-        candidate_files,
-        // A partial event is emitted mid-scan, before the cap is applied, so it is
-        // never a capped result.
-        false,
-        None,
-    );
-    AnalyzeOutput {
-        analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
-        schema_version: "0.1".to_string(),
-        tool: "unsafe-review".to_string(),
-        root: input.root.clone(),
-        scope: input.scope.clone(),
-        mode: input.mode.clone(),
-        policy: input.policy.clone(),
-        summary,
-        cards,
-        diff_scoped_files: diff_scoped_files_set,
-        unresolved_diff_files: unresolved_diff_files.clone(),
-        rejected_diff_files: rejected_diff_files.clone(),
-        coverage_snapshot: policy_state.coverage_snapshot.clone(),
-    }
 }
 
 fn emit_repo_status(

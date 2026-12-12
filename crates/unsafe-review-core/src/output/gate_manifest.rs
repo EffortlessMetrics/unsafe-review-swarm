@@ -57,6 +57,7 @@ pub(crate) fn render_repo(output: &AnalyzeOutput, report_filename: &str) -> Stri
         summary: GateMovementSummary::from(&output.summary),
         scan_capped: output.summary.scan_capped,
         card_cap: output.summary.card_cap,
+        scan_limitations: output.summary.scan_limitations,
         artifacts: GateArtifactsRepo {
             cards: report_filename.to_owned(),
         },
@@ -89,6 +90,8 @@ struct GateManifestRepo {
     scan_capped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     card_cap: Option<usize>,
+    #[serde(skip_serializing_if = "crate::api::ScanLimitations::is_empty")]
+    scan_limitations: crate::api::ScanLimitations,
     artifacts: GateArtifactsRepo,
     trust_boundary: &'static str,
     tool: &'static str,
@@ -116,6 +119,8 @@ struct GateManifest {
     scan_capped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     card_cap: Option<usize>,
+    #[serde(skip_serializing_if = "crate::api::ScanLimitations::is_empty")]
+    scan_limitations: crate::api::ScanLimitations,
     artifacts: GateArtifacts,
     trust_boundary: &'static str,
     tool: &'static str,
@@ -131,6 +136,7 @@ impl From<&AnalyzeOutput> for GateManifest {
             summary: GateMovementSummary::from(&output.summary),
             scan_capped: output.summary.scan_capped,
             card_cap: output.summary.card_cap,
+            scan_limitations: output.summary.scan_limitations,
             artifacts: GateArtifacts::from(output),
             trust_boundary: GATE_MANIFEST_TRUST_BOUNDARY,
             tool: "unsafe-review",

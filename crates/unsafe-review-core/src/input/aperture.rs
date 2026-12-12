@@ -177,13 +177,7 @@ pub fn assemble_aperture(
     if let Some(note) = configuration.note.as_deref() {
         limitations.push(note.to_string());
     }
-    if summary.scan_capped {
-        limitations.push(
-            summary
-                .capped_scan_notice()
-                .unwrap_or_else(|| "scan capped by card cap".to_string()),
-        );
-    }
+    limitations.extend(summary.scan_notice());
     limitations.push(
         "parent-file module gates and macro expansion are not resolved in this revision"
             .to_string(),

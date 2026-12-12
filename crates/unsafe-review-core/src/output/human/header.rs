@@ -16,6 +16,10 @@ pub(super) fn render_header(out: &mut String, output: &AnalyzeOutput) {
         output.summary.guard_missing,
         output.summary.guarded_unwitnessed
     ));
+    if let Some(notice) = output.summary.scan_notice() {
+        out.push_str(&notice);
+        out.push('\n');
+    }
     // Slot-level reconciliation (#2242): the class counters above count each
     // card once under its primary class, while cards list every missing slot
     // under `missing`. Count cards carrying each missing kind so the header

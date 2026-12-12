@@ -1,3 +1,4 @@
+use crate::api::ScanLimitations;
 use crate::candidate::{
     MANUAL_CANDIDATE_INDEX_SCHEMA_VERSION, MANUAL_CANDIDATE_SCHEMA_VERSION, ManualCandidate,
     ManualCandidateEvidence, ManualCandidateOracleMap, ManualCandidateProofMode,
@@ -211,6 +212,8 @@ struct SnapshotSummary {
     /// Absent on legacy snapshots, which keep today's verdicts unchanged.
     #[serde(default)]
     scan_capped: Option<bool>,
+    #[serde(default)]
+    scan_limitations: ScanLimitations,
 }
 
 #[derive(Clone, Deserialize)]
@@ -362,6 +365,7 @@ fn snapshot_from_manual_candidate(candidate: ManualCandidate) -> Snapshot {
             cards: 1,
             open_actionable_gaps: 1,
             scan_capped: None,
+            scan_limitations: ScanLimitations::default(),
         },
         cards: vec![snapshot_card_from_manual_candidate(candidate)],
         scope: None,
@@ -416,6 +420,7 @@ fn snapshot_from_manual_candidate_index(
             cards: count,
             open_actionable_gaps: count,
             scan_capped: None,
+            scan_limitations: ScanLimitations::default(),
         },
         cards,
         scope: None,
@@ -575,26 +580,33 @@ fn card_identity_key(card: &SnapshotCard) -> String {
 /// closed vocabulary: only an absent scope (legacy snapshots, which keep
 /// today's behavior) or the literal `"repo"` counts as repo-scoped; any
 /// other value (including `"diff"`, typos, and future scopes) is not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SideComparability {
-    complete: bool,
+    incomplete: Option<String>,
     repo_scoped: bool,
 }
 
 fn side_comparability(snapshot: &Snapshot) -> SideComparability {
-    let complete = !snapshot.summary.scan_capped.unwrap_or(false)
-        && snapshot
-            .unresolved_diff_files
-            .as_deref()
-            .unwrap_or(&[])
-            .is_empty()
-        && snapshot
-            .rejected_diff_files
-            .as_deref()
-            .unwrap_or(&[])
-            .is_empty();
+    let mut reasons = Vec::new();
+    reasons.extend(snapshot.summary.scan_limitations.description());
+    if snapshot.summary.scan_capped == Some(true) {
+        reasons.push("card cap".to_string());
+    }
+    if snapshot
+        .unresolved_diff_files
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        reasons.push("unresolved diff files".to_string());
+    }
+    if snapshot
+        .rejected_diff_files
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        reasons.push("rejected diff paths".to_string());
+    }
     SideComparability {
-        complete,
+        incomplete: (!reasons.is_empty()).then(|| reasons.join(", ")),
         repo_scoped: matches!(snapshot.scope.as_deref(), None | Some("repo")),
     }
 }
@@ -629,12 +641,12 @@ fn outcome_status(
         // Appearance counts as new only when the base snapshot is a
         // complete repo-scope (or legacy unscoped) census: a narrowed base
         // may simply never have scanned the subject.
-        (None, Some(_)) if before_side.complete && before_side.repo_scoped => "new",
+        (None, Some(_)) if before_side.incomplete.is_none() && before_side.repo_scoped => "new",
         (None, Some(_)) => "unknown",
         // Disappearance counts as resolved only when the after snapshot is
         // a complete repo-scope census: a narrowed, capped, or failed after
         // snapshot cannot confirm removal.
-        (Some(_), None) if after_side.complete && after_side.repo_scoped => "resolved",
+        (Some(_), None) if after_side.incomplete.is_none() && after_side.repo_scoped => "resolved",
         (Some(_), None) => "unknown",
         (Some(before), Some(after)) => {
             if !is_known_class(&before.class_name) || !is_known_class(&after.class_name) {
@@ -669,7 +681,9 @@ fn outcome_reason(
             after.class_name,
             after.missing.len()
         ),
-        ("unknown", None, Some(_)) if !before_side.complete => "unknown: the before snapshot is incomplete (capped scan or unresolved/rejected diff input), so a head-only card cannot be reported as new".to_string(),
+        ("unknown", None, Some(_)) if let Some(reason) = &before_side.incomplete => format!(
+            "The before snapshot is incomplete ({reason}), so a head-only card cannot be reported as new."
+        ),
         ("unknown", None, Some(_)) => "unknown: the before snapshot did not scan at repo scope, so a head-only card cannot be reported as new".to_string(),
         ("resolved", Some(before), None) if is_manual_card(before) => format!(
             "resolved manual candidate: source `{}` manual_candidate=true was present in the before snapshot and is absent from the after snapshot",
@@ -679,7 +693,9 @@ fn outcome_reason(
             "resolved card: was present in the before snapshot as `{}` and is absent from the after snapshot",
             before.class_name
         ),
-        ("unknown", Some(_), None) if !after_side.complete => "unknown: the after snapshot is incomplete (capped scan or unresolved/rejected diff input), so an absent card cannot be reported as resolved".to_string(),
+        ("unknown", Some(_), None) if let Some(reason) = &after_side.incomplete => format!(
+            "The after snapshot is incomplete ({reason}), so an absent card cannot be reported as resolved."
+        ),
         ("unknown", Some(_), None) => "unknown: the after snapshot did not scan at repo scope, so an absent card cannot be reported as resolved".to_string(),
         ("unknown", Some(before), Some(after)) => {
             if !is_known_class(&before.class_name) || !is_known_class(&after.class_name) {
@@ -874,6 +890,14 @@ fn snapshot_id(snapshot: &Snapshot) -> String {
     }
     if snapshot.summary.scan_capped == Some(true) {
         feed_hash(&mut hash, "scan_capped");
+    }
+    let limits = snapshot.summary.scan_limitations;
+    if !limits.is_empty() {
+        feed_hash(&mut hash, "scan_limitations");
+        feed_hash(&mut hash, &limits.filtered.to_string());
+        feed_hash(&mut hash, &limits.omitted_files.to_string());
+        feed_hash(&mut hash, &limits.parse_error_files.to_string());
+        feed_hash(&mut hash, &limits.incomplete.to_string());
     }
     if let Some(files) = &snapshot.unresolved_diff_files {
         feed_hash(&mut hash, "unresolved_diff_files");

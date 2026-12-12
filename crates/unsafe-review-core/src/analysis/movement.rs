@@ -103,9 +103,7 @@ fn subject_base(id: &str) -> &str {
 /// A capped scan or unresolved/rejected diff files mean the scan may have
 /// missed cards; absence there proves nothing.
 fn side_complete(output: &AnalyzeOutput) -> bool {
-    !output.summary.scan_capped
-        && output.unresolved_diff_files.is_empty()
-        && output.rejected_diff_files.is_empty()
+    output.can_confirm_absence()
 }
 
 /// Whether an analysis side covered `file`: a repo-scope analysis scans

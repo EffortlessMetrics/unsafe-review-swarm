@@ -16,6 +16,7 @@ use std::time::Instant;
 #[derive(Debug)]
 pub(crate) struct FileScanResult {
     pub(crate) sites: Vec<ScannedSite>,
+    pub(crate) parse_errors: bool,
     /// Wall-clock milliseconds for parse + all detection passes on this file.
     /// Diagnostic only — not a proof, coverage claim, or performance guarantee.
     pub(crate) scan_ms: u64,
@@ -109,6 +110,7 @@ pub(crate) fn scan_file(
         .unwrap_or(u64::MAX);
     Ok(FileScanResult {
         sites: out,
+        parse_errors: !parsed.parse_errors.is_empty(),
         scan_ms,
         bytes: parsed.text.len() as u64,
         lines: lines.len() as u64,

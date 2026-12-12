@@ -157,7 +157,7 @@ pub(super) fn format_pr_front_panel(report: &FirstPrReport<'_>) -> String {
         summary.inherited_gaps
     );
     let _ = writeln!(out, "{}", report.movement_line);
-    if let Some(notice) = summary.capped_scan_notice() {
+    if let Some(notice) = summary.scan_notice() {
         let _ = writeln!(out, "Limitation: {notice}");
         let _ = writeln!(
             out,
@@ -707,7 +707,7 @@ pub(super) fn format_first_pr_overview(
     let _ = writeln!(out, "{movement_line}");
     // Without this line a capped run is byte-identical to a complete one that
     // genuinely found fewer gaps (#2006).
-    if let Some(notice) = output.summary.capped_scan_notice() {
+    if let Some(notice) = output.summary.scan_notice() {
         let _ = writeln!(out, "- {notice}");
         let _ = writeln!(
             out,
