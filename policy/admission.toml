@@ -35,6 +35,11 @@ revoke_on_later_changes_requested = true
 trusted_reviewers = ["EffortlessSteven"]
 # Reviewer standing required by GitHub itself, independent of the record text.
 trusted_reviewer_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
+# Reviewer identity kinds accepted. A review bot must be enabled deliberately
+# here, and its login must also appear in trusted_reviewers: GitHub App reviews
+# report author_association NONE, so the association cannot stand in for the
+# login list. With the default below, only user accounts can post evidence.
+trusted_reviewer_types = ["User"]
 # This repository has a single human identity, so a same-login review is the
 # normal case. It is refused by default: with this false, evidence from the
 # pull request's own author is ignored, which requires a second identity (a

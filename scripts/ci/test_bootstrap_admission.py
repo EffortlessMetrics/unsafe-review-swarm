@@ -407,6 +407,8 @@ class StandingAdmissionTests(unittest.TestCase):
         import json
         import tempfile
         self.policy_mode = 'enforce'
+        self.trusted = None
+        self.types = None
         self.reviews = []
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -425,7 +427,7 @@ class StandingAdmissionTests(unittest.TestCase):
         STANDING_ADMISSION.api = self.api
 
     def policy_text(self):
-        return '\n'.join([
+        lines = [
             'mode = "' + self.policy_mode + '"',
             '[admission]',
             'require_exact_subject = true',
@@ -433,12 +435,19 @@ class StandingAdmissionTests(unittest.TestCase):
             'require_zero_blocking_findings = true',
             'require_evidence_after_head_commit = true',
             'revoke_on_later_changes_requested = true',
+        ]
+        if self.trusted is not None:
+            lines.append('trusted_reviewers = ' + json.dumps(self.trusted))
+        if self.types is not None:
+            lines.append('trusted_reviewer_types = ' + json.dumps(self.types))
+        lines += [
             '[evidence]',
             'marker = "review-evidence-v1"',
             'review_states = ["APPROVED", "COMMENTED"]',
             'required_fields = ["repository", "pr", "head", "base", "lane", "author_lane", "blocking", "verdict"]',
             '',
-        ])
+        ]
+        return '\n'.join(lines)
 
     def api(self, path):
         import base64
@@ -511,6 +520,43 @@ class StandingAdmissionTests(unittest.TestCase):
                                  author_association='OWNER',
                                  submitted_at='2026-12-14T02:00:00Z', body=''))
         with self.assertRaisesRegex(ValueError, 'requests changes after evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_untrusted_association(self):
+        self.add_evidence()
+        self.reviews[0]['author_association'] = 'NONE'
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_absent_association(self):
+        self.add_evidence()
+        del self.reviews[0]['author_association']
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_a_reviewer_outside_the_trusted_list(self):
+        self.trusted = ['someone-else']
+        self.add_evidence()
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_accepts_a_named_bot_when_enabled(self):
+        # GitHub App reviews arrive as type Bot with association NONE, so a bot
+        # has to be enabled by type and named by login; association cannot stand
+        # in for the login list.
+        self.types = ['User', 'Bot']
+        self.trusted = ['review-bot']
+        self.add_evidence()
+        self.reviews[0]['user'] = dict(login='review-bot', type='Bot')
+        self.reviews[0]['author_association'] = 'NONE'
+        self.assertEqual(self.evaluate()['admitted'], 'true')
+
+    def test_enforce_refuses_a_bot_that_is_not_named(self):
+        self.types = ['User', 'Bot']
+        self.add_evidence()
+        self.reviews[0]['user'] = dict(login='review-bot', type='Bot')
+        self.reviews[0]['author_association'] = 'NONE'
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
             self.evaluate()
 
     def test_driver_emits_false_instead_of_raising_on_failure(self):

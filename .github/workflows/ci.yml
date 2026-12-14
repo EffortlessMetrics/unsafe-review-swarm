@@ -344,6 +344,7 @@ jobs:
               author = pr['user']['login']
               trust = set(cfg.get('trusted_reviewer_associations', ['OWNER', 'MEMBER', 'COLLABORATOR']))
               trusted = set(cfg.get('trusted_reviewers', []))
+              kinds = set(cfg.get('trusted_reviewer_types', ['User']))
               same_login = bool(cfg.get('allow_same_login_reviewer', False))
               states = set(ev.get('review_states', ['APPROVED', 'COMMENTED']))
               required = set(ev.get('required_fields', []))
@@ -354,13 +355,18 @@ jobs:
                       continue
                   if review['state'] not in states:
                       continue
-                  if review['user']['type'] != 'User':
+                  kind = review['user']['type']
+                  if kind not in kinds:
                       continue
                   # Evidence is only as good as the reviewer's standing. A record
                   # is data the poster writes, so an author could otherwise
-                  # declare its own independent lane and admit itself.
+                  # declare its own independent lane and admit itself. GitHub App
+                  # reviews report association NONE, so a bot must be named in
+                  # trusted_reviewers instead of relying on association.
                   login = review['user']['login']
-                  if review.get('author_association') not in trust:
+                  if kind == 'User' and review.get('author_association') not in trust:
+                      continue
+                  if kind == 'Bot' and login not in trusted:
                       continue
                   if not same_login and login == author:
                       continue

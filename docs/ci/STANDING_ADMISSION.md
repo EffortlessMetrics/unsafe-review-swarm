@@ -30,16 +30,19 @@ It has two costs that were not visible when it was designed:
 | Control | Where it lives now |
 |---|---|
 | Authorization to operate | `policy/admission.toml` at the **base** commit: a standing, versioned rule the owner reviews once |
-| Substantive independent review | review lanes that post exact-subject evidence; independence is enforced structurally (lane != author lane), not by identity count |
+| Substantive independent review | review lanes that post exact-subject evidence, plus GitHub-side reviewer standing |
 | Admission to expensive CI | automated evaluation of policy + review evidence in the `admission_policy` job |
-| Exact-subject qualification | the verification infrastructure: head and base in the record, and the gate running on the merge ref; the legacy path additionally binds integration and tree |
+| Exact-subject qualification | `head` and `base` in the record plus the gate running on the merge ref; the **native** path additionally binds `integration` and `tree` |
 | Merge eligibility | the single required check `Unsafe Review Rust Result` plus branch protection |
 | Exceptional decisions | the coordinator: policy changes, `mode` flips, and adverse findings |
 
-Independence is a property of the review **process and its evidence**, not of a
-second GitHub account. Two identities can share the same blind spots; a
-separated review pass that must name its lane, enumerate blocking findings, and
-bind the exact head cannot silently reuse the author's conclusions.
+Independence is a property of the review **process and its evidence**, not
+merely of a second GitHub account — two identities can share the same blind
+spots. But a record is text the poster writes, so evidence alone cannot
+establish standing; the evaluator checks GitHub-side facts too (see Reviewer
+standing). A separated review pass that must name its lane, enumerate blocking
+findings, and bind the exact head cannot silently reuse the author's
+conclusions.
 
 ## Review evidence
 
@@ -55,18 +58,28 @@ record:
 The evaluator requires, in this order:
 
 - the review commit id equals the live head;
-- the review state is `APPROVED` or `COMMENTED` and the author is a user;
+- the review state is `APPROVED` or `COMMENTED`;
+- the reviewer's identity kind is allowed (`trusted_reviewer_types`, default
+  `["User"]`), and, by kind: a user must carry an `OWNER`/`MEMBER`/`COLLABORATOR`
+  association, while a bot must appear in `trusted_reviewers`;
+- the reviewer is not the pull request's own author, unless
+  `allow_same_login_reviewer` is explicitly enabled;
+- the reviewer login is in `trusted_reviewers` when that list is non-empty;
 - the review was submitted at or after the head commit's committer date;
 - the record binds this repository, PR, head, and base;
-- `blocking == 0`;
+- `blocking == 0` (type-strict integer);
 - `lane != author_lane`;
 - `verdict == "approved-for-proof"`;
-- no later `CHANGES_REQUESTED` review exists.
+- no `CHANGES_REQUESTED` review submitted later (ordered by submission time).
 
-The existing owner exact-subject record
+The existing exact-subject record
 (`<!-- unsafe-review-independent-review-v1: ... -->`, verdict
-`approved-for-proof`) is accepted as evidence during the transition, so adopting
-this mechanism does not require inventing a second review process first.
+`approved-for-proof`) is accepted as evidence during the transition, but it goes
+through the same reviewer standing checks. With a single human identity and
+`allow_same_login_reviewer = false`, that record is therefore *refused* as
+standing evidence: the transition's first step leaves the native path exactly as
+it is, and the standing path stays a report until the reviewer-standing question
+is answered.
 
 ## Trust boundary
 
@@ -96,12 +109,18 @@ that list is non-empty, and — unless `allow_same_login_reviewer` is explicitly
 enabled — it must not come from the pull request's own author.
 
 This repository currently has one human identity. With the default
-`allow_same_login_reviewer = false`, enforce mode **admits nothing** until a
-second review identity exists (a review bot, or a second maintainer) or the
-owner deliberately flips that flag and accepts that the author and reviewer
-share one set of credentials. That is the honest position: process separation
-plus an auditable record is what this mechanism can enforce, and single-identity
-independence is a policy choice rather than a technical guarantee.
+`allow_same_login_reviewer = false`, the **standing path** admits nothing until a
+trusted second reviewer exists or the owner deliberately flips that flag and
+accepts that author and reviewer share one credential set. The native path is
+unaffected and still admits by deliberate body edit, so "nothing admits" would
+be wrong: what the default blocks is *automatic* admission.
+
+A second reviewer can be a second maintainer or a review bot. A bot is not
+usable by default: GitHub App reviews arrive as `type: "Bot"` with
+`author_association: "NONE"`, so it must be enabled with
+`trusted_reviewer_types = ["User", "Bot"]` **and** named in `trusted_reviewers`.
+That combination is the mechanical form of independence — the reviewer identity
+is not the author identity and cannot be the author's own credential.
 
 ## Residual risk, stated plainly
 
@@ -109,7 +128,6 @@ The legacy gate re-reads the PR body and review authority immediately before and
 after product proof. Standing admission has no body record to re-read, so the
 legacy refresh is skipped for that path and the `admission_policy` evaluation is
 the authority.
-
 Two limits follow, and neither should be softened:
 
 1. The merge-ref SHA is fixed for the whole run, so the **subject** cannot drift

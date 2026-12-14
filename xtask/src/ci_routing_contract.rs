@@ -207,7 +207,8 @@ fn check_bootstrap_admission_contract(path: &str, text: &str) -> Result<(), Stri
     )?;
     let guard = text
         .find("run: &native_subject_check")
-        .ok_or_else(|| format!("{path} missing native guard"))?;    let checkout = text.find("uses: actions/checkout").unwrap_or(0);
+        .ok_or_else(|| format!("{path} missing native guard"))?;
+    let checkout = text.find("uses: actions/checkout").unwrap_or(0);
     let route_guard = text
         .find("no explicit native admission")
         .ok_or_else(|| format!("{path} missing router admission guard"))?;
