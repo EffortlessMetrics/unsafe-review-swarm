@@ -27,8 +27,21 @@ require_separate_lane = true
 require_zero_blocking_findings = true
 # Evidence older than the head commit is stale and cannot admit.
 require_evidence_after_head_commit = true
-# A later CHANGES_REQUESTED review revokes an earlier acceptance.
+# A later CHANGES_REQUESTED review revokes an earlier acceptance. Revocation
+# follows review submission time, not review id, because a pending review
+# started before the evidence keeps its lower id.
 revoke_on_later_changes_requested = true
+# Logins permitted to post review evidence. Empty means "any association".
+trusted_reviewers = ["EffortlessSteven"]
+# Reviewer standing required by GitHub itself, independent of the record text.
+trusted_reviewer_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
+# This repository has a single human identity, so a same-login review is the
+# normal case. It is refused by default: with this false, evidence from the
+# pull request's own author is ignored, which requires a second identity (a
+# review bot or a second maintainer) before mode="enforce" can admit. Turning
+# it on is an explicit, reviewed decision that accepts the residual risk that
+# the author and the reviewer share one set of credentials.
+allow_same_login_reviewer = false
 
 [evidence]
 # Machine-readable record posted as a GitHub review body by a review lane.
@@ -38,5 +51,5 @@ marker = "review-evidence-v1"
 # Accepted native review states. COMMENTED is accepted because this repository
 # has a single human maintainer and one identity cannot approve its own work.
 review_states = ["APPROVED", "COMMENTED"]
-# A review record must carry these keys; unknown keys are rejected.
+# A review record must carry these keys; additional keys are ignored.
 required_fields = ["repository", "pr", "head", "base", "lane", "author_lane", "blocking", "verdict"]

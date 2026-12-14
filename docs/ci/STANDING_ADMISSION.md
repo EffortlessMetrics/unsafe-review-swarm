@@ -32,7 +32,7 @@ It has two costs that were not visible when it was designed:
 | Authorization to operate | `policy/admission.toml` at the **base** commit: a standing, versioned rule the owner reviews once |
 | Substantive independent review | review lanes that post exact-subject evidence; independence is enforced structurally (lane != author lane), not by identity count |
 | Admission to expensive CI | automated evaluation of policy + review evidence in the `admission_policy` job |
-| Exact-subject qualification | the verification infrastructure: head, base, merge ref, tree, and the gate's post-proof re-read |
+| Exact-subject qualification | the verification infrastructure: head and base in the record, and the gate running on the merge ref; the legacy path additionally binds integration and tree |
 | Merge eligibility | the single required check `Unsafe Review Rust Result` plus branch protection |
 | Exceptional decisions | the coordinator: policy changes, `mode` flips, and adverse findings |
 
@@ -70,30 +70,63 @@ this mechanism does not require inventing a second review process first.
 
 ## Trust boundary
 
-- The policy is read from the **base** commit. A pull request cannot loosen the
-  rule that admits it, because the rule it is judged by is the one already on
-  `main`.
+- The policy **data** is read from the **base** commit, so a pull request
+  cannot loosen the rule that admits it. This is a statement about the policy
+  file only: the evaluator program itself is the workflow on the merge ref, so a
+  pull request that rewrites `ci.yml` is bounded by review of that rewrite, not
+  by this mechanism.
 - The `admission_policy` job never checks out candidate code and never runs
   candidate shell.
 - The job is `continue-on-error: true` and every failure path emits
   `admitted=false`. It cannot break the required check, so a defect in the new
-  path cannot brick merges.
+  path cannot brick merges. The price is that its own check is green even when
+  it refuses, so it must never be registered as a required check.
 - In `mode = "shadow"` the legacy native record remains the sole authority and
   the new path only reports. In `mode = "enforce"` either path admits.
 - Fork pull requests are excluded from the standing path and remain
   advisory-only; they never reach trusted runners or org secrets.
 
+## Reviewer standing
+
+A record is text the poster writes, so the record cannot establish its own
+independence. The evaluator therefore also checks GitHub-side standing that the
+poster cannot forge: the review must come from an `OWNER`, `MEMBER` or
+`COLLABORATOR`, it must come from a login listed in `trusted_reviewers` when
+that list is non-empty, and — unless `allow_same_login_reviewer` is explicitly
+enabled — it must not come from the pull request's own author.
+
+This repository currently has one human identity. With the default
+`allow_same_login_reviewer = false`, enforce mode **admits nothing** until a
+second review identity exists (a review bot, or a second maintainer) or the
+owner deliberately flips that flag and accepts that the author and reviewer
+share one set of credentials. That is the honest position: process separation
+plus an auditable record is what this mechanism can enforce, and single-identity
+independence is a policy choice rather than a technical guarantee.
+
 ## Residual risk, stated plainly
 
-The gate's legacy program re-reads the PR body and review authority immediately
-before and after product proof. Standing admission has no body record to
-re-read, so the legacy refresh is skipped for that path and the standing
-evaluation in the `admission_policy` job is the authority. The merge-ref SHA is
-fixed for the whole run, so the subject cannot drift between evaluation and the
-gate; evidence revoked mid-run is caught by the next run on the head, and branch
-protection requires the check on the current head. This is a narrower guarantee
-than the legacy double re-read, and it is the accepted cost of removing the
-per-PR record.
+The legacy gate re-reads the PR body and review authority immediately before and
+after product proof. Standing admission has no body record to re-read, so the
+legacy refresh is skipped for that path and the `admission_policy` evaluation is
+the authority.
+
+Two limits follow, and neither should be softened:
+
+1. The merge-ref SHA is fixed for the whole run, so the **subject** cannot drift
+   between evaluation and the gate. But the standing path binds `head` and
+   `base`, not the merge commit, its parents, or its tree; the legacy path's
+   `integration`/`tree` binding is stronger. The gate does run on the merge ref,
+   so the result still attaches to that integration, but the record does not
+   name it.
+2. Review submission is not one of the workflow's `pull_request` trigger types,
+   so a `CHANGES_REQUESTED` submitted *during* the gate window does not start a
+   new run. Branch protection is `strict = false`, so an already-green check on
+   that head stays mergeable until the next push. Enforce mode therefore assumes
+   either a short gate, `strict = true` protection, or a review-triggered
+   re-admission step.
+
+Everything else the gate asserts — one required check, exact head, no later
+adverse review *at evaluation time*, fork exclusion — remains in force.
 
 ## Transition
 

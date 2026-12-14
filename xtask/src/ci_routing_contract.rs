@@ -196,8 +196,6 @@ fn check_bootstrap_admission_contract(path: &str, text: &str) -> Result<(), Stri
             "types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]",
             "needs: [admission, admission_policy, route]",
             "Verify standing-policy admission",
-            "policy/admission.toml",
-            "continue-on-error: true",
             "run: &native_subject_check |",
             "Refresh native authority immediately before product proof",
             "Revalidate exact native subject after product proof",
@@ -209,8 +207,7 @@ fn check_bootstrap_admission_contract(path: &str, text: &str) -> Result<(), Stri
     )?;
     let guard = text
         .find("run: &native_subject_check")
-        .ok_or_else(|| format!("{path} missing native guard"))?;
-    let checkout = text.find("uses: actions/checkout").unwrap_or(0);
+        .ok_or_else(|| format!("{path} missing native guard"))?;    let checkout = text.find("uses: actions/checkout").unwrap_or(0);
     let route_guard = text
         .find("no explicit native admission")
         .ok_or_else(|| format!("{path} missing router admission guard"))?;
@@ -219,6 +216,29 @@ fn check_bootstrap_admission_contract(path: &str, text: &str) -> Result<(), Stri
         return Err(format!(
             "{path} must reject absent admission before setup or inventory"
         ));
+    }
+    // Whole-file `contains` is too weak for the standing job's safety markers:
+    // `continue-on-error: true` also appears on an unrelated upload step. Pin the
+    // markers inside the job body so deleting them from the job fails the check.
+    let job_start = text
+        .find("\n  admission_policy:\n")
+        .ok_or_else(|| format!("{path} missing standing admission job"))?;
+    let job_end = text[job_start..]
+        .find("\n  route:\n")
+        .map(|offset| job_start + offset)
+        .ok_or_else(|| format!("{path} missing standing admission job boundary"))?;
+    let job = &text[job_start..job_end];
+    for marker in [
+        "continue-on-error: true",
+        "policy/admission.toml",
+        "python3 -I - <<'PYTHON'",
+        "admitted",
+    ] {
+        if !job.contains(marker) {
+            return Err(format!(
+                "{path} standing admission job must contain {marker:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -1329,6 +1349,7 @@ mod bootstrap_admission_tests {
             "run: &native_subject_check |",
             "steps.launch.outcome == 'success'",
             "|| exit 78",
+            "continue-on-error: true",
         ] {
             assert!(
                 super::check_bootstrap_admission_contract(

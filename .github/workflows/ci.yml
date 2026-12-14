@@ -341,6 +341,10 @@ jobs:
               head = pr['head']['sha']
               base = pr['base']['sha']
               number = pr['number']
+              author = pr['user']['login']
+              trust = set(cfg.get('trusted_reviewer_associations', ['OWNER', 'MEMBER', 'COLLABORATOR']))
+              trusted = set(cfg.get('trusted_reviewers', []))
+              same_login = bool(cfg.get('allow_same_login_reviewer', False))
               states = set(ev.get('review_states', ['APPROVED', 'COMMENTED']))
               required = set(ev.get('required_fields', []))
               newest_head = stamp(api('/repos/' + REPO + '/git/commits/' + head)['committer']['date'])
@@ -352,46 +356,65 @@ jobs:
                       continue
                   if review['user']['type'] != 'User':
                       continue
+                  # Evidence is only as good as the reviewer's standing. A record
+                  # is data the poster writes, so an author could otherwise
+                  # declare its own independent lane and admit itself.
+                  login = review['user']['login']
+                  if review.get('author_association') not in trust:
+                      continue
+                  if not same_login and login == author:
+                      continue
+                  if trusted and login not in trusted:
+                      continue
                   body = review.get('body') or ''
                   submitted = stamp(review['submitted_at'])
                   if cfg.get('require_evidence_after_head_commit', True) and submitted < newest_head:
                       continue
                   if MARKER_PREFIX + ev['marker'] + ': ' in body:
                       receipt = record(body, ev['marker'])
-                      require(required <= set(receipt), 'incomplete review evidence')
+                      if not required <= set(receipt):
+                          continue
                       if cfg.get('require_exact_subject', True):
                           if receipt.get('head') != head or receipt.get('base') != base:
                               continue
                           if receipt.get('repository') != REPO or receipt.get('pr') != number:
                               continue
                       if cfg.get('require_zero_blocking_findings', True):
-                          if int(receipt.get('blocking', 1)) != 0:
+                          blocking = receipt.get('blocking')
+                          if type(blocking) is not int or blocking != 0:
                               continue
                       if cfg.get('require_separate_lane', True):
                           lane = receipt.get('lane')
-                          author = receipt.get('author_lane')
-                          if not lane or not author or lane == author:
+                          author_lane = receipt.get('author_lane')
+                          if not lane or not author_lane or lane == author_lane:
                               continue
                       if receipt.get('verdict') != 'approved-for-proof':
                           continue
-                      accepted.append(review['id'])
+                      accepted.append(review)
                   elif LEGACY in body:
-                      # The transition path: an existing owner exact-subject
-                      # record is accepted as review evidence so the mechanism
-                      # can be adopted without inventing a second process.
+                      # The transition path: an existing exact-subject record is
+                      # accepted as review evidence so the mechanism can be
+                      # adopted without inventing a second process. It gets the
+                      # same reviewer standing checks as a lane record.
                       receipt = record(body, 'independent-review-v1')
                       if receipt.get('verdict') != 'approved-for-proof':
                           continue
                       if any(receipt.get(key) != value for key, value in subject(pr).items()):
                           continue
-                      accepted.append(review['id'])
+                      accepted.append(review)
               require(accepted, 'missing exact-subject review evidence')
-              latest = max(accepted)
+              # Revocation follows submission time, not review id: a pending
+              # review started before the evidence keeps its lower id and is
+              # submitted later as CHANGES_REQUESTED.
+              newest = max(accepted, key=lambda r: (stamp(r['submitted_at']), r['id']))
+              cutoff = stamp(newest['submitted_at'])
               if cfg.get('revoke_on_later_changes_requested', True):
                   adverse = [r for r in pages(path + '/reviews')
-                             if r['state'] == 'CHANGES_REQUESTED' and r['id'] > latest]
+                             if r['state'] == 'CHANGES_REQUESTED'
+                             and (stamp(r['submitted_at']) > cutoff
+                                  or (stamp(r['submitted_at']) == cutoff and r['id'] > newest['id']))]
                   require(not adverse, 'native review requests changes after evidence')
-              return latest
+              return newest['id']
 
 
           def evaluate():

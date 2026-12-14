@@ -411,7 +411,8 @@ class StandingAdmissionTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
-        self.pr = dict(number=self.NUMBER, state='open', draft=False, user=dict(type='User'),
+        self.pr = dict(number=self.NUMBER, state='open', draft=False,
+                       user=dict(type='User', login='pr-author'),
                        head=dict(sha=self.HEAD,
                                  repo=dict(full_name=STANDING_ADMISSION.REPO, fork=False)),
                        base=dict(sha=self.BASE, ref='main',
@@ -455,7 +456,8 @@ class StandingAdmissionTests(unittest.TestCase):
                        blocking=0, verdict='approved-for-proof')
         receipt.update(overrides)
         self.reviews = [dict(id=7, commit_id=self.HEAD, state='COMMENTED',
-                             user=dict(type='User'), submitted_at='2026-12-14T01:00:00Z',
+                             user=dict(login='review-lane', type='User'),
+                             author_association='OWNER', submitted_at='2026-12-14T01:00:00Z',
                              body=marker('review-evidence-v1', receipt))]
 
     def evaluate(self):
@@ -491,6 +493,37 @@ class StandingAdmissionTests(unittest.TestCase):
         self.reviews[0]['submitted_at'] = '2026-12-13T23:00:00Z'
         with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
             self.evaluate()
+
+    def test_enforce_refuses_evidence_from_the_pull_request_author(self):
+        # A record is data the poster writes, so the reviewer's own standing has
+        # to be checked: otherwise an author declares its own independent lane.
+        self.add_evidence()
+        self.reviews[0]['user']['login'] = 'pr-author'
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_a_lower_id_adverse_review_submitted_later(self):
+        # A pending review keeps its low id when submitted, so revocation must
+        # follow submission time rather than review id.
+        self.add_evidence()
+        self.reviews.append(dict(id=3, commit_id=self.HEAD, state='CHANGES_REQUESTED',
+                                 user=dict(login='review-lane', type='User'),
+                                 author_association='OWNER',
+                                 submitted_at='2026-12-14T02:00:00Z', body=''))
+        with self.assertRaisesRegex(ValueError, 'requests changes after evidence'):
+            self.evaluate()
+
+    def test_driver_emits_false_instead_of_raising_on_failure(self):
+        # Pin the `__main__` wrapper, not just evaluate(): any failure must leave
+        # admitted=false and never admitted=true.
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch('urllib.request.urlopen', side_effect=OSError('offline')):
+            exec(compile(STANDING, 'ci.yml/standing-main', 'exec'), {'__name__': '__main__'})
+        text = self.output.read_text()
+        self.assertIn('admitted=false', text)
+        self.assertNotIn('admitted=true', text)
 
 
 if __name__ == '__main__':
