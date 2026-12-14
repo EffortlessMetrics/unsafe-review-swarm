@@ -259,6 +259,7 @@ jobs:
     outputs:
       admitted: ${{ steps.evaluate.outputs.admitted }}
       mode: ${{ steps.evaluate.outputs.mode }}
+      runners: ${{ steps.evaluate.outputs.runners }}
     steps:
       - name: Evaluate standing admission policy and review evidence
         id: evaluate
@@ -448,6 +449,12 @@ jobs:
               require(subject(live) == subject(pr), 'subject drift during evaluation')
               evidence(path, live, cfg, policy.get('evidence', {}))
               emit('admitted', 'true')
+              # Authorization to run proof is not authorization to run it on
+              # trusted self-hosted capacity. Runner trust is a separate policy
+              # bit because a policy admission can rest on review evidence that
+              # this workflow cannot authenticate.
+              if cfg.get('allow_trusted_runners', False):
+                  emit('runners', 'true')
 
 
           def tomllib_loads(text):
@@ -494,6 +501,7 @@ jobs:
           ADMISSION_RESULT: ${{ needs.admission.result }}
           ADMITTED: ${{ needs.admission.outputs.admitted }}
           POLICY_ADMITTED: ${{ needs.admission_policy.outputs.admitted }}
+          POLICY_RUNNERS: ${{ needs.admission_policy.outputs.runners }}
         run: |
           set -uo pipefail
           # gh-hosted overflow is emitted as a JSON string; self-hosted as a JSON
@@ -511,6 +519,12 @@ jobs:
           # Never query inventory or select product capacity without admission.
           if [[ "$ADMISSION_RESULT" != success || "$ADMITTED" != true ]] && [[ "${POLICY_ADMITTED:-}" != "true" ]]; then
             emit "$GH" github "metadata only: no explicit native admission"
+            exit 0
+          fi
+          # Policy admission authorizes proof, not trusted-runner capacity:
+          # without its own policy bit, fall back to gh-hosted overflow.
+          if [[ "${POLICY_ADMITTED:-}" == "true" && "${POLICY_RUNNERS:-}" != "true" ]]; then
+            emit "$GH" github "policy admission does not grant trusted runner capacity"
             exit 0
           fi
           # Fork PRs can never use trusted self-hosted runners (untrusted code, no
@@ -882,7 +896,7 @@ jobs:
       # merge.
       - name: Assert core gate verdict
         id: core-verdict
-        if: ${{ always() && needs.admission.outputs.admitted == 'true' && steps.launch.outcome == 'success' }}
+        if: ${{ always() && (needs.admission.outputs.admitted == 'true' || needs.admission_policy.outputs.admitted == 'true') && steps.launch.outcome == 'success' }}
         env:
           RUNNER_KIND: ${{ needs.route.outputs.runner_kind }}
         run: |

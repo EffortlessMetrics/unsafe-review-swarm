@@ -251,13 +251,16 @@ class AdmissionTests(unittest.TestCase):
         self.assertLess(job.index('run: &native_subject_check'), job.index('uses: actions/checkout'))
         self.assertEqual(job.count('run: *native_subject_check'), 2)
         self.assertLess(job.index('Refresh native authority immediately'), job.index('id: launch'))
-        self.assertIn("if: ${{ always() && needs.admission.outputs.admitted == 'true' && steps.launch.outcome == 'success' }}", job)
+        self.assertIn("if: ${{ always() && (needs.admission.outputs.admitted == 'true' || needs.admission_policy.outputs.admitted == 'true') && steps.launch.outcome == 'success' }}", job)
         self.assertIn('NATIVE_PHASE: final', job)
         self.assertNotIn(': write', WORKFLOW)
         self.assertNotIn('workflow_dispatch:', WORKFLOW)
         self.assertNotIn('merge_group:', WORKFLOW)
         router = WORKFLOW.split('  route:\n',1)[1].split('  unsafe-review-rust-result:',1)[0]
         self.assertLess(router.index('no explicit native admission'), router.index('gh api'))
+        # Authorization to run proof must not imply trusted-runner capacity.
+        self.assertIn('POLICY_RUNNERS', router)
+        self.assertIn('does not grant trusted runner capacity', router)
         self.assertIn('exit 78', job)
 
     def test_actual_router_never_reads_inventory_without_admission(self):

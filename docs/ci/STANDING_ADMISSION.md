@@ -55,7 +55,8 @@ record:
 "author_lane":"build/591","blocking":0,"verdict":"approved-for-proof"} -->
 ```
 
-The evaluator requires, in this order:
+The evaluator requires, in this order. Rules named conditional are policy
+switches; the defaults are shown.
 
 - the review commit id equals the live head;
 - the review state is `APPROVED` or `COMMENTED`;
@@ -89,7 +90,10 @@ is answered.
   pull request that rewrites `ci.yml` is bounded by review of that rewrite, not
   by this mechanism.
 - The `admission_policy` job never checks out candidate code and never runs
-  candidate shell.
+  candidate shell. The program itself, though, is the workflow on the merge
+  ref: a branch with push rights can rewrite `ci.yml`. This path is therefore
+  not the only thing between a candidate and trusted execution, which is why
+  runner trust is a separate policy bit (see Runner trust).
 - The job is `continue-on-error: true` and every failure path emits
   `admitted=false`. It cannot break the required check, so a defect in the new
   path cannot brick merges. The price is that its own check is green even when
@@ -103,17 +107,20 @@ is answered.
 
 A record is text the poster writes, so the record cannot establish its own
 independence. The evaluator therefore also checks GitHub-side standing that the
-poster cannot forge: the review must come from an `OWNER`, `MEMBER` or
-`COLLABORATOR`, it must come from a login listed in `trusted_reviewers` when
-that list is non-empty, and — unless `allow_same_login_reviewer` is explicitly
-enabled — it must not come from the pull request's own author.
+poster cannot forge: a user-account review must carry an `OWNER`, `MEMBER` or
+`COLLABORATOR` association, a bot review must be named in `trusted_reviewers`,
+the login must be in `trusted_reviewers` when that list is non-empty, and —
+unless `allow_same_login_reviewer` is explicitly enabled — the reviewer must not
+be the pull request's own author.
 
 This repository currently has one human identity. With the default
-`allow_same_login_reviewer = false`, the **standing path** admits nothing until a
-trusted second reviewer exists or the owner deliberately flips that flag and
-accepts that author and reviewer share one credential set. The native path is
-unaffected and still admits by deliberate body edit, so "nothing admits" would
-be wrong: what the default blocks is *automatic* admission.
+`allow_same_login_reviewer = false`, the **standing path** admits nothing while
+the sole human authors every pull request, until a trusted second reviewer exists
+or the owner deliberately flips that flag and accepts that author and reviewer
+share one credential set. A pull request authored by someone else and reviewed by
+the maintainer does admit. The native path is unaffected and still admits by
+deliberate body edit, so "nothing admits" would be wrong: what the default
+blocks is *automatic* admission of the maintainer's own work.
 
 A second reviewer can be a second maintainer or a review bot. A bot is not
 usable by default: GitHub App reviews arrive as `type: "Bot"` with
@@ -121,6 +128,17 @@ usable by default: GitHub App reviews arrive as `type: "Bot"` with
 `trusted_reviewer_types = ["User", "Bot"]` **and** named in `trusted_reviewers`.
 That combination is the mechanical form of independence — the reviewer identity
 is not the author identity and cannot be the author's own credential.
+
+## Runner trust
+
+Authorization to run proof and authorization to run it on trusted self-hosted
+capacity are different properties, and the second is gated separately:
+`allow_trusted_runners` (default `false`). With policy admission but without
+that bit, the router forces `ubuntu-latest` overflow — still full proof, just not
+on the owned fleet. The reason is the boundary above: the evaluator is
+merge-ref code, so a policy admission cannot by itself vouch for the candidate
+that produced the workflow. Granting runner trust is a deliberate, separate
+decision.
 
 ## Residual risk, stated plainly
 

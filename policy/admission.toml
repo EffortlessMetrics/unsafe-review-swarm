@@ -31,6 +31,10 @@ require_evidence_after_head_commit = true
 # follows review submission time, not review id, because a pending review
 # started before the evidence keeps its lower id.
 revoke_on_later_changes_requested = true
+# Authorization to run proof is not authorization to run it on trusted
+# self-hosted capacity. Left false: policy admission routes to gh-hosted
+# overflow unless a separate, deliberate decision grants runner trust.
+allow_trusted_runners = false
 # Logins permitted to post review evidence. Empty means "any association".
 trusted_reviewers = ["EffortlessSteven"]
 # Reviewer standing required by GitHub itself, independent of the record text.
