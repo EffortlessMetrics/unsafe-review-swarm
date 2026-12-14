@@ -194,7 +194,10 @@ fn check_bootstrap_admission_contract(path: &str, text: &str) -> Result<(), Stri
         "bootstrap late admission",
         &[
             "types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]",
-            "needs: [admission, route]",
+            "needs: [admission, admission_policy, route]",
+            "Verify standing-policy admission",
+            "policy/admission.toml",
+            "continue-on-error: true",
             "run: &native_subject_check |",
             "Refresh native authority immediately before product proof",
             "Revalidate exact native subject after product proof",

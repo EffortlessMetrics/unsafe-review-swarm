@@ -1,0 +1,42 @@
+schema_version = "0.1"
+policy = "admission"
+owner = "core/ci"
+
+# Standing authorization to operate.
+#
+# Ordinary pull requests are admitted to expensive product proof by this policy
+# plus review evidence, not by a per-pull-request coordinator attestation. The
+# policy is read from the BASE commit at admission time, so a pull request
+# cannot loosen the rule that admits it.
+#
+# mode = "shadow"  -> evaluate and report only; the native coordinator record
+#                     remains the sole authority (transition default)
+# mode = "enforce" -> a standing-policy admission is sufficient on its own
+mode = "shadow"
+
+# Reviewed on or before this date; flip the mode deliberately, not silently.
+review_after = "2027-03-01"
+
+[admission]
+# Evidence must bind the exact head and base being admitted.
+require_exact_subject = true
+# A review lane may not grade its own work: the evidence record must name a
+# review lane different from the author lane.
+require_separate_lane = true
+# Any enumerated blocking finding refuses admission.
+require_zero_blocking_findings = true
+# Evidence older than the head commit is stale and cannot admit.
+require_evidence_after_head_commit = true
+# A later CHANGES_REQUESTED review revokes an earlier acceptance.
+revoke_on_later_changes_requested = true
+
+[evidence]
+# Machine-readable record posted as a GitHub review body by a review lane.
+# The emitted marker is `<!-- unsafe-review-<marker>: {...} -->`, so the value
+# here is the suffix after `unsafe-review-`.
+marker = "review-evidence-v1"
+# Accepted native review states. COMMENTED is accepted because this repository
+# has a single human maintainer and one identity cannot approve its own work.
+review_states = ["APPROVED", "COMMENTED"]
+# A review record must carry these keys; unknown keys are rejected.
+required_fields = ["repository", "pr", "head", "base", "lane", "author_lane", "blocking", "verdict"]

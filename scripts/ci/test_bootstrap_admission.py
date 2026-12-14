@@ -14,10 +14,22 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / '.github/workflows/ci.yml').read_text()
 SCRIPTS = [part.split('          PYTHON', 1)[0]
            for part in WORKFLOW.split("          python3 -I - <<'PYTHON'\n")[1:]]
-SOURCE = '\n'.join(line[10:] for line in SCRIPTS[0].splitlines())
-RESULT = '\n'.join(line[10:] for line in SCRIPTS[1].splitlines())
+
+
+def script_for(token):
+    """Select a metadata program by a string only that program contains."""
+    matches = [script for script in SCRIPTS if token in script]
+    assert len(matches) == 1, 'expected exactly one metadata program with ' + token
+    return matches[0]
+
+
+SOURCE = '\n'.join(line[10:] for line in script_for('bootstrap native request refused').splitlines())
+RESULT = '\n'.join(line[10:] for line in script_for('bootstrap native refresh deadline exceeded').splitlines())
+STANDING = '\n'.join(line[10:] for line in script_for('standing admission deadline exceeded').splitlines())
 ADMISSION = types.ModuleType('admission')
 exec(compile(SOURCE, 'ci.yml/admission', 'exec'), ADMISSION.__dict__)
+STANDING_ADMISSION = types.ModuleType('standing_admission')
+exec(compile(STANDING, 'ci.yml/standing', 'exec'), STANDING_ADMISSION.__dict__)
 
 
 def marker(kind, value):
@@ -312,7 +324,7 @@ class AdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing metadata token'):
                 ADMISSION.public_api('/repos/' + ADMISSION.REPO + '/pulls/2396/reviews')
             transport.assert_not_called()
-        self.assertEqual(WORKFLOW.count('GITHUB_TOKEN: ${{ github.token }}'), 4)
+        self.assertEqual(WORKFLOW.count('GITHUB_TOKEN: ${{ github.token }}'), 5)
         self.assertNotIn('pull-requests:', WORKFLOW)
         self.assertNotIn(': write', WORKFLOW)
         admission = WORKFLOW.split('  admission:\n', 1)[1].split('  route:\n', 1)[0]
@@ -321,6 +333,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertIn('    permissions:\n      contents: read\n', gate)
         expected = {
             'Verify coordinator request and exact independent review',
+            'Evaluate standing admission policy and review evidence',
             'Require explicit native bootstrap admission',
             'Refresh native authority immediately before product proof',
             'Revalidate exact native subject after product proof',
@@ -349,7 +362,7 @@ class AdmissionTests(unittest.TestCase):
                                       env=env, capture_output=True, text=True)
             self.assertEqual(isolated.returncode, 0, isolated.stderr)
             self.assertEqual(isolated.stdout.strip(), 'isolated')
-        self.assertEqual(WORKFLOW.count("python3 -I - <<'PYTHON'"), 2)
+        self.assertEqual(WORKFLOW.count("python3 -I - <<'PYTHON'"), 3)
 
     def test_actual_driver_emits_only_after_authority_checks(self):
         import os, tempfile, urllib.request
@@ -379,6 +392,105 @@ class AdmissionTests(unittest.TestCase):
                 self.review['state'] = 'COMMENTED'
                 exec(compile(SOURCE, 'ci.yml/main', 'exec'), {'__name__':'__main__'})
                 self.assertEqual(output.read_text().splitlines()[0], 'admitted=true')
+
+
+class StandingAdmissionTests(unittest.TestCase):
+    """Pin the standing-policy admission rule: shadow never admits, enforce
+    requires exact-subject evidence from a lane that did not author the work."""
+
+    HEAD = 'a' * 40
+    BASE = 'b' * 40
+    NUMBER = 2456
+
+    def setUp(self):
+        import base64
+        import json
+        import tempfile
+        self.policy_mode = 'enforce'
+        self.reviews = []
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.pr = dict(number=self.NUMBER, state='open', draft=False, user=dict(type='User'),
+                       head=dict(sha=self.HEAD,
+                                 repo=dict(full_name=STANDING_ADMISSION.REPO, fork=False)),
+                       base=dict(sha=self.BASE, ref='main',
+                                 repo=dict(full_name=STANDING_ADMISSION.REPO)))
+        (root / 'event.json').write_text(json.dumps(dict(action='synchronize', pull_request=self.pr)))
+        self.output = root / 'output'
+        self.env = dict(GITHUB_TOKEN='fixture', GITHUB_OUTPUT=str(self.output),
+                        GITHUB_EVENT_PATH=str(root / 'event.json'))
+        self.addCleanup(setattr, STANDING_ADMISSION, 'api', STANDING_ADMISSION.api)
+        STANDING_ADMISSION.api = self.api
+
+    def policy_text(self):
+        return '\n'.join([
+            'mode = "' + self.policy_mode + '"',
+            '[admission]',
+            'require_exact_subject = true',
+            'require_separate_lane = true',
+            'require_zero_blocking_findings = true',
+            'require_evidence_after_head_commit = true',
+            'revoke_on_later_changes_requested = true',
+            '[evidence]',
+            'marker = "review-evidence-v1"',
+            'review_states = ["APPROVED", "COMMENTED"]',
+            'required_fields = ["repository", "pr", "head", "base", "lane", "author_lane", "blocking", "verdict"]',
+            '',
+        ])
+
+    def api(self, path):
+        import base64
+        if '/contents/' in path:
+            return dict(content=base64.b64encode(self.policy_text().encode()).decode())
+        if '/git/commits/' in path:
+            return dict(committer=dict(date='2026-12-14T00:00:00Z'))
+        if '/reviews?' in path:
+            return list(self.reviews)
+        return dict(self.pr)
+
+    def add_evidence(self, **overrides):
+        receipt = dict(repository=STANDING_ADMISSION.REPO, pr=self.NUMBER, head=self.HEAD,
+                       base=self.BASE, lane='review/independent', author_lane='build/591',
+                       blocking=0, verdict='approved-for-proof')
+        receipt.update(overrides)
+        self.reviews = [dict(id=7, commit_id=self.HEAD, state='COMMENTED',
+                             user=dict(type='User'), submitted_at='2026-12-14T01:00:00Z',
+                             body=marker('review-evidence-v1', receipt))]
+
+    def evaluate(self):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, self.env, clear=True):
+            STANDING_ADMISSION.evaluate()
+        return dict(line.split('=', 1) for line in self.output.read_text().splitlines())
+
+    def test_shadow_mode_reports_without_admitting(self):
+        self.policy_mode = 'shadow'
+        self.add_evidence()
+        output = self.evaluate()
+        self.assertEqual(output['mode'], 'shadow')
+        self.assertEqual(output['admitted'], 'false')
+
+    def test_enforce_admits_exact_subject_independent_lane_evidence(self):
+        self.add_evidence()
+        self.assertEqual(self.evaluate()['admitted'], 'true')
+
+    def test_enforce_refuses_a_lane_grading_its_own_work(self):
+        self.add_evidence(lane='build/591', author_lane='build/591')
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_blocking_findings(self):
+        self.add_evidence(blocking=1)
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
+
+    def test_enforce_refuses_evidence_older_than_the_head_commit(self):
+        self.add_evidence()
+        self.reviews[0]['submitted_at'] = '2026-12-13T23:00:00Z'
+        with self.assertRaisesRegex(ValueError, 'missing exact-subject review evidence'):
+            self.evaluate()
 
 
 if __name__ == '__main__':

@@ -498,6 +498,7 @@ const POLICY_FILES: &[&str] = &[
     "policy/stance-decisions.toml",
     "policy/spec-coverage.toml",
     "policy/pr-corpus.toml",
+    "policy/admission.toml",
 ];
 const WORKFLOW_ALLOWLIST: &str = "policy/workflow-allowlist.toml";
 const WORKFLOW_DIR: &str = ".github/workflows";
