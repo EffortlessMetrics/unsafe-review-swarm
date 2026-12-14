@@ -1351,6 +1351,8 @@ mod bootstrap_admission_tests {
             "steps.launch.outcome == 'success'",
             "|| exit 78",
             "continue-on-error: true",
+            "policy/admission.toml",
+            "Verify standing-policy admission",
         ] {
             assert!(
                 super::check_bootstrap_admission_contract(
