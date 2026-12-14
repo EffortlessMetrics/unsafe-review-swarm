@@ -344,6 +344,8 @@ top actionable card, when present
 compact card table
   rows project ReviewCard id, class, location, operation family, operation,
   missing evidence, primary route, and next action
+  owner obligations (`unsafe_declaration` and `unknown`) share one row
+  with their count, family set, first three locations and remaining count
 declaration summary, when at least one `unsafe_declaration`-family
   ReviewCard is present (issue #1895)
   bounded, deterministic groups of `unsafe_declaration` ReviewCards by
@@ -362,8 +364,7 @@ declaration summary, when at least one `unsafe_declaration`-family
   omitted entirely when there are no `unsafe_declaration` cards -- a quiet
   PR must not gain a new empty section
   every underlying card keeps its own id, class, and policy status in
-  `cards.json` and the card table above; this section only bounds what is
-  printed inline
+  `cards.json`. The compact table groups owner obligations for display.
 target-feature summary, when at least one `target_feature`-family
   ReviewCard is present (issue #1894)
   bounded, deterministic groups of `target_feature` ReviewCards by source
@@ -398,6 +399,8 @@ missing evidence summary
 witness route summary
   rows project ReviewCard id, primary route, route reason, and route command
   when available; commandless routes stay explicit manual review routes
+  grouped owner obligations share one human review entry in this summary.
+  The standalone `witness-plan.md` still identifies every card.
 receipt audit cue pointing to `receipt-audit.md`
   cue must say saved receipt metadata only and that no witness was run
 artifact links or paths
