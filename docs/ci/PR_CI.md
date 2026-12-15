@@ -49,7 +49,7 @@ profile offline, before Cargo setup; it is not another hosted workflow.
 
 ```bash
 # Install the pinned linter once; do not add it to application dependencies.
-uv tool install 'jactionlint==2.5.0'
+uv tool install 'jactionlint==2.6.0'
 jactionlint --version
 jactionlint --config-file .github/jactionlint.yaml --profile correctness --no-online --shellcheck= --pyflakes=
 ```
@@ -63,7 +63,7 @@ If the installed executable is not visible to an existing agent shell, reopen
 it or use the same pinned tool through uv:
 
 ```bash
-uvx --from jactionlint==2.5.0 jactionlint --config-file .github/jactionlint.yaml --profile correctness --no-online --shellcheck= --pyflakes=
+uvx --from jactionlint==2.6.0 jactionlint --config-file .github/jactionlint.yaml --profile correctness --no-online --shellcheck= --pyflakes=
 ```
 
 External ShellCheck and Pyflakes are explicitly outside this initial semantic
