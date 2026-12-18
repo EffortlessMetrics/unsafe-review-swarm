@@ -64,6 +64,19 @@ the exact blocker with `file:line` evidence, and redirect the contract —
 do not silently widen scope or fake fidelity. (Lane-level form of
 [spec-rails.md](spec-rails.md) "Specs are directional, not binding".)
 
+## 8. Standing admission replaces per-PR assembly
+
+Routine admission to expensive proof is governed by
+[`policy/admission.toml`](../../policy/admission.toml) read from the **base**
+commit, plus exact-subject review evidence from a lane that did not author the
+change. The coordinator assembles a body record only for exceptional cases and
+during the transition. See
+[`docs/ci/STANDING_ADMISSION.md`](../ci/STANDING_ADMISSION.md) for the control
+separation, the evidence schema, the residual risk, and the shadow-to-enforce
+transition. This section records only what the older rules above do not say:
+rule 2's exact body record is now a transition/override path, not the routine
+path.
+
 ## Claim boundary
 
 These rules record lane-operating experience. They prove no implementation

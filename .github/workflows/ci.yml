@@ -244,13 +244,245 @@ jobs:
                   signal.alarm(0)
           PYTHON
 
+  # Standing-policy admission (additive; shadow-first). Ordinary pull requests
+  # are admitted by repository policy plus review evidence instead of a per-PR
+  # coordinator attestation. The policy is read from the BASE commit, so a pull
+  # request can never loosen the rule that admits it. This job never changes a
+  # workflow verdict: every error path emits admitted=false, and the legacy
+  # native record above remains the sole authority until policy mode=enforce.
+  admission_policy:
+    name: Verify standing-policy admission
+    if: github.event.action != 'closed' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    outputs:
+      admitted: ${{ steps.evaluate.outputs.admitted }}
+      mode: ${{ steps.evaluate.outputs.mode }}
+      runners: ${{ steps.evaluate.outputs.runners }}
+    steps:
+      - name: Evaluate standing admission policy and review evidence
+        id: evaluate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I - <<'PYTHON'
+          import base64
+          import datetime as dt
+          import json
+          import os
+          import re
+          import signal
+          import urllib.request
+
+          REPO = 'EffortlessMetrics/unsafe-review-swarm'
+          POLICY_PATH = 'policy/admission.toml'
+          LEGACY = '<!-- unsafe-review-independent-review-v1: '
+          MARKER_PREFIX = '<!-- unsafe-review-'
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+
+          def stamp(value):
+              require(isinstance(value, str), 'missing timestamp')
+              return dt.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
+
+
+          def emit(name, value):
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  out.write(name + '=' + value + '\n')
+
+
+          def api(path):
+              token = os.environ.get('GITHUB_TOKEN')
+              require(bool(token), 'missing metadata token')
+              request = urllib.request.Request(
+                  'https://api.github.com' + path,
+                  headers={'Accept': 'application/vnd.github+json',
+                           'X-GitHub-Api-Version': '2022-11-28',
+                           'Authorization': 'Bearer ' + token})
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  raw = response.read(2_000_001)
+              require(len(raw) <= 2_000_000, 'oversized API response')
+              return json.loads(raw)
+
+
+          def pages(path):
+              items = []
+              for page in range(1, 11):
+                  batch = api(path + '?per_page=100&page=' + str(page))
+                  require(isinstance(batch, list), 'unavailable review list')
+                  items.extend(batch)
+                  if len(batch) < 100:
+                      return items
+              raise ValueError('review pagination exceeds bound')
+
+
+          def record(body, marker):
+              require(isinstance(body, str), 'missing body')
+              prefix = MARKER_PREFIX + marker + ': '
+              require(body.count(prefix) == 1, 'missing or ambiguous ' + marker)
+              match = re.search(re.escape(prefix) + r'([^\n]+) -->', body)
+              require(match is not None, 'unterminated ' + marker)
+              value = json.loads(match.group(1))
+              require(isinstance(value, dict), 'invalid record')
+              return value
+
+
+          def subject(pr):
+              return dict(repository=REPO, pr=pr['number'],
+                          head=pr['head']['sha'], base=pr['base']['sha'])
+
+
+          def evidence(path, pr, cfg, ev):
+              head = pr['head']['sha']
+              base = pr['base']['sha']
+              number = pr['number']
+              author = pr['user']['login']
+              trust = set(cfg.get('trusted_reviewer_associations', ['OWNER', 'MEMBER', 'COLLABORATOR']))
+              trusted = set(cfg.get('trusted_reviewers', []))
+              kinds = set(cfg.get('trusted_reviewer_types', ['User']))
+              same_login = bool(cfg.get('allow_same_login_reviewer', False))
+              states = set(ev.get('review_states', ['APPROVED', 'COMMENTED']))
+              required = set(ev.get('required_fields', []))
+              newest_head = stamp(api('/repos/' + REPO + '/git/commits/' + head)['committer']['date'])
+              accepted = []
+              for review in pages(path + '/reviews'):
+                  if review['commit_id'] != head:
+                      continue
+                  if review['state'] not in states:
+                      continue
+                  kind = review['user']['type']
+                  if kind not in kinds:
+                      continue
+                  # Evidence is only as good as the reviewer's standing. A record
+                  # is data the poster writes, so an author could otherwise
+                  # declare its own independent lane and admit itself. GitHub App
+                  # reviews report association NONE, so a bot must be named in
+                  # trusted_reviewers instead of relying on association.
+                  login = review['user']['login']
+                  if kind == 'User' and review.get('author_association') not in trust:
+                      continue
+                  if kind == 'Bot' and login not in trusted:
+                      continue
+                  if not same_login and login == author:
+                      continue
+                  if trusted and login not in trusted:
+                      continue
+                  body = review.get('body') or ''
+                  submitted = stamp(review['submitted_at'])
+                  if cfg.get('require_evidence_after_head_commit', True) and submitted < newest_head:
+                      continue
+                  if MARKER_PREFIX + ev['marker'] + ': ' in body:
+                      receipt = record(body, ev['marker'])
+                      if not required <= set(receipt):
+                          continue
+                      if cfg.get('require_exact_subject', True):
+                          if receipt.get('head') != head or receipt.get('base') != base:
+                              continue
+                          if receipt.get('repository') != REPO or receipt.get('pr') != number:
+                              continue
+                      if cfg.get('require_zero_blocking_findings', True):
+                          blocking = receipt.get('blocking')
+                          if type(blocking) is not int or blocking != 0:
+                              continue
+                      if cfg.get('require_separate_lane', True):
+                          lane = receipt.get('lane')
+                          author_lane = receipt.get('author_lane')
+                          if not lane or not author_lane or lane == author_lane:
+                              continue
+                      if receipt.get('verdict') != 'approved-for-proof':
+                          continue
+                      accepted.append(review)
+                  elif LEGACY in body:
+                      # The transition path: an existing exact-subject record is
+                      # accepted as review evidence so the mechanism can be
+                      # adopted without inventing a second process. It gets the
+                      # same reviewer standing checks as a lane record.
+                      receipt = record(body, 'independent-review-v1')
+                      if receipt.get('verdict') != 'approved-for-proof':
+                          continue
+                      if any(receipt.get(key) != value for key, value in subject(pr).items()):
+                          continue
+                      accepted.append(review)
+              require(accepted, 'missing exact-subject review evidence')
+              # Revocation follows submission time, not review id: a pending
+              # review started before the evidence keeps its lower id and is
+              # submitted later as CHANGES_REQUESTED.
+              newest = max(accepted, key=lambda r: (stamp(r['submitted_at']), r['id']))
+              cutoff = stamp(newest['submitted_at'])
+              if cfg.get('revoke_on_later_changes_requested', True):
+                  adverse = [r for r in pages(path + '/reviews')
+                             if r['state'] == 'CHANGES_REQUESTED'
+                             and (stamp(r['submitted_at']) > cutoff
+                                  or (stamp(r['submitted_at']) == cutoff and r['id'] > newest['id']))]
+                  require(not adverse, 'native review requests changes after evidence')
+              return newest['id']
+
+
+          def evaluate():
+              with open(os.environ['GITHUB_EVENT_PATH']) as handle:
+                  event = json.loads(handle.read())
+              require(event.get('action') != 'closed', 'closed pull request')
+              pr = event['pull_request']
+              require(pr['state'] == 'open' and pr['draft'] is False, 'PR is not open and ready')
+              require(pr['head']['repo']['full_name'] == REPO and pr['head']['repo']['fork'] is False,
+                      'untrusted head repository')
+              require(pr['base']['repo']['full_name'] == REPO and pr['base']['ref'] == 'main',
+                      'unexpected base')
+              require(pr['user']['type'] == 'User', 'bot source')
+              blob = api('/repos/' + REPO + '/contents/' + POLICY_PATH + '?ref=' + pr['base']['sha'])
+              policy = tomllib_loads(base64.b64decode(blob['content']).decode('utf-8'))
+              cfg = policy.get('admission', {})
+              mode = policy.get('mode', 'shadow')
+              emit('mode', mode)
+              if mode != 'enforce':
+                  print('standing admission mode=' + mode + ': evaluate only, legacy record governs')
+                  emit('admitted', 'false')
+                  return
+              path = '/repos/' + REPO + '/pulls/' + str(pr['number'])
+              live = api(path)
+              require(subject(live) == subject(pr), 'subject drift during evaluation')
+              evidence(path, live, cfg, policy.get('evidence', {}))
+              emit('admitted', 'true')
+              # Authorization to run proof is not authorization to run it on
+              # trusted self-hosted capacity. Runner trust is a separate policy
+              # bit because a policy admission can rest on review evidence that
+              # this workflow cannot authenticate.
+              if cfg.get('allow_trusted_runners', False):
+                  emit('runners', 'true')
+
+
+          def tomllib_loads(text):
+              import tomllib
+              return tomllib.loads(text)
+
+
+          if __name__ == '__main__':
+              def expired(signum, frame):
+                  raise TimeoutError('standing admission deadline exceeded')
+              signal.signal(signal.SIGALRM, expired)
+              signal.alarm(120)
+              try:
+                  evaluate()
+              except Exception as err:
+                  print('::warning::standing admission withheld: ' + str(err))
+                  emit('admitted', 'false')
+              finally:
+                  signal.alarm(0)
+          PYTHON
+
   # Minimal capacity router (NOT a required check). It decides where the single
   # gate runs: self-hosted primary when the owned fleet has idle trusted capacity,
   # gh-hosted overflow otherwise. It only reads org runner state and emits a
   # runs-on value; it never gates the merge and never runs the suite.
   route:
     name: Route CI runner
-    needs: admission
+    needs: [admission, admission_policy]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -268,6 +500,8 @@ jobs:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ADMISSION_RESULT: ${{ needs.admission.result }}
           ADMITTED: ${{ needs.admission.outputs.admitted }}
+          POLICY_ADMITTED: ${{ needs.admission_policy.outputs.admitted }}
+          POLICY_RUNNERS: ${{ needs.admission_policy.outputs.runners }}
         run: |
           set -uo pipefail
           # gh-hosted overflow is emitted as a JSON string; self-hosted as a JSON
@@ -283,8 +517,14 @@ jobs:
           }
           # Routine events allocate only cheap hosted control/result jobs.
           # Never query inventory or select product capacity without admission.
-          if [[ "$ADMISSION_RESULT" != success || "$ADMITTED" != true ]]; then
+          if [[ "$ADMISSION_RESULT" != success || "$ADMITTED" != true ]] && [[ "${POLICY_ADMITTED:-}" != "true" ]]; then
             emit "$GH" github "metadata only: no explicit native admission"
+            exit 0
+          fi
+          # Policy admission authorizes proof, not trusted-runner capacity:
+          # without its own policy bit, fall back to gh-hosted overflow.
+          if [[ "${POLICY_ADMITTED:-}" == "true" && "${POLICY_RUNNERS:-}" != "true" ]]; then
+            emit "$GH" github "policy admission does not grant trusted runner capacity"
             exit 0
           fi
           # Fork PRs can never use trusted self-hosted runners (untrusted code, no
@@ -330,7 +570,7 @@ jobs:
     # turns the router's JSON value into either a runs-on string or label array
     # (both valid). The router never blocks the merge; only this gate does.
     name: Unsafe Review Rust Result
-    needs: [admission, route]
+    needs: [admission, admission_policy, route]
     if: always()
     runs-on: ${{ fromJSON(needs.route.outputs.runner) }}
     timeout-minutes: 60
@@ -338,6 +578,7 @@ jobs:
       ADMISSION_RESULT: ${{ needs.admission.result }}
       ADMITTED: ${{ needs.admission.outputs.admitted }}
       ADMISSION_REQUEST: ${{ needs.admission.outputs.request }}
+      POLICY_ADMITTED: ${{ needs.admission_policy.outputs.admitted }}
     permissions:
       contents: read
     steps:
@@ -346,11 +587,20 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: &native_subject_check |
           set -euo pipefail
-          [[ "$ADMISSION_RESULT" == success && "$ADMITTED" == true ]] || exit 78
+          LEGACY=0
+          STANDING=0
+          if [[ "$ADMISSION_RESULT" == success && "$ADMITTED" == true ]]; then LEGACY=1; fi
+          if [[ "${POLICY_ADMITTED:-}" == "true" ]]; then STANDING=1; fi
+          [[ "$LEGACY" == 1 || "$STANDING" == 1 ]] || exit 78
           if [[ "${NATIVE_PHASE:-entry}" == final ]]; then
             [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
             [[ "$(cat "target/ci-core/core_exit-${CORE_RUN_KEY}")" == 0 ]]
           fi
+          # A standing-policy admission carries its own exact-subject and review
+          # evidence evaluation, and the merge-ref SHA is fixed for the whole
+          # run, so the legacy record re-refresh below applies only when the
+          # legacy path admitted this run.
+          if [[ "$LEGACY" == 1 ]]; then
           python3 -I - <<'PYTHON'
           import datetime as dt
           import json
@@ -467,6 +717,7 @@ jobs:
           review_authority(public_api, path, request)
           signal.alarm(0)
           PYTHON
+          fi
       - uses: actions/checkout@v7
         with:
           # Full history for the diff-scoped test skip and base comparisons.
@@ -645,7 +896,7 @@ jobs:
       # merge.
       - name: Assert core gate verdict
         id: core-verdict
-        if: ${{ always() && needs.admission.outputs.admitted == 'true' && steps.launch.outcome == 'success' }}
+        if: ${{ always() && (needs.admission.outputs.admitted == 'true' || needs.admission_policy.outputs.admitted == 'true') && steps.launch.outcome == 'success' }}
         env:
           RUNNER_KIND: ${{ needs.route.outputs.runner_kind }}
         run: |

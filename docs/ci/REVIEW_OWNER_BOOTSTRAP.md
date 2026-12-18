@@ -126,6 +126,15 @@ and qualifying its replacement admission/result path. Until then, retain this
 guard and use fresh exact-subject admission for eligible PRs. Do not restore
 automatic product execution or bypass the required result to unblock a PR.
 
+A reviewed successor is in preparation as standing admission:
+[`STANDING_ADMISSION.md`](STANDING_ADMISSION.md) separates authorization to
+operate (`policy/admission.toml` read from the base commit), independent review
+evidence from a lane that did not author the change, automated admission, and
+exact-subject qualification, so routine pull requests no longer need a
+per-request coordinator record. It lands shadow-first and cannot change a
+workflow verdict until `policy/admission.toml` is deliberately flipped to
+`mode = "enforce"`.
+
 Main ruleset 16664870 had no merge-queue rule when checked on 2026-10-16. This
 interim workflow therefore does not support merge groups; adding a merge queue
 requires a separately reviewed and qualified merge-group admission/result path
