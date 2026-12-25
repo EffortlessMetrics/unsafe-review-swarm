@@ -15,9 +15,9 @@ use tower_lsp_server::ls_types::{
     DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, ExecuteCommandOptions,
     ExecuteCommandParams, HoverContents, HoverParams, HoverProviderCapability, InitializeParams,
-    MessageType, Position, Range, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier,
-    WorkspaceFolder,
+    InitializedParams, MessageType, Position, Range, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
+    VersionedTextDocumentIdentifier, WorkspaceFolder,
 };
 use tower_lsp_server::{ClientSocket, LanguageServer, LspService};
 use unsafe_review_core::{
@@ -1844,4 +1844,99 @@ fn closing_a_modified_document_reviews_saved_files_again() -> Result<(), Box<dyn
         assert_eq!(published_again[0].2, published[0].2);
         Ok(())
     })
+}
+
+/// Diff mode without a base has nothing to compare, which must not look like a
+/// review that found nothing.
+#[test]
+fn diff_mode_without_a_base_reports_a_failed_refresh() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    for options in [
+        json!({"mode": "diff"}),
+        json!({"mode": "diff", "base": null}),
+        json!({"mode": "diff", "base": 7}),
+        json!({"mode": "diff", "base": "  "}),
+    ] {
+        lsp_scenario!(
+            &root,
+            Some(json!({"unsafeReview": options.clone()})),
+            |backend, socket| {
+                let mut socket = socket;
+                let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
+                assert!(
+                    message_text(&messages, "window/logMessage")
+                        .iter()
+                        .any(|text| text.contains("`mode: \"diff\"` needs `base`")),
+                    "{options}: {messages:?}"
+                );
+                assert!(
+                    message_text(&messages, "window/showMessage")
+                        .iter()
+                        .any(|text| text.contains("not current")),
+                    "{options}: {messages:?}"
+                );
+                assert!(publications(&messages).is_empty(), "{options}");
+                Ok::<(), Box<dyn Error>>(())
+            }
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_configuration_is_logged_once_the_client_is_initialized() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    lsp_scenario!(
+        &root,
+        Some(json!({"unsafeReview": {"mode": "Diff", "base": "main"}})),
+        |backend, socket| {
+            let mut socket = socket;
+            let messages = collect_messages_during(&mut socket, async {
+                backend.initialized(InitializedParams {}).await;
+            })
+            .await?;
+            let warning = messages
+                .iter()
+                .filter_map(Request::params)
+                .find(|params| {
+                    params["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("`mode`"))
+                })
+                .ok_or("an unknown mode should be logged")?;
+            assert_eq!(warning["type"], serde_json::to_value(MessageType::WARNING)?);
+            assert_eq!(
+                publications(&messages).len(),
+                1,
+                "the documented default still reviews the repository"
+            );
+            Ok(())
+        }
+    )
+}
+
+#[test]
+fn only_invalid_configuration_values_are_reported() {
+    let config = parse_config(json!({"unsafeReview": {
+        "mode": 1,
+        "base": 7,
+        "maxCards": "many",
+        "refreshOnOpen": "yes",
+        "refreshOnSave": 0
+    }}));
+    assert_eq!(config.warnings.len(), 5, "{:?}", config.warnings);
+    assert_eq!(parse_config(json!({"unsafeReview": []})).warnings.len(), 1);
+    for valid in [
+        json!(null),
+        json!({}),
+        json!({"unsafeReview": null}),
+        json!({"unsafeReview": {"mode": "repo", "base": null, "maxCards": null}}),
+        json!({"unsafeReview": {
+            "mode": "diff", "base": "origin/main", "maxCards": 3,
+            "refreshOnInitialize": true, "refreshOnOpen": false, "refreshOnSave": true
+        }}),
+    ] {
+        let config = parse_config(valid);
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
 }

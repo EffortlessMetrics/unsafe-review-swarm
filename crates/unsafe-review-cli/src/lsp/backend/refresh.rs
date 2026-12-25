@@ -121,7 +121,16 @@ impl Backend {
             return Some(DiffSource::NoneRepoScan);
         }
         let Some(base) = cfg.base.as_ref() else {
-            return Some(DiffSource::NoneRepoScan);
+            // An empty diff would filter out every card and look like a clean
+            // review, so report a failed refresh instead.
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    "unsafe-review `mode: \"diff\"` needs `base`, the Git revision to compare \
+                     with; nothing was reviewed. Set `base` or use `mode: \"repo\"`.",
+                )
+                .await;
+            return None;
         };
         // Bounded like the analyzer Git paths: stdin detached, readers joined
         // with a grace period, child killed on timeout. A stalled diff must

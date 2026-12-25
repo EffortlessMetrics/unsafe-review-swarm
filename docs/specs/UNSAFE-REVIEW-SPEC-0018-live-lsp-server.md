@@ -160,6 +160,13 @@ Defaults:
 - `policy = advisory`, always
 
 Invalid configuration must log warning, fall back to defaults, and must not enable blocking or no-new-debt policy.
+Each invalid field is logged and defaulted on its own once the client is
+initialized. An omitted or `null` field is not invalid.
+
+`mode = diff` needs a non-blank `base`. Without one there is nothing to
+compare, so each refresh logs a warning and fails visibly. It must not run with
+an empty diff, which would look like a review that found nothing, and it must
+not substitute a repo scan.
 
 ## Refresh and safety rails
 
