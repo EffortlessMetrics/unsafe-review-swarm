@@ -37,6 +37,11 @@ use super::state::clear_uris_for_failure;
 use super::uri::uri_from_path;
 use super::{CMD_OPEN_TEST, CMD_PACKET, CMD_REFRESH, CMD_WITNESS_COMMAND, CMD_WITNESS_ROUTE};
 
+/// Fails a wedged test instead of hanging CI. It is not a performance bound:
+/// these refreshes run Git and `rustc` probes, which can take tens of seconds
+/// on a loaded machine.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
+
 fn fixture_output(name: &str) -> Result<(PathBuf, AnalyzeOutput), Box<dyn Error>> {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -836,14 +841,13 @@ fn did_change_publishes_versioned_clear_and_invalidates_cached_diagnostics()
                 }],
             })
             .await;
-        let joined =
-            match tokio::time::timeout(std::time::Duration::from_secs(30), &mut drain).await {
-                Ok(joined) => joined,
-                Err(_timeout) => {
-                    drain.abort();
-                    return Err("draining didChange notifications timed out".into());
-                }
-            };
+        let joined = match tokio::time::timeout(HANG_GUARD, &mut drain).await {
+            Ok(joined) => joined,
+            Err(_timeout) => {
+                drain.abort();
+                return Err("draining didChange notifications timed out".into());
+            }
+        };
         let (_, messages) =
             joined.map_err(|err| format!("drain task panicked or was cancelled: {err}"))?;
         let clear = messages
@@ -900,7 +904,7 @@ async fn refresh_via_execute_command_collecting_messages(
     // more, the capacity-1 channel could wedge `execute_command`. On any
     // timeout or refresh failure, abort the drain task before returning so a
     // hung test fails fast instead of hanging CI.
-    let timeout = std::time::Duration::from_secs(30);
+    let timeout = HANG_GUARD;
     let mut drain_handle = tokio::spawn(async move {
         let mut socket = socket;
         let mut collected = Vec::new();
@@ -1383,7 +1387,7 @@ fn concurrent_refresh_requests_are_coalesced() -> Result<(), Box<dyn Error>> {
         for result in [first, second, third] {
             result.map_err(|err| format!("coalesced refresh failed: {err:?}"))?;
         }
-        let messages = tokio::time::timeout(std::time::Duration::from_secs(30), &mut drain)
+        let messages = tokio::time::timeout(HANG_GUARD, &mut drain)
             .await
             .map_err(|_timeout| "draining coalesced refresh notifications timed out")?
             .map_err(|err| format!("coalesced refresh drain failed: {err}"))?;
@@ -1527,7 +1531,7 @@ async fn collect_messages_during(
 ) -> Result<Vec<Request>, Box<dyn Error>> {
     let mut messages = Vec::new();
     let mut action = std::pin::pin!(action);
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             match select(action.as_mut(), socket.next()).await {
                 Either::Left(_) | Either::Right((None, _)) => break,
