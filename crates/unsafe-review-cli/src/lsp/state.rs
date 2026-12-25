@@ -41,7 +41,10 @@ fn matches_saved_text(root: &Path, path: &Path, text: &str) -> std::io::Result<b
 
 #[derive(Default)]
 pub(super) struct DocumentStore {
-    pub(super) docs: BTreeMap<Uri, DocumentState>,
+    docs: BTreeMap<Uri, DocumentState>,
+    // Single-flight scan. A restored buffer can open and save between
+    // the two observations of the document map without changing version.
+    withheld_during_scan: Option<BTreeSet<Uri>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +55,33 @@ pub(super) struct DocumentState {
 }
 
 impl DocumentStore {
+    pub(super) fn begin_scan(&mut self) -> BTreeMap<Uri, i32> {
+        let mut versions = BTreeMap::new();
+        let mut withheld = BTreeSet::new();
+        for (uri, document) in &self.docs {
+            versions.insert(uri.clone(), document.version);
+            if document.unsaved {
+                withheld.insert(uri.clone());
+            }
+        }
+        self.withheld_during_scan = Some(withheld);
+        versions
+    }
+
+    pub(super) fn finish_scan(&mut self) -> Option<BTreeSet<Uri>> {
+        self.withheld_during_scan.take()
+    }
+
+    fn withhold(&mut self, uri: &Uri) {
+        if let Some(withheld) = self.withheld_during_scan.as_mut() {
+            withheld.insert(uri.clone());
+        }
+    }
+
     pub(super) fn upsert(&mut self, uri: Uri, version: i32, unsaved: bool) {
+        if unsaved {
+            self.withhold(&uri);
+        }
         self.docs.insert(uri, DocumentState { version, unsaved });
     }
 
@@ -63,6 +92,8 @@ impl DocumentStore {
     }
 
     pub(super) fn set_unsaved(&mut self, uri: &Uri, unsaved: bool) {
+        // Neither a change nor a save can vouch for earlier disk bytes.
+        self.withhold(uri);
         if let Some(document) = self.docs.get_mut(uri) {
             document.unsaved = unsaved;
         }

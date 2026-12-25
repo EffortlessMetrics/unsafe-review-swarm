@@ -14,22 +14,23 @@ use super::Backend;
 
 impl Backend {
     pub(super) async fn refresh(&self) {
-        let Ok(_guard) = self.refresh_in_flight.try_lock() else {
-            *self.refresh_pending.lock().await = true;
+        // Make claiming a scan and recording the need for another scan
+        // atomic with respect to the last pending check below.
+        let mut pending = self.refresh_pending.lock().await;
+        let Ok(guard) = self.refresh_in_flight.try_lock() else {
+            *pending = true;
             return;
         };
-
+        *pending = false;
+        drop(pending);
         loop {
             self.refresh_once().await;
-            let rerun = {
-                let mut pending = self.refresh_pending.lock().await;
-                let rerun = *pending;
-                *pending = false;
-                rerun
-            };
-            if !rerun {
-                break;
+            let mut pending = self.refresh_pending.lock().await;
+            if !*pending {
+                drop(guard);
+                return;
             }
+            *pending = false;
         }
     }
 
@@ -42,7 +43,7 @@ impl Backend {
                 .await;
             return;
         };
-        let (document_versions, unsaved_at_start) = self.document_snapshot().await;
+        let document_versions = self.documents.lock().await.begin_scan();
         let input = AnalyzeInput {
             root: root.clone(),
             scope: if cfg.mode == "diff" {
@@ -81,13 +82,7 @@ impl Backend {
         let partial_notice = output.summary.capped_scan_notice();
         let by_uri = diagnostics_by_uri(&root, &output);
         let Some((clear_uris, publish_batches)) = self
-            .install_refresh_result(
-                output,
-                by_uri,
-                document_versions,
-                unsaved_at_start,
-                generation,
-            )
+            .install_refresh_result(output, by_uri, document_versions, generation)
             .await
         else {
             self.client
@@ -255,26 +250,21 @@ impl Backend {
         output: AnalyzeOutput,
         mut by_uri: BTreeMap<Uri, Vec<Diagnostic>>,
         mut versions: BTreeMap<Uri, i32>,
-        unsaved_at_start: BTreeSet<Uri>,
         generation: u64,
     ) -> Option<(
         Vec<(Uri, Option<i32>)>,
         Vec<(Uri, Vec<Diagnostic>, Option<i32>)>,
     )> {
         let current_generation = self.refresh_generation.lock().await;
+        let mut documents = self.documents.lock().await;
+        let withheld = documents.finish_scan()?;
         if *current_generation != generation {
             return None;
         }
         // An unmodified document may have been closed during the scan; its
         // version no longer describes anything the client has open.
-        let documents = self.documents.lock().await;
         versions.retain(|uri, version| documents.version(uri) == Some(*version));
-        // Closing or saving a peer can refresh the workspace while another
-        // buffer still differs from the only source we analyzed on disk.
-        by_uri.retain(|uri, _| {
-            !unsaved_at_start.contains(uri)
-                && !documents.docs.get(uri).is_some_and(|doc| doc.unsaved)
-        });
+        by_uri.retain(|uri, _| !withheld.contains(uri));
         let current: BTreeSet<_> = by_uri.keys().cloned().collect();
         let clear_uris = {
             let mut previous = self.last_diagnostic_uris.lock().await;
@@ -328,6 +318,7 @@ impl Backend {
     /// UB-free, and it must never claim the (possibly absent) diagnostics are
     /// current.
     pub(super) async fn mark_diagnostics_failed(&self, context: &str) {
+        self.documents.lock().await.finish_scan();
         self.live_snapshot.lock().await.current = false;
         self.client
             .show_message(
@@ -350,21 +341,6 @@ impl Backend {
                 "unsafe-review diagnostics marked stale after document change",
             )
             .await;
-    }
-
-    // didSave clears the dirty flag without advancing the LSP version.
-    // Snapshot both values under the same lock before reading disk.
-    async fn document_snapshot(&self) -> (BTreeMap<Uri, i32>, BTreeSet<Uri>) {
-        let documents = self.documents.lock().await;
-        let mut versions = BTreeMap::new();
-        let mut unsaved = BTreeSet::new();
-        for (uri, document) in &documents.docs {
-            versions.insert(uri.clone(), document.version);
-            if document.unsaved {
-                unsaved.insert(uri.clone());
-            }
-        }
-        (versions, unsaved)
     }
 
     async fn document_version(&self, uri: &Uri) -> Option<i32> {

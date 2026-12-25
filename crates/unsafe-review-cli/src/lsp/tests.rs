@@ -1977,6 +1977,16 @@ fn editing_during_publication_cancels_the_remaining_diagnostic_batches()
 #[test]
 fn saving_during_a_refresh_cannot_publish_the_earlier_disk_snapshot() -> Result<(), Box<dyn Error>>
 {
+    check_overlapping_save(false)
+}
+
+#[test]
+fn opening_and_saving_a_restored_buffer_during_one_scan_withholds_its_results()
+-> Result<(), Box<dyn Error>> {
+    check_overlapping_save(true)
+}
+
+fn check_overlapping_save(restore_during_scan: bool) -> Result<(), Box<dyn Error>> {
     let (root, output) = fixture_output("mixed_source_roles")?;
     let lib = uri_from_path(root.join("src/lib.rs")).ok_or("library URI")?;
     let peer = uri_from_path(root.join("examples/demo.rs")).ok_or("peer URI")?;
@@ -1992,13 +2002,26 @@ fn saving_during_a_refresh_cannot_publish_the_earlier_disk_snapshot() -> Result<
             let mut socket = socket;
             let open_lib = saved_open(&lib, 1)?;
             let open_peer = saved_open(&peer, 1)?;
-            let messages = collect_messages_during(&mut socket, async {
-                backend.did_open(open_lib).await;
+            collect_messages_during(&mut socket, async {
                 backend.did_open(open_peer).await;
-                backend.did_change(change_params(&lib, 2)).await;
-                // The first future starts a disk scan with unsaved version 2.
-                // A save clears the dirty flag without incrementing that version.
-                join(refresh_now(backend), backend.did_save(save_params(&lib))).await;
+                if !restore_during_scan {
+                    backend.did_open(open_lib).await;
+                    backend.did_change(change_params(&lib, 2)).await;
+                }
+            })
+            .await?;
+            let mut refresh = std::pin::pin!(refresh_now(backend));
+            // Begin the scan, then stop polling it at the blocking disk read.
+            if let Either::Left(_) = select(refresh.as_mut(), std::future::ready(())).await {
+                return Err("expected the disk scan to suspend".into());
+            }
+            if restore_during_scan {
+                backend.did_open(open_params(&lib, 2)).await;
+            }
+            // Save clears the dirty flag without incrementing the version.
+            backend.did_save(save_params(&lib)).await;
+            let messages = collect_messages_during(&mut socket, async {
+                refresh.await;
             })
             .await?;
             let published = publications(&messages);

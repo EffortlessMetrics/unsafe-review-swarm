@@ -184,9 +184,9 @@ not substitute a repo scan.
   must not clear diagnostics or discard a refresh in flight. Closing a document
   with unsaved changes discards them, so the server refreshes from the saved
   files, regardless of `refreshOnSave`. A refresh must withhold diagnostics
-  for a document that had unsaved edits when the scan started or when it
-  finished. A save during a scan cannot make the earlier disk contents
-  current. With refresh on save disabled, a later refresh restores the result.
+  for a document that had unsaved edits at any point during the scan.
+  A buffer opened and saved entirely during a scan cannot make the earlier
+  disk contents current. With refresh on save disabled, a later refresh restores the result.
   An intervening edit invalidates any diagnostic batches the server has yet
   to queue from the superseded scan.
 - Client `file:` document URIs are canonicalized before they are matched, so
