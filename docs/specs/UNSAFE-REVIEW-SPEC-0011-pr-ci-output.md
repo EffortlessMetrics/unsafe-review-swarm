@@ -401,6 +401,11 @@ witness route summary
   when available; commandless routes stay explicit manual review routes
   grouped owner obligations share one human review entry in this summary.
   The standalone `witness-plan.md` still identifies every card.
+  The reviewer cockpit, individual rows and individual witness entries carry
+  the confirmation state from each card's `confirmation_cue`. A single
+  non-reproduction keeps its qualification. Older bundles without this field
+  omit these labels. Reject conflicting or duplicate rows, groups and routes
+  even with alternate table spacing or list markers. LF and CRLF are equivalent.
 receipt audit cue pointing to `receipt-audit.md`
   cue must say saved receipt metadata only and that no witness was run
 artifact links or paths

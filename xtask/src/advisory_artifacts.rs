@@ -57,6 +57,7 @@ struct CardProjection {
     discharge: Option<String>,
     reach: Option<String>,
     witness: Option<String>,
+    confirmation_label: Option<String>,
     required_safety_conditions: Vec<serde_json::Value>,
     obligation_evidence: Vec<serde_json::Value>,
     verify_commands: Vec<String>,
@@ -6037,6 +6038,10 @@ fn require_markdown_top_card_projection(
         )
     })?;
 
+    if path.ends_with("pr-summary.md") {
+        require_summary_confirmation(top_card_text, card, path, "reviewer cockpit")?;
+    }
+
     let Some(actual_class) = top_card_class else {
         return Err(format!(
             "{} must include a top ReviewCard class line",
@@ -8064,6 +8069,7 @@ fn advisory_card_projections(
             discharge,
             reach,
             witness,
+            confirmation_label: pr_confirmation_label(card)?,
             required_safety_conditions,
             obligation_evidence,
             verify_commands,
@@ -9814,7 +9820,7 @@ fn check_first_pr_markdown_card_identity(
     let card_projections = &summary.card_projections;
     let repair_queue_projections = &summary.repair_queue_projections;
     let pr_summary_path = dir.join("pr-summary.md");
-    let pr_summary = super::read_to_string(&pr_summary_path)?;
+    let pr_summary = super::read_to_string(&pr_summary_path)?.replace("\r\n", "\n");
     require_text_mentions_only_known_card_ids(&pr_summary, &pr_summary_path, card_ids)?;
     // The PR summary groups owner obligations. The standalone witness plan
     // below still has to name every individual card, including those owners.
@@ -9959,6 +9965,90 @@ fn pr_summary_sections<'a>(text: &'a str, path: &Path) -> Result<(&'a str, &'a s
     Ok((table.unwrap_or_default(), witness.unwrap_or_default()))
 }
 
+// Count every data row, including Markdown tables without an opening pipe.
+// Canonical rows still have to match the renderer verbatim.
+fn pr_table_rows(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|line| {
+        line.contains('|') && !line.starts_with("| ID |") && !line.starts_with("|---|")
+    })
+}
+
+fn owner_row(line: &str) -> bool {
+    line.strip_prefix('|')
+        .unwrap_or(line)
+        .trim_start()
+        .starts_with("(grouped)")
+}
+
+// An alternative Markdown list marker must not hide an extra projection.
+fn list_item(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let rest = line.strip_prefix(['-', '*', '+']).or_else(|| {
+        let after = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        (after.len() < line.len())
+            .then_some(after)?
+            .strip_prefix(['.', ')'])
+    })?;
+    rest.strip_prefix(char::is_whitespace).map(str::trim_start)
+}
+
+fn check_witness_entries(text: &str, path: &Path) -> Result<(), String> {
+    let mut inside_entry = false;
+    for line in text.lines() {
+        let Some(item) = list_item(line) else {
+            continue;
+        };
+        if line.starts_with("- ") && (item.starts_with("(grouped)") || item.starts_with('`')) {
+            inside_entry = true;
+        } else if !inside_entry
+            || item.starts_with("(grouped)")
+            || (item.starts_with('`') && item.contains("` hypothesis:"))
+        {
+            return Err(format!(
+                "{} has an unexpected PR witness entry: {line}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_summary_confirmation(
+    text: &str,
+    card: &CardProjection,
+    path: &Path,
+    section: &str,
+) -> Result<(), String> {
+    let states = text
+        .lines()
+        .filter_map(list_item)
+        .filter_map(|item| item.strip_prefix("Confirmation state:").map(str::trim));
+    if !states.eq(card.confirmation_label.as_deref()) {
+        return Err(format!(
+            "{} {section} for `{}` has a missing or conflicting confirmation state",
+            path.display(),
+            card.id
+        ));
+    }
+    Ok(())
+}
+
+fn pr_confirmation_label(card: &serde_json::Value) -> Result<Option<String>, String> {
+    // Legacy packets have neither the canonical field nor the Markdown column.
+    let Some(value) = card.pointer("/confirmation_cue/confirmation_state") else {
+        return Ok(None);
+    };
+    let state = value
+        .as_str()
+        .ok_or("cards.json confirmation_state must be a string")?;
+    require_allowed_value(state, CONFIRMATION_STATES, "cards.json confirmation_state")?;
+    Ok(Some(if state == "not_reproduced" {
+        format!("`{state}` (single run; not a safety claim)")
+    } else {
+        format!("`{state}`")
+    }))
+}
+
 fn require_pr_summary_owner_group(
     table: &str,
     witness: &str,
@@ -9966,10 +10056,8 @@ fn require_pr_summary_owner_group(
     owners: &[&CardProjection],
 ) -> Result<(), String> {
     let count = owners.len();
-    let rows = table
-        .lines()
-        .map(str::trim)
-        .filter(|row| row.starts_with("| (grouped)"));
+    check_witness_entries(witness, path)?;
+    let rows = pr_table_rows(table).filter(|row| owner_row(row));
     let entries = witness
         .split("\n- ")
         .filter(|entry| entry.starts_with("(grouped)"))
@@ -10024,14 +10112,15 @@ fn require_pr_summary_card_table_projection(
     path: &Path,
     card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    let rows = text
-        .lines()
-        .map(str::trim)
-        .filter(|row| row.starts_with("| `"))
+    let rows = pr_table_rows(text)
+        .filter(|row| !owner_row(row))
         .collect::<Vec<_>>();
+    let has_state_column = text.lines().any(|line| {
+        line.trim().starts_with("| ID |") && line.trim().ends_with("| Confirmation state |")
+    });
     for card in card_projections {
         let card_id = &card.id;
-        let expected = format!(
+        let mut expected = format!(
             "| `{}` | `{}` | `{}` | {} | `{}` | `{}` | {} | `{}` | {} |",
             markdown_table_cell(card_id),
             card.class_name,
@@ -10045,7 +10134,12 @@ fn require_pr_summary_card_table_projection(
                 .map_or("human", |route| route.kind.as_str()),
             markdown_table_cell(&card.next_action)
         );
-        if !rows.iter().any(|row| row.starts_with(&expected)) {
+        if let Some(label) = &card.confirmation_label {
+            expected.push_str(&format!(" {label} |"));
+        }
+        if card.confirmation_label.is_some() != has_state_column
+            || !rows.contains(&expected.as_str())
+        {
             return Err(format!(
                 "{} card table row for `{card_id}` must include `{expected}`",
                 path.display()
@@ -10087,6 +10181,7 @@ fn require_pr_summary_witness_plan_projection(
                 "{} pr-summary witness plan for `{card_id}` hypothesis must include `{expected}`",
                 path.display()
             ))?;
+        require_summary_confirmation(section, card, path, "pr-summary witness plan")?;
         require_pr_summary_witness_line(
             section,
             path,
@@ -10112,13 +10207,8 @@ fn require_pr_summary_witness_plan_projection(
         );
         if !section
             .lines()
-            .filter_map(|line| {
-                let item = line.trim().strip_prefix(['-', '*', '+'])?;
-                item.strip_prefix(char::is_whitespace)?
-                    .trim_start()
-                    .strip_prefix("Route:")
-                    .map(str::trim)
-            })
+            .filter_map(list_item)
+            .filter_map(|item| item.strip_prefix("Route:").map(str::trim))
             .eq([expected_route.trim()])
         {
             return Err(format!(
@@ -12016,6 +12106,108 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
         unsafe_review_cli::run(args).map_err(|err| err.to_string())
     }
 
+    fn verify_generated_summary_variants(bundle: &Path, summary: &str) -> Result<(), String> {
+        let summary_path = bundle.join("pr-summary.md");
+        let mut misses = Vec::new();
+        for (name, before, after, expected) in [
+            (
+                "tight owner",
+                "| (grouped)",
+                "|(grouped) | extra |\n| (grouped)",
+                "owner-contract group",
+            ),
+            (
+                "spaced owner",
+                "| (grouped)",
+                "|  (grouped) | extra |\n| (grouped)",
+                "owner-contract group",
+            ),
+            (
+                "no leading pipe",
+                "| (grouped)",
+                "(grouped) | extra |\n| (grouped)",
+                "owner-contract group",
+            ),
+            (
+                "tight individual",
+                "| `",
+                "|`extra` | extra |\n| `",
+                "extra card table rows",
+            ),
+            (
+                "forged verdict",
+                "| `pending` |",
+                "| `confirmed` |",
+                "card table row",
+            ),
+            ("dropped verdict", "| `pending` |", "|", "card table row"),
+            (
+                "forged top verdict",
+                "\n- Confirmation state: `pending`",
+                "\n- Confirmation state: `confirmed`",
+                "confirmation state",
+            ),
+            (
+                "forged witness verdict",
+                "  - Confirmation state: `pending`",
+                "  - Confirmation state: `confirmed`",
+                "confirmation state",
+            ),
+            (
+                "stray route",
+                "## Witness plan\n",
+                "## Witness plan\n  - Route: unrelated\n",
+                "unexpected PR witness",
+            ),
+            (
+                "star group",
+                "## Witness plan\n",
+                "## Witness plan\n* (grouped) contradictory\n",
+                "unexpected PR witness",
+            ),
+            (
+                "plus group",
+                "## Witness plan\n",
+                "## Witness plan\n+ (grouped) contradictory\n",
+                "unexpected PR witness",
+            ),
+            (
+                "indented group",
+                "## Witness plan\n",
+                "## Witness plan\n - (grouped) contradictory\n",
+                "unexpected PR witness",
+            ),
+            (
+                "ordered route",
+                "  - Route: ",
+                "  1. Route: another\n  - Route: ",
+                "exactly one matching route",
+            ),
+        ] {
+            let changed = summary.replacen(before, after, 1);
+            if changed == summary {
+                return Err(format!("mutation {name} had no target"));
+            }
+            write_file(&summary_path, &changed)?;
+            match check_first_pr_artifacts(bundle) {
+                Ok(()) => misses.push(format!("{name} accepted")),
+                Err(err) if !err.contains(expected) => {
+                    misses.push(format!("{name} failed for an unrelated reason: {err}"))
+                }
+                Err(_) => {}
+            }
+        }
+        write_file(&summary_path, &summary.replace('\n', "\r\n"))?;
+        if let Err(err) = check_first_pr_artifacts(bundle) {
+            misses.push(format!("valid CRLF report rejected: {err}"));
+        }
+        write_file(&summary_path, summary)?;
+        if !misses.is_empty() {
+            return Err(misses.join("\n"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn verifier_accepts_real_bundles_with_context_and_owner_cards() -> Result<(), String> {
         const OPERATION: &str = "pub fn read(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n";
@@ -12092,6 +12284,9 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
 
                 check_first_pr_artifacts(&bundle).map_err(|err| format!("{name}: {err}"))?;
 
+                if name == "mixed" {
+                    verify_generated_summary_variants(&bundle, &summary)?;
+                }
                 // Grouping must not hide owner cards the summary fails to account for.
                 if owners > 0 {
                     let wrong = format!("- (grouped) {} owner-contract obligation", owners + 1);
@@ -12164,6 +12359,7 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             discharge: None,
             reach: None,
             witness: None,
+            confirmation_label: None,
             required_safety_conditions: Vec::new(),
             obligation_evidence: Vec::new(),
             verify_commands: Vec::new(),
