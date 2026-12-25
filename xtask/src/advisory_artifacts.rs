@@ -10058,7 +10058,7 @@ fn require_pr_summary_owner_group(
     let count = owners.len();
     check_witness_entries(witness, path)?;
     let rows = pr_table_rows(table).filter(|row| owner_row(row));
-    let entries = witness
+    let mut entries = witness
         .split("\n- ")
         .filter(|entry| entry.starts_with("(grouped)"))
         .map(str::trim_end);
@@ -10098,7 +10098,13 @@ fn require_pr_summary_owner_group(
     let entry = format!(
         "(grouped) {description}\n  - Route: `human-deep-review` — add a `# Safety` section naming caller obligations for each site."
     );
-    if !rows.eq([row.as_str()]) || !entries.eq([entry.as_str()]) {
+    // Whitespace on the heading line must not change the group. Compare
+    // each line separately and still require a single complete entry.
+    let matching_entry = entries
+        .next()
+        .is_some_and(|actual| actual.lines().map(str::trim_end).eq(entry.lines()))
+        && entries.next().is_none();
+    if !rows.eq([row.as_str()]) || !matching_entry {
         return Err(format!(
             "{} must have one matching owner-contract group in both the card table and witness plan for {count} obligations",
             path.display()
@@ -12048,6 +12054,8 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             require_pr_summary_owner_group(table, witness, path, &owners)
         };
         check(sample)?;
+        check(&sample.replace("full list\n", "full list  \n"))?;
+        check(&sample.replace("site.\n", "site. \t\n"))?;
         for cue in [
             "src/lib.rs:2",
             "and 1 more",
