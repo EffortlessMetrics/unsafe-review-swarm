@@ -16,9 +16,25 @@ pub(super) fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     uri.to_file_path().map(|path| path.to_path_buf())
 }
 
+/// Rewrites a client's `file:` URI to the spelling `uri_from_path` produces.
+///
+/// `Uri` equality is textual, but clients spell the same file differently
+/// (`c%3A`, `C:`, unescaped punctuation). Every client document URI must pass
+/// through here before it is used as a map key. URIs that do not name an
+/// absolute local path are returned unchanged.
+pub(super) fn canonical_document_uri(uri: Uri) -> Uri {
+    if !uri.scheme().as_str().eq_ignore_ascii_case("file") {
+        return uri;
+    }
+    uri_to_path(&uri)
+        .filter(|path| path.is_absolute())
+        .and_then(uri_from_path)
+        .unwrap_or(uri)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{uri_from_path, uri_to_path};
+    use super::{canonical_document_uri, uri_from_path, uri_to_path};
     use std::path::Path;
 
     #[test]
@@ -58,6 +74,27 @@ mod tests {
             Some("path with spaces.rs")
         );
         assert!(!path.to_string_lossy().contains("%20"));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_document_uri_converges_file_spellings_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::current_dir()?.join("a@b +c.rs");
+        let canonical = uri_from_path(&path).ok_or("path should serialize to uri")?;
+        assert_eq!(canonical_document_uri(canonical.clone()), canonical);
+        let unescaped = canonical.as_str().replace("%40", "@").replace("%2B", "+");
+        assert_ne!(unescaped, canonical.as_str());
+        assert_eq!(canonical_document_uri(unescaped.parse()?), canonical);
+
+        // A different file, another scheme, and a URI with no absolute local
+        // path must not be folded into this file's key.
+        let sibling = canonical.as_str().replace("%2Bc", "%2Bd").parse()?;
+        assert_ne!(canonical_document_uri(sibling), canonical);
+        for other in ["untitled:Untitled-1", "git:/repo/src/lib.rs", "file:"] {
+            let other: tower_lsp_server::ls_types::Uri = other.parse()?;
+            assert_eq!(canonical_document_uri(other.clone()), other);
+        }
         Ok(())
     }
 }

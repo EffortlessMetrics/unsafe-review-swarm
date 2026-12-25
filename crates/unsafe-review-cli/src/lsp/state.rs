@@ -11,11 +11,20 @@ pub(super) struct DocumentStore {
 pub(super) struct DocumentState {
     pub(super) text: String,
     pub(super) version: i32,
+    /// Whether the client changed the document since it was opened or saved.
+    pub(super) unsaved: bool,
 }
 
 impl DocumentStore {
     pub(super) fn upsert(&mut self, uri: Uri, text: String, version: i32) {
-        self.docs.insert(uri, DocumentState { text, version });
+        self.docs.insert(
+            uri,
+            DocumentState {
+                text,
+                version,
+                unsaved: false,
+            },
+        );
     }
 
     pub(super) fn update_version(&mut self, uri: &Uri, version: i32) {
@@ -24,8 +33,14 @@ impl DocumentStore {
         }
     }
 
-    pub(super) fn remove(&mut self, uri: &Uri) {
-        self.docs.remove(uri);
+    pub(super) fn set_unsaved(&mut self, uri: &Uri, unsaved: bool) {
+        if let Some(document) = self.docs.get_mut(uri) {
+            document.unsaved = unsaved;
+        }
+    }
+
+    pub(super) fn remove(&mut self, uri: &Uri) -> Option<DocumentState> {
+        self.docs.remove(uri)
     }
 
     pub(super) fn version(&self, uri: &Uri) -> Option<i32> {

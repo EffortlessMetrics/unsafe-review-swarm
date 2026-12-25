@@ -3,16 +3,21 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use futures::{StreamExt, future::join3};
+use futures::{
+    StreamExt,
+    future::{Either, join, join3, select},
+};
 use serde_json::{Value, json};
 use tower::Service as _;
 use tower_lsp_server::jsonrpc::Request;
 use tower_lsp_server::ls_types::{
-    CodeActionOrCommand, CodeActionProviderCapability, DiagnosticSeverity,
-    DidChangeTextDocumentParams, ExecuteCommandOptions, ExecuteCommandParams, HoverContents,
-    HoverParams, HoverProviderCapability, InitializeParams, MessageType, Position,
-    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentPositionParams,
-    VersionedTextDocumentIdentifier, WorkspaceFolder,
+    CodeActionContext, CodeActionOrCommand, CodeActionParams, CodeActionProviderCapability,
+    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, ExecuteCommandOptions,
+    ExecuteCommandParams, HoverContents, HoverParams, HoverProviderCapability, InitializeParams,
+    MessageType, Position, Range, TextDocumentContentChangeEvent, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentPositionParams, Uri, VersionedTextDocumentIdentifier,
+    WorkspaceFolder,
 };
 use tower_lsp_server::{ClientSocket, LanguageServer, LspService};
 use unsafe_review_core::{
@@ -1486,4 +1491,357 @@ fn actionable_cards_produce_lsp_diagnostic() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Runs one async LSP scenario over a server initialized at `root`.
+macro_rules! lsp_scenario {
+    ($root:expr, $options:expr, |$backend:ident, $socket:ident| $body:block) => {{
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let (mut service, $socket) = LspService::new(Backend::new);
+            initialize_over_the_wire(
+                &mut service,
+                &InitializeParams {
+                    workspace_folders: Some(vec![WorkspaceFolder {
+                        uri: uri_from_path($root).ok_or("expected root uri")?,
+                        name: "fixture".to_string(),
+                    }]),
+                    initialization_options: $options,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let $backend = service.inner();
+            $body
+        })
+    }};
+}
+
+/// Awaits `action` while draining `socket`, then keeps draining until the
+/// server has been quiet briefly, so both missing and extra messages show up.
+async fn collect_messages_during(
+    socket: &mut ClientSocket,
+    action: impl Future<Output = ()>,
+) -> Result<Vec<Request>, Box<dyn Error>> {
+    let mut messages = Vec::new();
+    let mut action = std::pin::pin!(action);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            match select(action.as_mut(), socket.next()).await {
+                Either::Left(_) | Either::Right((None, _)) => break,
+                Either::Right((Some(message), _)) => messages.push(message),
+            }
+        }
+    })
+    .await
+    .map_err(|_elapsed| "the LSP action timed out")?;
+    while let Ok(Some(message)) =
+        tokio::time::timeout(std::time::Duration::from_millis(100), socket.next()).await
+    {
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+async fn refresh_now(backend: &Backend) {
+    let _ = backend
+        .execute_command(ExecuteCommandParams {
+            command: CMD_REFRESH.to_string(),
+            arguments: Vec::new(),
+            work_done_progress_params: Default::default(),
+        })
+        .await;
+}
+
+fn open_params(uri: &Uri, version: i32) -> DidOpenTextDocumentParams {
+    DidOpenTextDocumentParams {
+        text_document: TextDocumentItem {
+            uri: uri.clone(),
+            language_id: "rust".to_string(),
+            version,
+            text: String::new(),
+        },
+    }
+}
+
+fn change_params(uri: &Uri, version: i32) -> DidChangeTextDocumentParams {
+    DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier {
+            uri: uri.clone(),
+            version,
+        },
+        content_changes: vec![TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: "edited".to_string(),
+        }],
+    }
+}
+
+fn close_params(uri: &Uri) -> DidCloseTextDocumentParams {
+    DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+    }
+}
+
+fn save_params(uri: &Uri) -> DidSaveTextDocumentParams {
+    DidSaveTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        text: None,
+    }
+}
+
+/// `(uri, version, diagnostic count)` for every publication in `messages`.
+fn publications(messages: &[Request]) -> Vec<(String, Option<i64>, usize)> {
+    messages
+        .iter()
+        .filter(|message| message.method() == "textDocument/publishDiagnostics")
+        .filter_map(Request::params)
+        .map(|params| {
+            (
+                params["uri"].as_str().unwrap_or_default().to_string(),
+                params["version"].as_i64(),
+                params["diagnostics"].as_array().map_or(0, Vec::len),
+            )
+        })
+        .collect()
+}
+
+fn message_text(messages: &[Request], method: &str) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| message.method() == method)
+        .filter_map(Request::params)
+        .map(|params| params["message"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Each spelling must reach the same published snapshot as the server's own.
+fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Error>> {
+    let (root, output) = fixture_output("raw_pointer_alignment")?;
+    let server_uri = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    let position = diagnostics_by_uri(&root, &output)
+        .get(&server_uri)
+        .and_then(|diagnostics| diagnostics.first())
+        .ok_or("fixture should have a diagnostic")?
+        .range
+        .start;
+    let uri: Uri = client_uri.parse()?;
+    assert_ne!(uri, server_uri, "the spelling under test must differ");
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_open(open_params(&uri, 3)).await;
+            refresh_now(backend).await;
+        })
+        .await?;
+        let published = publications(&messages);
+        assert_eq!(published.len(), 1, "{client_uri}: {published:?}");
+        assert_eq!(
+            published[0].1,
+            Some(3),
+            "{client_uri}: the open document version must be matched"
+        );
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position,
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await?;
+        assert!(hover.is_some(), "{client_uri}: hover must find the card");
+        let actions = backend
+            .code_action(CodeActionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                range: Range::new(position, position),
+                context: CodeActionContext::default(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            })
+            .await?
+            .unwrap_or_default();
+        assert!(
+            actions.len() > 1,
+            "{client_uri}: card actions must be offered, got {actions:?}"
+        );
+        // Change and close must address the document that did_open stored.
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_change(change_params(&uri, 4)).await;
+        })
+        .await?;
+        assert_eq!(publications(&messages)[0].1, Some(4), "{client_uri}");
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_close(close_params(&uri)).await;
+        })
+        .await?;
+        assert_eq!(
+            publications(&messages).first().map(|entry| entry.1),
+            Some(None),
+            "{client_uri}: a closed document has no version"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn differently_percent_encoded_client_uri_reaches_cards() -> Result<(), Box<dyn Error>> {
+    let uri = uri_from_path(fixture_root()?.join("src/lib.rs")).ok_or("expected file uri")?;
+    assert_uri_spelling_reaches_cards(&uri.as_str().replace("lib.rs", "lib%2Ers"))
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_drive_spellings_reach_cards() -> Result<(), Box<dyn Error>> {
+    let uri = uri_from_path(fixture_root()?.join("src/lib.rs")).ok_or("expected file uri")?;
+    let rest = uri
+        .as_str()
+        .strip_prefix("file:///")
+        .ok_or("expected a file uri")?;
+    let (drive, rest) = rest.split_once("%3A").ok_or("expected an encoded colon")?;
+    let lower = drive.to_ascii_lowercase();
+    for client_uri in [
+        format!("file:///{lower}%3A{rest}"),
+        format!("file:///{lower}%3a{rest}"),
+        format!("file:///{lower}:{rest}"),
+        format!("file:///{drive}:{rest}"),
+    ] {
+        assert_uri_spelling_reaches_cards(&client_uri)?;
+    }
+    Ok(())
+}
+
+/// Negative control: another scheme with the same path is not the saved file.
+#[test]
+fn non_file_uri_does_not_reach_file_cards() -> Result<(), Box<dyn Error>> {
+    let (root, output) = fixture_output("raw_pointer_alignment")?;
+    let file_uri = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    let position = diagnostics_by_uri(&root, &output)
+        .get(&file_uri)
+        .and_then(|diagnostics| diagnostics.first())
+        .ok_or("fixture should have a diagnostic")?
+        .range
+        .start;
+    let git_uri: Uri = file_uri.as_str().replacen("file:", "git:", 1).parse()?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        collect_messages_during(&mut socket, refresh_now(backend)).await?;
+        let hover = backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: git_uri },
+                    position,
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await?;
+        assert!(hover.is_none());
+        Ok(())
+    })
+}
+
+/// The server reviews saved files, so closing an unmodified document changes
+/// no analyzed input and must not make other files look clean.
+#[test]
+fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    let other = uri_from_path(root.join("Cargo.toml")).ok_or("expected file uri")?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
+        assert_eq!(publications(&messages).len(), 1);
+
+        for uri in [&other, &lib] {
+            let messages = collect_messages_during(&mut socket, async {
+                backend.did_open(open_params(uri, 1)).await;
+                backend.did_close(close_params(uri)).await;
+            })
+            .await?;
+            assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+        }
+
+        // An edit that was saved leaves nothing unsaved to discard either.
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_open(open_params(&other, 1)).await;
+            backend.did_change(change_params(&other, 2)).await;
+            backend.did_save(save_params(&other)).await;
+        })
+        .await?;
+        assert!(
+            publications(&messages)
+                .last()
+                .is_some_and(|entry| entry.2 > 0),
+            "save should republish: {messages:?}"
+        );
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_close(close_params(&other)).await;
+        })
+        .await?;
+        assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn closing_an_unmodified_document_keeps_the_in_flight_refresh() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_open(open_params(&lib, 5)).await;
+            // The refresh is polled first and suspends in its blocking scan
+            // before the close is handled.
+            join(refresh_now(backend), backend.did_close(close_params(&lib))).await;
+        })
+        .await?;
+        assert!(
+            message_text(&messages, "window/logMessage").is_empty(),
+            "the refresh must not be discarded: {messages:?}"
+        );
+        let published = publications(&messages);
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert!(published[0].2 > 0);
+        assert_eq!(
+            published[0].1, None,
+            "a document closed during the scan has no version to report"
+        );
+        Ok(())
+    })
+}
+
+/// Discarding unsaved edits makes the saved file authoritative again, so the
+/// diagnostics that didChange cleared must be rebuilt.
+#[test]
+fn closing_a_modified_document_reviews_saved_files_again() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        let messages = collect_messages_during(&mut socket, async {
+            refresh_now(backend).await;
+            backend.did_open(open_params(&lib, 1)).await;
+            backend.did_change(change_params(&lib, 2)).await;
+        })
+        .await?;
+        let published = publications(&messages);
+        assert_eq!(published.len(), 2, "{published:?}");
+        assert_eq!(
+            published[1].2, 0,
+            "didChange must still clear: {published:?}"
+        );
+
+        let messages = collect_messages_during(&mut socket, async {
+            backend.did_close(close_params(&lib)).await;
+        })
+        .await?;
+        let published_again = publications(&messages);
+        assert_eq!(published_again.len(), 1, "{messages:?}");
+        assert_eq!(published_again[0].2, published[0].2);
+        Ok(())
+    })
 }

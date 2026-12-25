@@ -22,6 +22,7 @@ use super::config::{LspConfig, parse_config, should_refresh_on_change};
 use super::diagnostics::canonical_request_diagnostics;
 use super::hover::hover_for;
 use super::state::DocumentStore;
+use super::uri::canonical_document_uri;
 use super::{CMD_OPEN_TEST, CMD_PACKET, CMD_REFRESH, CMD_WITNESS_COMMAND, CMD_WITNESS_ROUTE};
 
 mod refresh;
@@ -109,7 +110,7 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         self.documents.lock().await.upsert(
-            params.text_document.uri,
+            canonical_document_uri(params.text_document.uri),
             params.text_document.text,
             params.text_document.version,
         );
@@ -119,7 +120,7 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        let uri = params.text_document.uri;
+        let uri = canonical_document_uri(params.text_document.uri);
         let version = params.text_document.version;
         if let Some(TextDocumentContentChangeEvent { text, .. }) =
             params.content_changes.into_iter().next()
@@ -134,6 +135,7 @@ impl LanguageServer for Backend {
         } else {
             self.documents.lock().await.update_version(&uri, version);
         }
+        self.documents.lock().await.set_unsaved(&uri, true);
         self.mark_diagnostics_stale().await;
         let refresh_on_change = {
             let config = self.config.lock().await;
@@ -145,21 +147,27 @@ impl LanguageServer for Backend {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents
-            .lock()
-            .await
-            .remove(&params.text_document.uri);
-        self.mark_diagnostics_stale().await;
+        let uri = canonical_document_uri(params.text_document.uri);
+        let closed = self.documents.lock().await.remove(&uri);
+        // Only saved files are analyzed, so closing an unmodified document
+        // leaves the current result, and any scan in flight, valid. Discarding
+        // unsaved edits makes the saved file authoritative again, after
+        // didChange already cleared the diagnostics.
+        if closed.is_some_and(|document| document.unsaved) {
+            self.refresh().await;
+        }
     }
 
-    async fn did_save(&self, _params: DidSaveTextDocumentParams) {
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let uri = canonical_document_uri(params.text_document.uri);
+        self.documents.lock().await.set_unsaved(&uri, false);
         if self.config.lock().await.refresh_on_save {
             self.refresh().await;
         }
     }
 
     async fn hover(&self, params: HoverParams) -> LspResult<Option<Hover>> {
-        let uri = params.text_document_position_params.text_document.uri;
+        let uri = canonical_document_uri(params.text_document_position_params.text_document.uri);
         let position = params.text_document_position_params.position;
         let snapshot = self.live_snapshot.lock().await;
         let output = snapshot.analysis.clone();
@@ -171,16 +179,13 @@ impl LanguageServer for Backend {
         &self,
         params: CodeActionParams,
     ) -> LspResult<Option<Vec<CodeActionOrCommand>>> {
+        let uri = canonical_document_uri(params.text_document.uri);
         let snapshot = self.live_snapshot.lock().await;
         let output = snapshot
             .current
             .then(|| snapshot.analysis.clone())
             .flatten();
-        let cached_diagnostics = snapshot
-            .diagnostics
-            .get(&params.text_document.uri)
-            .cloned()
-            .unwrap_or_default();
+        let cached_diagnostics = snapshot.diagnostics.get(&uri).cloned().unwrap_or_default();
         let diagnostics =
             canonical_request_diagnostics(cached_diagnostics, &params.context.diagnostics);
         Ok(Some(code_actions_for(

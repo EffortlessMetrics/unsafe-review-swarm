@@ -165,6 +165,13 @@ Invalid configuration must log warning, fall back to defaults, and must not enab
 
 - Saved-files server only in v1.
 - `didChange` must not analyze unsaved buffer content by default.
+- `didClose` of a document with no unsaved changes changes no analyzed input. It
+  must not clear diagnostics or discard a refresh in flight. Closing a document
+  with unsaved changes discards them, so the server refreshes from the saved
+  files, regardless of `refreshOnSave`.
+- Client `file:` document URIs are canonicalized before they are matched, so
+  differences in drive-letter case or percent-encoding do not hide versions,
+  hovers, or card actions. Path case is otherwise compared exactly.
 - Single in-flight refresh guard.
 - `git diff` failures must be logged and must not silently become a clean repo scan.
 - Analysis and `spawn_blocking` failures must be logged.
