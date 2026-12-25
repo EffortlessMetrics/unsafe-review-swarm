@@ -15,5 +15,9 @@ serde_json = "1"
 sha2 = "0.11"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
+[dev-dependencies]
+# Renders real first-pr bundles, so the verifier is tested against its producer.
+unsafe-review-cli = { path = "../crates/unsafe-review-cli" }
+
 [lints]
 workspace = true

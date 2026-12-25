@@ -1,0 +1,41 @@
+# Release 0.6 reliability work under #2399. Swarm basis e025a983f2ca3b8c2de30fa0f2f4405c84617464.
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2399"
+kind = "correctness"
+objective = "Keep the first-PR artifact verifier in agreement with the existing producer for owner groups, context and witness mismatch."
+user_outcome = "A real first-PR bundle verifies successfully and a malformed group or conflicting route fails."
+claim_boundary = "Artifact integrity and consistency only. The analyzer and default policy remain unchanged."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0011", "UNSAFE-REVIEW-SPEC-0024"]
+affected_files = ["xtask/src/advisory_artifacts.rs", "xtask/src/main.rs", "xtask/Cargo.toml", "Cargo.lock"]
+
+[scope]
+included = [
+    "Check section boundaries, route uniqueness, movement projections and owner groups against the current renderer.",
+    "Use the local CLI as a test-only producer of real packets.",
+]
+excluded = ["New blocking defaults, automatic comments, witness execution by default and public release operations"]
+
+[[invariant]]
+id = "INV-VERIFIER-1"
+text = "A grouped summary must still account for the individual canonical cards in the standalone plan."
+
+[[acceptance]]
+id = "AC-VERIFIER-1"
+text = "Verifier accepts context, owner, mixed and witness-mismatch bundles."
+proof = ["cargo test --locked -p xtask verifier_accepts_real"]
+
+[[acceptance]]
+id = "AC-VERIFIER-2"
+text = "Missing or duplicated rows, conflicting routes and incorrect counts fail the relevant checks."
+proof = ["cargo test --locked -p xtask -- first_pr advisory_artifacts", "cargo run --locked -p xtask -- check-pr"]
+
+[[integration]]
+surface = "ReviewCard"
+expected = "A real first-PR bundle verifies successfully and a malformed group or conflicting route fails."
+
+[[risk]]
+id = "RISK-VERIFIER-1"
+mitigation = "Verify the scenario in cards.json before testing the projection. Mutate a generated group and check the exact rejection."
+
+[rollback]
+strategy = "Revert the verifier change with its tests and any associated projections. Requalify affected release inputs before publication."
