@@ -1130,6 +1130,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "unsafe-review-cli",
  "unsafe-review-core",
 ]
 
