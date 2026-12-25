@@ -294,7 +294,7 @@ test("parseBundle preserves the committed canonical saved diagnostic fields", as
   assert.equal(diagnostic.coverage?.contractCoverage, "present");
   assert.equal(diagnostic.coverage?.guardCoverage, "missing");
   assert.equal(diagnostic.coverage?.manualContext, "absent");
-  assert.equal(diagnostic.coverage?.testReachCoverage, "missing");
+  assert.equal(diagnostic.coverage?.testReachCoverage, "present");
   assert.equal(diagnostic.coverage?.witnessReceiptCoverage, "missing");
   assert.equal(diagnostic.missingEvidence?.length, 2);
   assert.equal(diagnostic.hazards?.length, 4);

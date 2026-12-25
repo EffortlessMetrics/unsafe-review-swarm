@@ -427,6 +427,7 @@ material as diagnostic evidence.
 | Issue-linked packet | SPEC-0044, its schema, and checked examples |
 | Deterministic core gate | `cargo run --locked -p xtask -- check-pr` |
 | Source/swarm posture | `cargo run --locked -p xtask -- source-divergence` |
+| Release-claim consistency | `cargo run --locked -p xtask -- check-release-truth` (standalone, offline) |
 | Worktree isolation | One verified branch/worktree per active mutation lane |
 | Product truth | `ReviewCard` and its governed projections |
 

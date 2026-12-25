@@ -69,6 +69,7 @@ mod tests {
         ContractEvidence {
             present,
             summary: "contract".to_string(),
+            documentation: false,
         }
     }
 

@@ -22,8 +22,7 @@ pub(super) fn is_documented_private_unsafe_contract_obligation(
 ) -> bool {
     key == "caller-contract"
         && !site.site.public_api_surface
-        && contract.present
-        && contract.summary.contains("documentation")
+        && contract.is_documentation()
         && site.operation.family == OperationFamily::UnsafeDeclaration
         && matches!(
             site.site.kind,

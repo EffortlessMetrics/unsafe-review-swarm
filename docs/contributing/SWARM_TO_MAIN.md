@@ -72,6 +72,8 @@ The report fetches `EffortlessMetrics/unsafe-review` `main` and
 - swarm-only workbench commits not yet promoted to source,
 - a short next-action status.
 
+The commit lists are capped at 10 entries each; the divergence counts are not capped.
+
 This command is advisory in its first version. It does not fail solely because
 the repos diverge. If `new_source_commits` is nonzero, open a swarm sync PR
 before routine implementation work unless the source-only commits are already
@@ -180,11 +182,14 @@ A swarm slice is eligible for source promotion only after it has:
   claim,
 - no witness execution by default,
 - no automatic comments,
-- no blocking policy by default.
+- no blocking policy by default,
+- `cargo run --locked -p xtask -- check-release-truth` passing when release
+  claims change (standalone and offline; it verifies checked-in text only).
 
 Normal promotion should recreate or cherry-pick the exact behavior onto current
 source `main`. Do not merge a stale swarm branch directly into source for
-routine promotion.
+routine promotion. These promotion steps are manual Git and GitHub operations;
+no `xtask` command executes or enforces them.
 
 Exceptional source-history repair is different. If source is structurally behind
 swarm and missing source-relevant reviewed history or tree state, use

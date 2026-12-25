@@ -181,9 +181,10 @@ impl CoverageBlock {
     /// `card.discharge.present` but some obligations lack guard evidence (reflected by the
     /// card class being `guard_missing`); `missing` when `card.discharge.present` is false.
     ///
-    /// **test_reach_coverage**: `present` when `card.reach.state == "present"`; `weak` when
-    /// the state string indicates partial reach (not produced by the current analyzer but
-    /// reserved for future use); `missing` otherwise.
+    /// **test_reach_coverage**: `present` when `card.reach.state` is `"present"`,
+    /// `"owner_reached"` or `"external_reached"`; `weak` when the state string indicates
+    /// partial reach (not produced by the current analyzer but reserved for future use);
+    /// `missing` otherwise.
     ///
     /// **witness_receipt_coverage**: `present` when `card.witness.present`; `missing` otherwise.
     ///
@@ -240,10 +241,10 @@ impl CoverageBlock {
     /// `contract`, `guard`, `test_reach`, `witness_receipt` — each `"present"`, `"weak"`, or
     /// `"missing"`.
     ///
-    /// This function replicates the slot-ordinal comparison from
-    /// `SnapshotCoverage::is_worsened_by` / `is_improved_by` (`policy/mod.rs`) using the
-    /// same ordinal: `present=2 > weak=1 > missing=0`.  Keeping the logic inline avoids a
-    /// `domain → policy` circular dependency while guaranteeing a single derivation rule.
+    /// This function mirrors the slot comparison in
+    /// `SnapshotCoverage::is_worsened_by` / `is_improved_by` (`policy/mod.rs`), but both
+    /// use the single [`coverage_slot_ordinal`] rule, so the derivation cannot drift.
+    /// Keeping the comparison here avoids a `domain → policy` circular dependency.
     ///
     /// Precedence: worsened > improved (mirrors `summarize` in `pipeline/summary.rs`).
     ///
@@ -259,13 +260,7 @@ impl CoverageBlock {
         if self.baseline_state != BaselineState::Inherited {
             return;
         }
-        let ordinal = |s: &str| -> u8 {
-            match s {
-                "present" => 2,
-                "weak" => 1,
-                _ => 0,
-            }
-        };
+        let ordinal = coverage_slot_ordinal;
         let cur_contract = ordinal(self.contract_coverage.as_str());
         let cur_guard = ordinal(self.guard_coverage.as_str());
         let cur_test_reach = ordinal(self.test_reach_coverage.as_str());
@@ -325,13 +320,23 @@ fn derive_guard_coverage(card: &ReviewCard) -> Coverage {
     }
 }
 
+/// Coverage level ordinal shared by every snapshot comparison:
+/// `present=2 > weak=1 > missing=0`.
+pub(crate) fn coverage_slot_ordinal(slot: &str) -> u8 {
+    match slot {
+        "present" => 2,
+        "weak" => 1,
+        _ => 0,
+    }
+}
+
 fn derive_test_reach_coverage(card: &ReviewCard) -> Coverage {
-    // The analyzer sets `reach.state` to "present" when at least one related test
-    // mentioning the owning function was found, and "missing" otherwise.  A "weak"
-    // state is reserved for future partial-reach signals (e.g., reach via a helper
-    // but not the exact function); currently the analyzer does not emit it.
+    // The analyzer sets `reach.state` to "owner_reached" when a related test
+    // mentioning the owning function was found, and to "external_reached" for an
+    // imported reach receipt. A "weak" state is reserved for future partial-reach
+    // signals (e.g., reach via a helper but not the exact function).
     match card.reach.state.as_str() {
-        "present" => Coverage::Present,
+        "present" | "owner_reached" | "external_reached" => Coverage::Present,
         "weak" => Coverage::Weak,
         _ => Coverage::Missing,
     }
@@ -744,6 +749,19 @@ mod tests {
         let block = CoverageBlock::derive(&card);
         assert_eq!(block.test_reach_coverage, Coverage::Present);
         assert_eq!(block.test_reach_coverage.as_str(), "present");
+    }
+
+    #[test]
+    fn test_reach_coverage_present_for_analyzer_reach_states() {
+        for state in ["owner_reached", "external_reached"] {
+            let mut card = minimal_card(ReviewClass::GuardMissing);
+            card.reach = ReachEvidence {
+                state: state.to_string(),
+                summary: "reached".to_string(),
+            };
+            let block = CoverageBlock::derive(&card);
+            assert_eq!(block.test_reach_coverage, Coverage::Present, "{state}");
+        }
     }
 
     #[test]

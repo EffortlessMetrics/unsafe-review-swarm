@@ -117,32 +117,96 @@ impl Backend {
         let Some(base) = cfg.base.as_ref() else {
             return Some(DiffSource::NoneRepoScan);
         };
-        match std::process::Command::new("git")
+        // Bounded like the analyzer Git paths: stdin detached, readers joined
+        // with a grace period, child killed on timeout. A stalled diff must
+        // degrade to no-diff-source (warning) instead of hanging the refresh.
+        let mut child = match std::process::Command::new("git")
             .arg("diff")
             .arg(format!("{base}...HEAD"))
             .current_dir(root)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
         {
-            Ok(out) if out.status.success() => Some(DiffSource::Text(
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-            )),
-            Ok(out) => {
-                self.client
-                    .log_message(
-                        MessageType::WARNING,
-                        format!(
-                            "unsafe-review git diff failed for base `{base}`: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ),
-                    )
-                    .await;
-                None
-            }
+            Ok(child) => child,
             Err(err) => {
                 self.client
                     .log_message(
                         MessageType::WARNING,
                         format!("unsafe-review could not run git diff for base `{base}`: {err}"),
+                    )
+                    .await;
+                return None;
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let ok = stdout.is_some_and(|mut out| out.read_to_end(&mut bytes).is_ok());
+            let _ = out_tx.send((bytes, ok));
+        });
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let ok = stderr.is_some_and(|mut err| err.read_to_end(&mut bytes).is_ok());
+            let _ = err_tx.send((bytes, ok));
+        });
+        const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+        const JOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if start.elapsed() >= DIFF_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break None,
+            }
+        };
+        let out = out_rx
+            .recv_timeout(JOIN_GRACE)
+            .ok()
+            .filter(|(_, ok)| *ok)
+            .map(|(bytes, _)| bytes);
+        let err_bytes = err_rx
+            .recv_timeout(JOIN_GRACE)
+            .ok()
+            .filter(|(_, ok)| *ok)
+            .map(|(bytes, _)| bytes)
+            .unwrap_or_default();
+        match (status, out) {
+            (Some(status), Some(out_bytes)) if status.success() => Some(DiffSource::Text(
+                String::from_utf8_lossy(&out_bytes).into_owned(),
+            )),
+            (Some(_), _) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "unsafe-review git diff failed for base `{base}`: {}",
+                            String::from_utf8_lossy(&err_bytes).trim()
+                        ),
+                    )
+                    .await;
+                None
+            }
+            (None, _) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "unsafe-review git diff for base `{base}` timed out; continuing without a diff source"
+                        ),
                     )
                     .await;
                 None

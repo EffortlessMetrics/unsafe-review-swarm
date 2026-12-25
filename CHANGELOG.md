@@ -66,6 +66,131 @@ pre-publish #2250); not in the published 0.5.0 crates.
   full text. Rust callers building a `Summary` literal should set
   `resolved_baseline_ids` or use `..Summary::default()`.
   ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
+- Movement: base and head movement evaluator in `first-pr`, with new and
+  resolved gaps gated on snapshot comparability and an explicit unknown bucket.
+  ([#2414](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2414),
+  [#2415](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2415),
+  [#2417](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2417),
+  [#2418](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2418))
+- Receipts: receipt imports gated on subject applicability, and live `confirm`
+  execution flows through import as unknown.
+  ([#2413](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2413),
+  [#2416](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2416))
+- Analysis: new cards for bare extern statics, file-local `static mut` uses and
+  union field reads, `is_x86_feature_detected!` guard credit for target-feature
+  callees, and clearer guard-missing and asm next actions.
+  ([#2407](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2407),
+  [#2408](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2408),
+  [#2409](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2409),
+  [#2410](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2410),
+  [#2411](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2411))
+- Projections: related tests listed in cards, SARIF and human output, witness
+  routes and actionable flags projected to editor surfaces, and only actionable
+  saved diagnostics rendered.
+  ([#2366](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2366),
+  [#2370](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2370),
+  [#2372](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2372),
+  [#2374](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2374),
+  [#2376](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2376))
+- Input: one-command staged and worktree review loop, canonical change-set and
+  environment identity commands, aperture and configuration projections, and
+  same-owner affected-seam relations for safe-Rust changes.
+  ([#2336](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2336),
+  [#2337](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2337),
+  [#2340](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2340),
+  [#2341](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2341),
+  [#2344](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2344),
+  [#2345](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2345))
+- Evidence fixes: FFI, UTF-8, `MaybeUninit` and receipt evidence credits and
+  refusals tightened so guards and receipts only count for the site they prove.
+  ([#2294](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2294),
+  [#2296](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2296),
+  [#2297](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2297),
+  [#2298](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2298),
+  [#2299](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2299),
+  [#2317](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2317))
+- Release truth: offline release-truth authority and standalone stale-claim
+  checker, 0.6 delivery inventory and cutline, and front panels reconciled to
+  the 0.5.0 release truth.
+  ([#2419](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2419),
+  [#2420](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2420),
+  [#2423](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2423))
+- CI and qualification: consolidated Windows baseline, pinned workflow lint,
+  protected-base review-owner bootstrap, and fail-closed rerun and installation
+  receipt checks.
+  ([#2429](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2429),
+  [#2438](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2438),
+  [#2396](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2396),
+  [#2436](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2436))
+- Evidence coverage: test-reach coverage now credits owner and external reach
+  states, and a plain `SAFETY:` comment no longer discharges a documented
+  target-feature contract.
+  ([#2455](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2455))
+- Receipt identity: witness receipts carry subject binding, execution terminal
+  status and structured invocation identity, and `confirm` names the receipt
+  discovery directory when `--out` bypasses it.
+  ([#2265](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2265),
+  [#2266](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2266),
+  [#2267](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2267),
+  [#2270](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2270))
+- Review truthfulness: a diff that resolves to no files fails closed, related-test
+  exemplars sit behind reach counts, source-role triage counts classify cards,
+  new gaps count only exact added-line sites, and a syntax-first NonNull
+  dispatcher records a clean miss.
+  ([#2261](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2261),
+  [#2268](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2268),
+  [#2269](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2269),
+  [#2277](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2277),
+  [#2278](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2278))
+- More evidence credits: FFI return-value obligation, operation search anchored
+  on the site's own occurrence, and witness commands qualified with a test-first
+  precondition when unreached.
+  ([#2276](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2276),
+  [#2295](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2295),
+  [#2316](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2316))
+- Input and telemetry: configuration applicability projection, dereference
+  assignments treated as code, stage and fact-requirement inventory, and phase
+  latency receipts with a baseline runner.
+  ([#2339](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2339),
+  [#2342](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2342),
+  [#2343](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2343),
+  [#2322](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2322))
+- Consumer and CLI: generated init commands verified before shell, repository
+  scope preserved in generated handoffs, candidate identity bound in
+  qualification, invalid installation receipts rejected, empty unreached
+  evidence rejected, `explain` help names markdown, and `doctor` gives a next
+  step for missing witness tools.
+  ([#2350](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2350),
+  [#2352](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2352),
+  [#2353](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2353),
+  [#2354](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2354),
+  [#2355](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2355),
+  [#2358](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2358),
+  [#2362](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2362))
+- Proof and naming: self-contradictory asm options named, the obligation named
+  in the no-guard-pattern fallback, seam-batch in local proof, provisional
+  diff-scope latency budgets, and duplicate full-repo badge projections replaced
+  with a fixture contract.
+  ([#2356](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2356),
+  [#2378](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2378),
+  [#2360](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2360),
+  [#2364](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2364),
+  [#2437](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2437))
+- Cutline and qualification prep: cutline artifact and release-truth extraction
+  corrected, front-panel claims scoped, repo timeout assertion de-flaked, the
+  installed-harness row manifest added, and a frozen 5-PR seam batch recorded.
+  Workflow lint is isolated from user-global rule overrides.
+  ([#2421](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2421),
+  [#2422](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2422),
+  [#2424](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2424),
+  [#2425](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2425),
+  [#2426](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2426),
+  [#2427](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2427),
+  [#2428](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2428),
+  [#2432](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2432),
+  [#2434](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2434),
+  [#2435](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2435),
+  [#2439](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2439))
 
 ## 0.5.0 - 2026-09-17
 

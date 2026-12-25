@@ -78,7 +78,7 @@ fn lsp_projection_is_parseable_and_read_only() -> Result<(), String> {
     );
     assert_eq!(
         value["diagnostics"][0]["coverage"]["test_reach_coverage"],
-        "missing"
+        "present"
     );
     assert_eq!(
         value["diagnostics"][0]["coverage"]["witness_receipt_coverage"],

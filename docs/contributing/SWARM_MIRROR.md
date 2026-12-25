@@ -16,7 +16,7 @@ squashed). The two directions have different merge models on purpose.
 
 Squashing is correct here because swarm tracks absorption of source state through
 `policy/source-sync.toml` (`acknowledged_source_main`), **not** through git
-ancestry. The `source-divergence` / `check-source-sync` gates compare the
+ancestry. The `source-divergence` / `check-source-sync` advisory reports compare the
 recorded checkpoint against source `main`; they do not require swarm history to
 descend from source history.
 
@@ -113,9 +113,9 @@ cargo run --locked -p xtask -- check-pr
 git diff --check
 ```
 
-`check-source-sync` and `source-divergence` must report
+The reader must check that `check-source-sync` and `source-divergence` report
 `new_source_commits=0` ("no source commits after the acknowledged swarm sync
-point"). That is the signal the divergence is absorbed and routine development
+point"); the commands are advisory and do not fail on divergence. That is the signal the divergence is absorbed and routine development
 can resume.
 
 ## PR

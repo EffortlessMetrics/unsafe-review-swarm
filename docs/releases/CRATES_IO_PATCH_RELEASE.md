@@ -40,7 +40,8 @@ unsafe-review      0.3.2 -> 0.3.3
 Facade-only patching is allowed only when the release-prep PR documents why the
 facade crate is the only published surface that changed.
 
-For the current coverage-instrument usability case, `0.3.4` is a pre-1.0
+For a coverage-instrument usability case, the current release (see
+`policy/release-truth.toml`) is a pre-1.0
 usability patch after a history-preserving swarm import. It is not
 memory-safety proof, UB-free status, Miri-clean status, site-execution proof,
 calibrated precision/recall, policy readiness, witness execution, automatic
@@ -100,7 +101,7 @@ below.
 Typical sequence:
 
 1. Dispatch `crates-publish` with `dry_run=true` and the target version (e.g.
-   `0.3.7`). The workflow verifies that all three crate versions match each
+   `0.5.0`). The workflow verifies that all three crate versions match each
    other and the input, then runs `cargo publish --dry-run` for core and
    `cargo package --list` for cli and the facade. Review the step summary and
    logs to confirm the file manifests are correct.
@@ -126,21 +127,21 @@ cargo publish -p unsafe-review
 Then smoke the installed crate from crates.io:
 
 ```bash
-cargo install unsafe-review --version 0.3.4 --locked --root target/install-published-0.3.4
-target/install-published-0.3.4/bin/unsafe-review --version
-target/install-published-0.3.4/bin/unsafe-review doctor
-target/install-published-0.3.4/bin/unsafe-review repo --help
-target/install-published-0.3.4/bin/unsafe-review repo --root fixtures --include '**/*.rs' --list-files
-target/install-published-0.3.4/bin/unsafe-review repo --root fixtures/raw_pointer_alignment --format markdown --out target/unsafe-review-published-0.3.4-repo.md --timeout-seconds 300
-rm -rf target/unsafe-review-published-0.3.4-fixture target/unsafe-review-published-0.3.4-smoke
-cp -R fixtures/raw_pointer_alignment target/unsafe-review-published-0.3.4-fixture
-mkdir -p target/unsafe-review-published-0.3.4-fixture/.unsafe-review/candidates
-target/install-published-0.3.4/bin/unsafe-review candidate import docs/examples/manual-candidates/textdecoder-sab.json --out target/unsafe-review-published-0.3.4-fixture/.unsafe-review/candidates/R4R2-S001.json
-target/install-published-0.3.4/bin/unsafe-review first-pr --root target/unsafe-review-published-0.3.4-fixture --diff target/unsafe-review-published-0.3.4-fixture/change.diff --out-dir target/unsafe-review-published-0.3.4-smoke
-cargo run --locked -p xtask -- check-first-pr-artifacts target/unsafe-review-published-0.3.4-smoke
-target/install-published-0.3.4/bin/unsafe-review explain <card-id>
-target/install-published-0.3.4/bin/unsafe-review context <card-id> --json
-target/install-published-0.3.4/bin/unsafe-review support
+cargo install unsafe-review --version 0.5.0 --locked --root target/install-published-0.5.0
+target/install-published-0.5.0/bin/unsafe-review --version
+target/install-published-0.5.0/bin/unsafe-review doctor
+target/install-published-0.5.0/bin/unsafe-review repo --help
+target/install-published-0.5.0/bin/unsafe-review repo --root fixtures --include '**/*.rs' --list-files
+target/install-published-0.5.0/bin/unsafe-review repo --root fixtures/raw_pointer_alignment --format markdown --out target/unsafe-review-published-0.5.0-repo.md --timeout-seconds 300
+rm -rf target/unsafe-review-published-0.5.0-fixture target/unsafe-review-published-0.5.0-smoke
+cp -R fixtures/raw_pointer_alignment target/unsafe-review-published-0.5.0-fixture
+mkdir -p target/unsafe-review-published-0.5.0-fixture/.unsafe-review/candidates
+target/install-published-0.5.0/bin/unsafe-review candidate import docs/examples/manual-candidates/textdecoder-sab.json --out target/unsafe-review-published-0.5.0-fixture/.unsafe-review/candidates/R4R2-S001.json
+target/install-published-0.5.0/bin/unsafe-review first-pr --root target/unsafe-review-published-0.5.0-fixture --diff target/unsafe-review-published-0.5.0-fixture/change.diff --out-dir target/unsafe-review-published-0.5.0-smoke
+cargo run --locked -p xtask -- check-first-pr-artifacts target/unsafe-review-published-0.5.0-smoke
+target/install-published-0.5.0/bin/unsafe-review explain <card-id>
+target/install-published-0.5.0/bin/unsafe-review context <card-id> --json
+target/install-published-0.5.0/bin/unsafe-review support
 ```
 
 Verify crates.io and docs.rs rendering for every published crate. For

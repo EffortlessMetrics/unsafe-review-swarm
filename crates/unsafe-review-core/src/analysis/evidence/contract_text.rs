@@ -5,7 +5,7 @@ use crate::domain::ContractEvidence;
 pub(crate) fn contract_evidence(site: &ScannedSite) -> ContractEvidence {
     let context = site.context_before.join("\n");
     if let Some(summary) = safety_doc_summary(&context) {
-        return ContractEvidence::present(summary);
+        return ContractEvidence::present_documentation(summary);
     }
     if site.site.public_api_surface {
         return ContractEvidence::missing_with(

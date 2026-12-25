@@ -233,6 +233,9 @@ impl ReachSources<'_> {
                 Vec::new(),
             );
         };
+        if let Some(cached) = self.cached_lookup(owner) {
+            return cached;
+        }
         let mut tests = Vec::new();
         for (rel, text) in self.iter() {
             // Cheap whole-file prefilter: skip files that do not mention owner at all.
@@ -278,7 +281,7 @@ impl ReachSources<'_> {
                 });
             }
         }
-        if tests.is_empty() {
+        let result = if tests.is_empty() {
             (
                 ReachEvidence {
                     state: "unreached".to_string(),
@@ -299,7 +302,9 @@ impl ReachSources<'_> {
                 },
                 tests,
             )
-        }
+        };
+        self.store_lookup(owner, &result);
+        result
     }
 }
 

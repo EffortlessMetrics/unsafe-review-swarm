@@ -189,7 +189,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "missing",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",

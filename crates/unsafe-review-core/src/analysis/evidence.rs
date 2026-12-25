@@ -521,7 +521,8 @@ mod tests {
             "target-feature",
             "callers only execute this path on supported hardware",
         )];
-        let contract = ContractEvidence::present("contract");
+        let contract =
+            ContractEvidence::present_documentation("Nearby `# Safety` documentation was detected");
         let reach = ReachEvidence {
             state: "owner_reached".to_string(),
             summary: "reached".to_string(),
@@ -544,6 +545,30 @@ mod tests {
                 "target_feature card discharge changed: {}",
                 item.discharge.summary
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_safety_comment_does_not_discharge() -> Result<(), String> {
+        let obligations = vec![SafetyObligation::new(
+            "target-feature",
+            "callers only execute this path on supported hardware",
+        )];
+        let contract = ContractEvidence::present("Nearby `SAFETY:` comment was detected");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        let site = site_with_family(
+            OperationFamily::TargetFeature,
+            vec![],
+            "#[target_feature(enable = \"avx2\")]",
+            vec![],
+        );
+        let evidence = obligation_evidence(&site, &obligations, &contract, &reach);
+        if discharge_present(&evidence, "target-feature")? {
+            return Err("plain SAFETY comment must not discharge target-feature".to_string());
         }
         Ok(())
     }
@@ -1523,7 +1548,9 @@ mod tests {
         let with_contract = obligation_evidence(
             &site,
             &obligations,
-            &ContractEvidence::present("contract"),
+            &ContractEvidence::present_documentation(
+                "Nearby `# Safety` documentation was detected",
+            ),
             &reach,
         );
         let without_contract =

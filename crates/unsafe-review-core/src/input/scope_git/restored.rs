@@ -99,20 +99,28 @@ fn clean_matches(root: &Path, name: &str, bytes: &[u8], id: &str) -> Result<bool
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("start Git clean comparison: {err}"))?;
-    let write = child
+    let mut input = child
         .stdin
         .take()
-        .ok_or_else(|| std::io::Error::other("missing Git input"))
-        .and_then(|mut input| input.write_all(bytes));
-    // Always close stdin and reap the child, including on an early pipe close.
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("wait for Git clean comparison: {err}"))?;
-    write.map_err(|err| format!("send restored bytes to Git: {err}"))?;
-    if !output.status.success() {
+        .ok_or_else(|| "missing Git input".to_string())?;
+    input
+        .write_all(bytes)
+        .map_err(|err| format!("send restored bytes to Git: {err}"))?;
+    // Close stdin so hash-object sees EOF even if the bounded wait below
+    // has to kill it; the reader join is bounded like the wait so a
+    // descendant holding the pipe cannot hang the comparison.
+    drop(input);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing Git clean output".to_string())?;
+    let out_rx = super::spawn_reader(stdout, 256);
+    let status = super::wait_timeout(&mut child, "compare restored bytes")?;
+    let (output, _) = super::recv_reader(out_rx, "compare restored bytes")?;
+    if !status.success() {
         return Err(format!("Git could not normalize restored file {name:?}"));
     }
-    Ok(output.stdout.strip_suffix(b"\n") == Some(id.as_bytes()))
+    Ok(output.strip_suffix(b"\n") == Some(id.as_bytes()))
 }
 
 #[cfg(unix)]

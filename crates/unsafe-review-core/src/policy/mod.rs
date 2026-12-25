@@ -1,5 +1,5 @@
 use crate::domain::CardId;
-use crate::domain::coverage::CoverageBlock;
+use crate::domain::coverage::{CoverageBlock, coverage_slot_ordinal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,13 +33,9 @@ pub struct SnapshotCoverage {
 }
 
 impl SnapshotCoverage {
-    /// Coverage level ordinal: present=2, weak=1, anything else=0.
+    /// Coverage level ordinal: see `coverage_slot_ordinal`.
     fn ordinal(slot: &str) -> u8 {
-        match slot {
-            "present" => 2,
-            "weak" => 1,
-            _ => 0,
-        }
+        coverage_slot_ordinal(slot)
     }
 
     /// Returns `true` when `current` coverage is strictly worse than this snapshot on any slot.

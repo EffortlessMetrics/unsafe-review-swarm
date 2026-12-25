@@ -2,9 +2,12 @@
 //! The cap limits retained source bytes, not the files eligible for evidence.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::domain::{ReachEvidence, RelatedTest};
 
 const TEXT_BUDGET: usize = 16 * 1024 * 1024;
 
@@ -17,6 +20,9 @@ pub(crate) struct ReachSources<'a> {
     root: &'a Path,
     budget: usize,
     files: OnceCell<Vec<TestFile<'a>>>,
+    // The test file set belongs to one analysis and does not change during it,
+    // so a repeated lookup for the same owner returns the same evidence.
+    lookup_cache: RefCell<HashMap<String, (ReachEvidence, Vec<RelatedTest>)>>,
 }
 
 impl<'a> ReachSources<'a> {
@@ -25,6 +31,7 @@ impl<'a> ReachSources<'a> {
             root,
             budget: TEXT_BUDGET,
             files: OnceCell::new(),
+            lookup_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -49,6 +56,16 @@ impl<'a> ReachSources<'a> {
             files: OnceCell::from(files),
             ..Self::new(&snapshot.change_set().root)
         }
+    }
+
+    pub(super) fn cached_lookup(&self, owner: &str) -> Option<(ReachEvidence, Vec<RelatedTest>)> {
+        self.lookup_cache.borrow().get(owner).cloned()
+    }
+
+    pub(super) fn store_lookup(&self, owner: &str, result: &(ReachEvidence, Vec<RelatedTest>)) {
+        self.lookup_cache
+            .borrow_mut()
+            .insert(owner.to_string(), result.clone());
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Path, Cow<'_, str>)> {
@@ -157,6 +174,27 @@ mod tests {
         assert_eq!(sources.lookup(Some("second")).0.state, "owner_reached");
         assert_eq!(
             ReachSources::new(&root).lookup(Some("second")).0.state,
+            "unreached"
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn reach_lookup_is_memoized_per_owner_within_one_analysis() -> Result<(), String> {
+        let root = write_temp_source(
+            "reach-memoized",
+            &[("tests/z.rs", "#[test] fn z() { target(); }")],
+        )?;
+        let sources = ReachSources::new(&root);
+        let first = sources.lookup(Some("target"));
+        assert_eq!(first.0.state, "owner_reached");
+        fs::write(root.join("tests/z.rs"), "// target removed").map_err(|e| e.to_string())?;
+        // Same analysis, same owner: the memoized result is returned, while a
+        // fresh analysis sees the changed file.
+        assert_eq!(sources.lookup(Some("target")), first);
+        assert_eq!(
+            ReachSources::new(&root).lookup(Some("target")).0.state,
             "unreached"
         );
         let _ = fs::remove_dir_all(root);

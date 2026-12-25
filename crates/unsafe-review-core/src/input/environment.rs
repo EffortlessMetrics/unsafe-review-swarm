@@ -1038,14 +1038,29 @@ fn probe_rustc() -> (
     Option<String>,
     Option<String>,
 ) {
-    let output = Command::new("rustc").arg("-vV").output();
-    let Ok(output) = output else {
-        return (
-            None,
-            None,
-            None,
-            Some("rustc not found on PATH".to_string()),
-        );
+    // Detached stdin and bounded wait: this probe runs inside analyses that
+    // may be embedded in long-lived hosts (LSP server) with an open stdin
+    // pipe; a child must never inherit it, and a stalled probe must fail
+    // soft instead of hanging the analysis.
+    let output = match super::scope_git::run_bounded(Command::new("rustc").arg("-vV"), "rustc -vV")
+    {
+        Ok(output) => output,
+        Err(err) if err.contains("timed out") => {
+            return (
+                None,
+                None,
+                None,
+                Some(format!("rustc probe timed out: {err}")),
+            );
+        }
+        Err(_) => {
+            return (
+                None,
+                None,
+                None,
+                Some("rustc not found on PATH".to_string()),
+            );
+        }
     };
     if !output.status.success() {
         return (

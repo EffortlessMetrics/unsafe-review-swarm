@@ -11,7 +11,7 @@ actionable card into the issue #1890 bucket taxonomy. It refreshes
 [2026-08-08-cargo-allow-current-main.md](2026-08-08-cargo-allow-current-main.md)
 with a newer cargo-allow pin and a published-0.3.8 comparison, and supersedes
 the older two-command comparison in
-[2026-07-12-cargo-allow-541-current-repro.md](2026-07-12-cargo-allow-541-current-repro.md).
+2026-07-12-cargo-allow-541-current-repro.md (not present in this repository).
 
 ## Trust boundary
 

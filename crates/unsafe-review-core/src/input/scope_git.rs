@@ -10,12 +10,40 @@ use super::changeset::{FileChangeKind, FileRename, OmissionReason, OmittedFile};
 use crate::sha256_hex_of;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+// Upper bound for one read-only Git plumbing call. Normal calls finish in
+// milliseconds; the bound only converts a stalled child (slow host, lock,
+// prompt, or a held-open inherited stdio) into a fail-closed error instead
+// of hanging the analysis — and, under the LSP server, the whole refresh —
+// forever. Overridable for tests and slow hosts via
+// `UNSAFE_REVIEW_GIT_TIMEOUT_SECS` (positive integer seconds).
+fn git_timeout() -> Duration {
+    parse_git_timeout(
+        std::env::var("UNSAFE_REVIEW_GIT_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_git_timeout(raw: Option<&str>) -> Duration {
+    const DEFAULT_SECS: u64 = 60;
+    raw.and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_SECS))
+}
 
 // A read query must not refresh the index, invoke a file-system monitor
 // or fetch objects from a partial clone.
 pub(crate) fn git_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
+    // The analyzer runs embedded in long-lived hosts (notably the LSP
+    // server, whose stdin is an open protocol pipe). A child that inherits
+    // stdin can block forever on a prompt or a read instead of failing, so
+    // every Git query runs with stdin detached.
+    cmd.stdin(Stdio::null());
     // Git exports repository-local overrides to hooks. They take precedence
     // over -C and could supply another checkout's index or objects. Resolve
     // the selected worktree and its own index, including linked worktrees.
@@ -95,17 +123,14 @@ pub(super) fn repo_location(start: &Path) -> Result<(PathBuf, bool), String> {
 }
 
 fn read_head(root: &Path) -> Result<Option<String>, String> {
-    let output = git_command(root)
-        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .output()
-        .map_err(|err| format!("read HEAD commit failed: {err}"))?;
-    if output.status.success() {
-        return Ok(Some(
-            String::from_utf8(output.stdout)
-                .map_err(|err| format!("invalid HEAD: {err}"))?
-                .trim()
-                .to_string(),
-        ));
+    let output = git_output(
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        "read HEAD commit",
+    )
+    .ok();
+    if let Some(head) = output.filter(|head| !head.is_empty()) {
+        return Ok(Some(head));
     }
     // Only a symbolic ref to a missing local branch denotes an unborn
     // repository. Missing objects and failed Git commands are not empty trees.
@@ -114,10 +139,10 @@ fn read_head(root: &Path) -> Result<Option<String>, String> {
         &["symbolic-ref", "--quiet", "HEAD"],
         "resolve unborn HEAD",
     )?;
-    let status = git_command(root)
-        .args(["show-ref", "--verify", "--quiet", &target])
-        .status()
-        .map_err(|err| format!("verify unborn HEAD: {err}"))?;
+    let status = status_timeout(
+        git_command(root).args(["show-ref", "--verify", "--quiet", &target]),
+        "verify unborn HEAD",
+    )?;
     if target.starts_with("refs/heads/") && status.code() == Some(1) {
         Ok(None)
     } else {
@@ -592,26 +617,22 @@ pub fn worktree_dirty(start: &Path) -> Option<bool> {
 
 // Enforce the metadata bound while reading, including for an oversized
 // untracked inventory. Drop the pipe before waiting on a stopped read.
+// The wait is bounded and so is the reader join: a stalled child is killed
+// and reported instead of hanging the analysis forever, and a reader that
+// still sees no EOF after the kill (a descendant inherited the pipe) is
+// abandoned rather than joined forever.
 fn bounded_output(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
     let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("{step} failed: {err}"))?;
-    let mut bytes = Vec::new();
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or("no Git listing output")?
-        .take(LIMIT + 1);
-    let read = stdout.read_to_end(&mut bytes);
-    drop(stdout);
-    let status = child
-        .wait()
-        .map_err(|err| format!("wait for {step}: {err}"))?;
-    let size = read.map_err(|err| format!("read {step}: {err}"))?;
+    let stdout = child.stdout.take().ok_or("no Git listing output")?;
+    let out_rx = spawn_reader(stdout, LIMIT + 1);
+    let status = wait_timeout(&mut child, step)?;
+    let (bytes, size) = recv_reader(out_rx, step)?;
     if size as u64 > LIMIT {
         return Err(format!("{step} exceeds the {LIMIT}-byte metadata limit"));
     }
@@ -621,6 +642,76 @@ fn bounded_output(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+// Grace period for output-reader threads to observe EOF after the child is
+// reaped. A reader that outlives this window means a descendant inherited
+// the pipe; the thread is abandoned (its blocked read is leaked, not joined)
+// and the step fails closed.
+const JOIN_GRACE: Duration = Duration::from_secs(5);
+
+fn spawn_reader(
+    stream: impl std::io::Read + Send + 'static,
+    limit: u64,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, std::io::Result<usize>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let read = stream.take(limit).read_to_end(&mut bytes);
+        let _ = tx.send((bytes, read));
+    });
+    rx
+}
+
+fn recv_reader(
+    rx: std::sync::mpsc::Receiver<(Vec<u8>, std::io::Result<usize>)>,
+    step: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    let (bytes, read) = rx.recv_timeout(JOIN_GRACE).map_err(|err| {
+        use std::sync::mpsc::RecvTimeoutError as Timeout;
+        match err {
+            Timeout::Timeout => {
+                format!("{step} reader timed out; child killed, no snapshot was acquired")
+            }
+            Timeout::Disconnected => {
+                format!("{step} reader failed; child killed, no snapshot was acquired")
+            }
+        }
+    })?;
+    let size = read.map_err(|err| format!("read {step}: {err}"))?;
+    Ok((bytes, size))
+}
+
+// Bounded wait for a spawned Git child. Kills a stalled child and reports a
+// fail-closed error instead of blocking the caller forever.
+fn wait_timeout(child: &mut Child, step: &str) -> Result<ExitStatus, String> {
+    wait_timeout_for(child, step, git_timeout())
+}
+
+pub(in crate::input) fn wait_timeout_for(
+    child: &mut Child,
+    step: &str,
+    timeout: Duration,
+) -> Result<ExitStatus, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("wait for {step}: {err}"))?
+        {
+            return Ok(status);
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{step} timed out after {}s; child killed, no snapshot was acquired",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub(super) fn git_listing(cmd: &mut Command, step: &str) -> Result<Vec<u8>, String> {
@@ -636,20 +727,75 @@ pub(crate) fn git_output(dir: &Path, args: &[&str], step: &str) -> Result<String
         return String::from_utf8(git_listing(git_command(dir).args(args), step)?)
             .map_err(|err| format!("{step} produced invalid UTF-8: {err}"));
     }
-    let output = git_command(dir)
+    // `Command::output` waits without a bound and inherits stdin by default;
+    // run through the same timed spawn as listings so a stalled child fails
+    // closed instead of hanging the analysis. Stdin is already detached by
+    // `git_command`. Reader joins are bounded like the wait: a descendant
+    // holding the pipe cannot hang the join.
+    let mut child = git_command(dir)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| format!("{step} failed: {err}"))?;
-    if !output.status.success() {
+    let stdout = child.stdout.take().ok_or("no Git output")?;
+    let stderr = child.stderr.take().ok_or("no Git error output")?;
+    let out_rx = spawn_reader(stdout, u64::MAX);
+    let err_rx = spawn_reader(stderr, u64::MAX);
+    let status = wait_timeout(&mut child, step)?;
+    let (out_bytes, _) = recv_reader(out_rx, step)?;
+    let (err_bytes, _) = recv_reader(err_rx, step)?;
+    if !status.success() {
         return Err(format!(
             "{step} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&err_bytes).trim()
         ));
     }
-    let value = String::from_utf8(output.stdout)
+    let value = String::from_utf8(out_bytes)
         .map_err(|err| format!("{step} produced invalid UTF-8: {err}"))?;
     let value = value.strip_suffix('\n').unwrap_or(&value);
     Ok(value.to_string())
+}
+
+/// Bounded equivalent of `Command::status` for callers that only need the
+/// exit code. Stdin is detached; a stalled child is killed on timeout.
+pub(in crate::input) fn status_timeout(
+    cmd: &mut Command,
+    step: &str,
+) -> Result<ExitStatus, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("{step} failed: {err}"))?;
+    wait_timeout(&mut child, step)
+}
+
+/// Bounded equivalent of `Command::output` for non-Git probes. Stdin is
+/// detached; output readers and the wait are bounded like the Git paths.
+pub(in crate::input) fn run_bounded(
+    cmd: &mut Command,
+    step: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null());
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("{step} failed: {err}"))?;
+    let stdout = child.stdout.take().ok_or("no child output")?;
+    let stderr = child.stderr.take().ok_or("no child error output")?;
+    let out_rx = spawn_reader(stdout, u64::MAX);
+    let err_rx = spawn_reader(stderr, u64::MAX);
+    let status = wait_timeout(&mut child, step)?;
+    let (stdout, _) = recv_reader(out_rx, step)?;
+    let (stderr, _) = recv_reader(err_rx, step)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -782,6 +928,90 @@ mod tests {
             return Err("a modified tracked file must report dirty".to_string());
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}
+
+/// Subprocess bounds: every Git query must fail closed instead of hanging
+/// the analysis when a child stalls (observed once as an LSP refresh that
+/// never published diagnostics because a `git config` child never exited).
+#[cfg(test)]
+mod subprocess_bounds_tests {
+    use super::{parse_git_timeout, wait_timeout_for};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    fn stalled_child() -> Command {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn stalled_child() -> Command {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 60",
+        ]);
+        cmd
+    }
+
+    #[test]
+    fn git_timeout_parsing() -> Result<(), String> {
+        for (raw, expected_secs) in [
+            (None, 60),
+            (Some("30"), 30),
+            (Some(" 45 "), 45),
+            // Invalid, zero, and empty values fail closed to the default.
+            (Some("soon"), 60),
+            (Some("0"), 60),
+            (Some(""), 60),
+            (Some("-5"), 60),
+        ] {
+            let actual = parse_git_timeout(raw);
+            if actual != Duration::from_secs(expected_secs) {
+                return Err(format!(
+                    "timeout for {raw:?} was {actual:?}, expected {expected_secs}s"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_child_is_killed_and_reported() -> Result<(), String> {
+        let mut child = stalled_child()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("spawn sleeper failed: {err}"))?;
+        let start = Instant::now();
+        let outcome = wait_timeout_for(&mut child, "sleeper probe", Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        match outcome {
+            Ok(status) => {
+                return Err(format!(
+                    "stalled child should time out, exited with {status}"
+                ));
+            }
+            Err(err) => {
+                if !err.contains("timed out") {
+                    return Err(format!("timeout error lost its cause: {err}"));
+                }
+            }
+        }
+        if elapsed >= Duration::from_secs(30) {
+            return Err(format!("timeout took too long: {elapsed:?}"));
+        }
+        // The victim must be reaped, not left running.
+        if child.try_wait().map_err(|err| err.to_string())?.is_none() {
+            return Err("timed-out child was not reaped".to_string());
+        }
         Ok(())
     }
 }

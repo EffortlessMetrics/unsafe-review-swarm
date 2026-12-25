@@ -1,0 +1,40 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1916"
+kind = "maintenance"
+objective = "Adopt the two action pins proposed by #2443 with their policy and local validation instructions."
+user_outcome = "Contributors can run the hosted workflow linter version locally. The review bot stays advisory."
+claim_boundary = "Workflow compatibility and pin parity only. No release cutline, external model availability or runner capacity claim."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0024"]
+
+[scope]
+included = ["Action versions from f02adce07c95637c4d895ff542c768aa5a0324c5", "Workflow allowlist, CI lane ledger and validation instructions", "Explicit opt-outs for changed action defaults"]
+excluded = ["New triggers, permission grants or required checks", "Source promotion and release freeze", "Automatic fixes or thread resolution"]
+
+[[invariant]]
+id = "INV-1"
+text = "Both workflow SHAs exactly match the allowlist. Local and hosted lint use the same version and offline correctness profile."
+
+[[invariant]]
+id = "INV-2"
+text = "The review action stays advisory with the same model, credentials, permissions and event set. The linter download receives no token."
+
+[[acceptance]]
+id = "AC-1"
+text = "Demonstrate two mismatches before repair, then verify clean pins, workflow correctness and CI policy."
+proof = ["cargo run --locked -p xtask -- workflow-pin-sync --check", "uvx --from jactionlint==2.6.0 jactionlint --config-file .github/jactionlint.yaml --profile correctness --no-online --shellcheck= --pyflakes=", "cargo run --locked -p xtask -- check-policy"]
+
+[[acceptance]]
+id = "AC-2"
+text = "Compare every supplied action input with the exact upstream manifests and inspect the permission and event diff. Run the workflow and workspace checks."
+proof = ["cargo run --locked -p xtask -- check-ci-lanes", "cargo test --workspace --all-targets --locked", "cargo run --locked -p xtask -- check-pr"]
+
+[[integration]]
+surface = "Policy Contracts and Droid PR Review"
+expected = "Workflow lint and policy validation are enforceable. Optional review failures never supply the required Rust result."
+
+[[risk]]
+id = "RISK-1"
+mitigation = "Disable new download credentials, automatic resolution, fixes, debug uploads, reactions and additional checks. Inspect actual hosted results separately from local validation."
+
+[rollback]
+strategy = "Revert pins, inputs, policy entries and version references together."

@@ -1649,9 +1649,28 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn fixture_card_goldens_match_rendered_json() -> Result<(), String> {
-        for fixture in FIXTURE_GOLDENS {
+    /// Number of shards for the fixture golden sweep.
+    ///
+    /// The sweep is the suite's critical path: 594 registered fixtures, each
+    /// requiring a full analysis. Splitting it into independent tests lets
+    /// libtest run them concurrently. Every *registered* fixture is still
+    /// asserted exactly once, because the index partition is total and
+    /// disjoint. (Unregistered fixtures that carry an `expected.cards.json` are
+    /// not asserted by this sweep; that is a pre-existing gap, not something the
+    /// shards change.)
+    ///
+    /// The count is deliberately a constant rather than
+    /// `available_parallelism()`: the sweep is CPU-bound, more shards than cores
+    /// only adds contention, and a fixed count keeps local and CI behaviour
+    /// identical. On a CI runner with fewer cores than this, the gain is bounded
+    /// by the core count.
+    const GOLDEN_SHARDS: usize = 8;
+
+    fn check_fixture_card_goldens(shard: usize, shards: usize) -> Result<(), String> {
+        for (index, fixture) in FIXTURE_GOLDENS.iter().enumerate() {
+            if index % shards != shard {
+                continue;
+            }
             let output = fixture_output(fixture)?;
             let actual = parse_json(&render(&output))?;
             let expected = fixture_expected_cards(fixture)?;
@@ -1667,6 +1686,46 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_0() -> Result<(), String> {
+        check_fixture_card_goldens(0, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_1() -> Result<(), String> {
+        check_fixture_card_goldens(1, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_2() -> Result<(), String> {
+        check_fixture_card_goldens(2, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_3() -> Result<(), String> {
+        check_fixture_card_goldens(3, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_4() -> Result<(), String> {
+        check_fixture_card_goldens(4, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_5() -> Result<(), String> {
+        check_fixture_card_goldens(5, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_6() -> Result<(), String> {
+        check_fixture_card_goldens(6, GOLDEN_SHARDS)
+    }
+
+    #[test]
+    fn fixture_card_goldens_match_rendered_json_shard_7() -> Result<(), String> {
+        check_fixture_card_goldens(7, GOLDEN_SHARDS)
     }
 
     #[test]
