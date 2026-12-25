@@ -160,11 +160,39 @@ Defaults:
 - `policy = advisory`, always
 
 Invalid configuration must log warning, fall back to defaults, and must not enable blocking or no-new-debt policy.
+Each invalid field is logged and defaulted on its own once the client is
+initialized. Log the field name and expected type or choices. Omit the raw
+value. An omitted or `null` field is not invalid.
+
+With `refreshOnInitialize = false` the server publishes no diagnostics until a
+later refresh, such as a save or `unsafe-review.refresh`.
+
+`mode = diff` needs a non-blank `base`. Without one there is nothing to
+compare, so each refresh logs a warning and fails visibly. It must not run with
+an empty diff, which would look like a review that found nothing, and it must
+not substitute a repo scan.
 
 ## Refresh and safety rails
 
 - Saved-files server only in v1.
+- A restored `didOpen` buffer may already differ from disk. Compare only local
+  Rust source files within the workspace, treating LF and CRLF alike. If the
+  text cannot be verified, withhold that document's saved diagnostics and
+  commands until a save or discard. Leave other saved tabs available.
 - `didChange` must not analyze unsaved buffer content by default.
+- `didClose` of a document with no unsaved changes changes no analyzed input. It
+  must not clear diagnostics or discard a refresh in flight. Closing a document
+  with unsaved changes discards them, so the server refreshes from the saved
+  files, regardless of `refreshOnSave`. A refresh must withhold diagnostics
+  for a document that had unsaved edits at any point during the scan.
+  A buffer opened and saved entirely during a scan cannot make the earlier
+  disk contents current. With refresh on save disabled, a later refresh restores the result.
+  An intervening edit invalidates any diagnostic batches the server has yet
+  to queue from the superseded scan.
+- Client `file:` document URIs are canonicalized before they are matched, so
+  differences in drive-letter case or percent-encoding do not hide versions,
+  hovers, or card actions. Path case is otherwise compared exactly. Nonempty
+  authorities, query strings and fragments retain distinct document keys.
 - Single in-flight refresh guard.
 - `git diff` failures must be logged and must not silently become a clean repo scan.
 - Analysis and `spawn_blocking` failures must be logged.
@@ -212,6 +240,8 @@ Invalid configuration must log warning, fall back to defaults, and must not enab
 - Analysis and diagnostics are installed and read as one live snapshot. A
   refreshing, failed, changed, or superseded snapshot is not executable; full
   analysis identity must match before current card capability is resolved.
+  A command also requires a current diagnostic for its card. An identity from
+  a saved peer cannot make an unsaved document's withheld card executable.
 
 ## Execute command contract
 

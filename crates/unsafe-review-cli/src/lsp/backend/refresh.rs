@@ -14,22 +14,23 @@ use super::Backend;
 
 impl Backend {
     pub(super) async fn refresh(&self) {
-        let Ok(_guard) = self.refresh_in_flight.try_lock() else {
-            *self.refresh_pending.lock().await = true;
+        // Make claiming a scan and recording the need for another scan
+        // atomic with respect to the last pending check below.
+        let mut pending = self.refresh_pending.lock().await;
+        let Ok(guard) = self.refresh_in_flight.try_lock() else {
+            *pending = true;
             return;
         };
-
+        *pending = false;
+        drop(pending);
         loop {
             self.refresh_once().await;
-            let rerun = {
-                let mut pending = self.refresh_pending.lock().await;
-                let rerun = *pending;
-                *pending = false;
-                rerun
-            };
-            if !rerun {
-                break;
+            let mut pending = self.refresh_pending.lock().await;
+            if !*pending {
+                drop(guard);
+                return;
             }
+            *pending = false;
         }
     }
 
@@ -42,7 +43,7 @@ impl Backend {
                 .await;
             return;
         };
-        let document_versions = self.document_versions().await;
+        let document_versions = self.documents.lock().await.begin_scan();
         let input = AnalyzeInput {
             root: root.clone(),
             scope: if cfg.mode == "diff" {
@@ -104,6 +105,20 @@ impl Backend {
             self.client.publish_diagnostics(uri, vec![], version).await;
         }
         for (uri, diagnostics, version) in publish_batches {
+            // A blocked client can give didChange time to clear the
+            // installed result. Never queue further batches after that clear.
+            if *self.refresh_generation.lock().await != generation {
+                return;
+            }
+            if !self
+                .live_snapshot
+                .lock()
+                .await
+                .diagnostics
+                .contains_key(&uri)
+            {
+                continue;
+            }
             self.client
                 .publish_diagnostics(uri, diagnostics, version)
                 .await;
@@ -115,7 +130,16 @@ impl Backend {
             return Some(DiffSource::NoneRepoScan);
         }
         let Some(base) = cfg.base.as_ref() else {
-            return Some(DiffSource::NoneRepoScan);
+            // An empty diff would filter out every card and look like a clean
+            // review, so report a failed refresh instead.
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    "unsafe-review `mode: \"diff\"` needs `base`, the Git revision to compare \
+                     with; nothing was reviewed. Set `base` or use `mode: \"repo\"`.",
+                )
+                .await;
+            return None;
         };
         // Bounded like the analyzer Git paths: stdin detached, readers joined
         // with a grace period, child killed on timeout. A stalled diff must
@@ -224,17 +248,23 @@ impl Backend {
     async fn install_refresh_result(
         &self,
         output: AnalyzeOutput,
-        by_uri: BTreeMap<Uri, Vec<Diagnostic>>,
-        versions: BTreeMap<Uri, i32>,
+        mut by_uri: BTreeMap<Uri, Vec<Diagnostic>>,
+        mut versions: BTreeMap<Uri, i32>,
         generation: u64,
     ) -> Option<(
         Vec<(Uri, Option<i32>)>,
         Vec<(Uri, Vec<Diagnostic>, Option<i32>)>,
     )> {
         let current_generation = self.refresh_generation.lock().await;
+        let mut documents = self.documents.lock().await;
+        let withheld = documents.finish_scan()?;
         if *current_generation != generation {
             return None;
         }
+        // An unmodified document may have been closed during the scan; its
+        // version no longer describes anything the client has open.
+        versions.retain(|uri, version| documents.version(uri) == Some(*version));
+        by_uri.retain(|uri, _| !withheld.contains(uri));
         let current: BTreeSet<_> = by_uri.keys().cloned().collect();
         let clear_uris = {
             let mut previous = self.last_diagnostic_uris.lock().await;
@@ -288,6 +318,7 @@ impl Backend {
     /// UB-free, and it must never claim the (possibly absent) diagnostics are
     /// current.
     pub(super) async fn mark_diagnostics_failed(&self, context: &str) {
+        self.documents.lock().await.finish_scan();
         self.live_snapshot.lock().await.current = false;
         self.client
             .show_message(
@@ -310,16 +341,6 @@ impl Backend {
                 "unsafe-review diagnostics marked stale after document change",
             )
             .await;
-    }
-
-    async fn document_versions(&self) -> BTreeMap<Uri, i32> {
-        self.documents
-            .lock()
-            .await
-            .docs
-            .iter()
-            .map(|(uri, document)| (uri.clone(), document.version))
-            .collect()
     }
 
     async fn document_version(&self, uri: &Uri) -> Option<i32> {

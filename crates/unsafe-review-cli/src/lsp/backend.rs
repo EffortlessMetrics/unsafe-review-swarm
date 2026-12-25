@@ -8,7 +8,7 @@ use tower_lsp_server::ls_types::{
     CodeActionOrCommand, CodeActionParams, Diagnostic, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     ExecuteCommandParams, Hover, HoverParams, InitializeParams, InitializeResult,
-    InitializedParams, MessageType, TextDocumentContentChangeEvent, Uri,
+    InitializedParams, MessageType, Uri,
 };
 use tower_lsp_server::{Client, LanguageServer};
 use unsafe_review_core::AnalyzeOutput;
@@ -19,9 +19,10 @@ use super::actions::{
 };
 use super::capabilities::{root_from_initialize_params, server_capabilities};
 use super::config::{LspConfig, parse_config, should_refresh_on_change};
-use super::diagnostics::canonical_request_diagnostics;
+use super::diagnostics::{canonical_request_diagnostics, diagnostic_card_id};
 use super::hover::hover_for;
-use super::state::DocumentStore;
+use super::state::{DocumentStore, opened_with_edits};
+use super::uri::canonical_document_uri;
 use super::{CMD_OPEN_TEST, CMD_PACKET, CMD_REFRESH, CMD_WITNESS_COMMAND, CMD_WITNESS_ROUTE};
 
 mod refresh;
@@ -100,7 +101,14 @@ impl LanguageServer for Backend {
         self.client
             .log_message(MessageType::INFO, TRUST_BOUNDARY)
             .await;
-        self.refresh().await;
+        // Logged here because the client accepts no messages before this point.
+        let config = self.config.lock().await.clone();
+        for warning in config.warnings {
+            self.client.log_message(MessageType::WARNING, warning).await;
+        }
+        if config.refresh_on_initialize {
+            self.refresh().await;
+        }
     }
 
     async fn shutdown(&self) -> LspResult<()> {
@@ -108,31 +116,48 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.documents.lock().await.upsert(
-            params.text_document.uri,
-            params.text_document.text,
-            params.text_document.version,
-        );
+        let uri = canonical_document_uri(params.text_document.uri);
+        let version = params.text_document.version;
+        let root = self.root.lock().await.clone();
+        let clear = {
+            // Serialize document events while the blocking worker verifies the
+            // initial text. A later edit or save must win over this open.
+            let mut documents = self.documents.lock().await;
+            let key = uri.clone();
+            let unsaved = tokio::task::spawn_blocking(move || {
+                opened_with_edits(&root, &key, &params.text_document.text)
+            })
+            .await
+            .unwrap_or(true);
+            documents.upsert(uri.clone(), version, unsaved);
+            if unsaved {
+                self.live_snapshot.lock().await.diagnostics.remove(&uri);
+                self.last_diagnostic_uris.lock().await.remove(&uri)
+            } else {
+                false
+            }
+        };
+        if clear {
+            self.client
+                .publish_diagnostics(uri, Vec::new(), Some(version))
+                .await;
+        }
         if self.config.lock().await.refresh_on_open {
             self.refresh().await;
         }
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        let uri = params.text_document.uri;
+        let uri = canonical_document_uri(params.text_document.uri);
         let version = params.text_document.version;
-        if let Some(TextDocumentContentChangeEvent { text, .. }) =
-            params.content_changes.into_iter().next()
         {
             let mut documents = self.documents.lock().await;
-            if let Some(document) = documents.docs.get_mut(&uri) {
-                document.text = text;
-                document.version = version;
+            if params.content_changes.is_empty() {
+                documents.update_version(&uri, version);
+                documents.set_unsaved(&uri, true);
             } else {
-                documents.upsert(uri.clone(), text, version);
+                documents.upsert(uri.clone(), version, true);
             }
-        } else {
-            self.documents.lock().await.update_version(&uri, version);
         }
         self.mark_diagnostics_stale().await;
         let refresh_on_change = {
@@ -145,21 +170,27 @@ impl LanguageServer for Backend {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents
-            .lock()
-            .await
-            .remove(&params.text_document.uri);
-        self.mark_diagnostics_stale().await;
+        let uri = canonical_document_uri(params.text_document.uri);
+        let closed = self.documents.lock().await.remove(&uri);
+        // Only saved files are analyzed, so closing an unmodified document
+        // leaves the current result, and any scan in flight, valid. Discarding
+        // unsaved edits makes the saved file authoritative again, after
+        // didChange already cleared the diagnostics.
+        if closed.is_some_and(|document| document.unsaved) {
+            self.refresh().await;
+        }
     }
 
-    async fn did_save(&self, _params: DidSaveTextDocumentParams) {
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let uri = canonical_document_uri(params.text_document.uri);
+        self.documents.lock().await.set_unsaved(&uri, false);
         if self.config.lock().await.refresh_on_save {
             self.refresh().await;
         }
     }
 
     async fn hover(&self, params: HoverParams) -> LspResult<Option<Hover>> {
-        let uri = params.text_document_position_params.text_document.uri;
+        let uri = canonical_document_uri(params.text_document_position_params.text_document.uri);
         let position = params.text_document_position_params.position;
         let snapshot = self.live_snapshot.lock().await;
         let output = snapshot.analysis.clone();
@@ -171,16 +202,13 @@ impl LanguageServer for Backend {
         &self,
         params: CodeActionParams,
     ) -> LspResult<Option<Vec<CodeActionOrCommand>>> {
+        let uri = canonical_document_uri(params.text_document.uri);
         let snapshot = self.live_snapshot.lock().await;
         let output = snapshot
             .current
             .then(|| snapshot.analysis.clone())
             .flatten();
-        let cached_diagnostics = snapshot
-            .diagnostics
-            .get(&params.text_document.uri)
-            .cloned()
-            .unwrap_or_default();
+        let cached_diagnostics = snapshot.diagnostics.get(&uri).cloned().unwrap_or_default();
         let diagnostics =
             canonical_request_diagnostics(cached_diagnostics, &params.context.diagnostics);
         Ok(Some(code_actions_for(
@@ -201,7 +229,7 @@ impl LanguageServer for Backend {
                 let snapshot = self.live_snapshot.lock().await;
                 let Some(output) = snapshot
                     .current
-                    .then(|| snapshot.analysis.clone())
+                    .then_some(snapshot.analysis.as_ref())
                     .flatten()
                 else {
                     return Ok(Some(json!({
@@ -211,7 +239,20 @@ impl LanguageServer for Backend {
                     })));
                 };
                 if let Err(code) =
-                    validate_command_arguments(params.command.as_str(), &params.arguments, &output)
+                    validate_command_arguments(params.command.as_str(), &params.arguments, output)
+                        .and_then(|id| {
+                            // A workspace refresh can retain saved cards for unsaved files.
+                            // Only cards in this same live diagnostic snapshot are executable.
+                            snapshot
+                                .diagnostics
+                                .values()
+                                .flatten()
+                                .any(|diagnostic| {
+                                    diagnostic_card_id(diagnostic) == Some(id.as_str())
+                                })
+                                .then_some(())
+                                .ok_or("action_unavailable")
+                        })
                 {
                     return Ok(Some(json!({
                         "ok": false,
@@ -220,7 +261,7 @@ impl LanguageServer for Backend {
                     })));
                 }
                 let result =
-                    execute_card_command(params.command.as_str(), &params.arguments, &output);
+                    execute_card_command(params.command.as_str(), &params.arguments, output);
                 Ok(result.or_else(|| {
                     Some(json!({
                         "ok": false,
