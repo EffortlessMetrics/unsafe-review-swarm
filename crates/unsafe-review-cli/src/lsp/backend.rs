@@ -102,11 +102,13 @@ impl LanguageServer for Backend {
             .log_message(MessageType::INFO, TRUST_BOUNDARY)
             .await;
         // Logged here because the client accepts no messages before this point.
-        let warnings = self.config.lock().await.warnings.clone();
-        for warning in warnings {
+        let config = self.config.lock().await.clone();
+        for warning in config.warnings {
             self.client.log_message(MessageType::WARNING, warning).await;
         }
-        self.refresh().await;
+        if config.refresh_on_initialize {
+            self.refresh().await;
+        }
     }
 
     async fn shutdown(&self) -> LspResult<()> {

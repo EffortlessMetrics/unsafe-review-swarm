@@ -5,6 +5,7 @@ pub(super) struct LspConfig {
     pub(super) mode: String,
     pub(super) base: Option<String>,
     pub(super) max_cards: Option<usize>,
+    pub(super) refresh_on_initialize: bool,
     pub(super) refresh_on_open: bool,
     pub(super) refresh_on_save: bool,
     /// Invalid values that were replaced by their defaults.
@@ -17,6 +18,7 @@ impl Default for LspConfig {
             mode: "repo".to_string(),
             base: None,
             max_cards: None,
+            refresh_on_initialize: true,
             refresh_on_open: false,
             refresh_on_save: true,
             warnings: Vec::new(),
@@ -81,6 +83,15 @@ fn parse_unsafe_review_config(config: &Value) -> LspConfig {
         "a non-negative integer",
         |value| value.as_u64().and_then(|raw| usize::try_from(raw).ok()),
     );
+    if let Some(refresh_on_initialize) = field(
+        config,
+        warnings,
+        "refreshOnInitialize",
+        "a boolean",
+        Value::as_bool,
+    ) {
+        cfg.refresh_on_initialize = refresh_on_initialize;
+    }
     if let Some(refresh_on_open) = field(
         config,
         warnings,

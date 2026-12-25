@@ -1920,15 +1920,45 @@ fn invalid_configuration_is_logged_once_the_client_is_initialized() -> Result<()
 }
 
 #[test]
+fn disabled_initial_refresh_waits_for_an_explicit_refresh() -> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    lsp_scenario!(
+        &root,
+        Some(json!({"unsafeReview": {"refreshOnInitialize": false}})),
+        |backend, socket| {
+            let mut socket = socket;
+            let messages = collect_messages_during(&mut socket, async {
+                backend.initialized(InitializedParams {}).await;
+            })
+            .await?;
+            assert!(
+                !messages.is_empty(),
+                "the trust boundary should still be logged"
+            );
+            assert!(publications(&messages).is_empty());
+
+            let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
+            assert_eq!(publications(&messages).len(), 1);
+            Ok(())
+        }
+    )
+}
+
+#[test]
 fn only_invalid_configuration_values_are_reported() {
     let config = parse_config(json!({"unsafeReview": {
         "mode": 1,
         "base": 7,
         "maxCards": "many",
+        "refreshOnInitialize": "no",
         "refreshOnOpen": "yes",
         "refreshOnSave": 0
     }}));
-    assert_eq!(config.warnings.len(), 5, "{:?}", config.warnings);
+    assert_eq!(config.warnings.len(), 6, "{:?}", config.warnings);
+    assert!(
+        config.refresh_on_initialize,
+        "an invalid value keeps the default"
+    );
     assert_eq!(parse_config(json!({"unsafeReview": []})).warnings.len(), 1);
     for valid in [
         json!(null),
