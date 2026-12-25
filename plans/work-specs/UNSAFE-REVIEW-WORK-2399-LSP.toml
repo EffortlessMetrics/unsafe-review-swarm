@@ -1,0 +1,42 @@
+# Release 0.6 reliability work under #2399. Swarm basis e025a983f2ca3b8c2de30fa0f2f4405c84617464.
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2399"
+kind = "correctness"
+objective = "Keep live diagnostics and actions tied to the same saved file across editor lifecycle events."
+user_outcome = "A client can open the reviewed card using equivalent file URIs. Closing a clean document preserves diagnostics, and an invalid diff never looks like a successful scan."
+claim_boundary = "Saved-file LSP behavior only. No analysis of unsaved contents or change to witness authority."
+linked_specs = ["UNSAFE-REVIEW-SPEC-0012", "UNSAFE-REVIEW-SPEC-0018"]
+affected_files = ["crates/unsafe-review-cli/src/lsp", "docs/specs/UNSAFE-REVIEW-SPEC-0018-live-lsp-server.md"]
+
+[scope]
+included = [
+    "File URI normalization for requests and document versions.",
+    "Close, save, unsaved peers and pending refresh.",
+    "Initialization options, disabled initial refresh and missing diff base.",
+]
+excluded = ["New blocking defaults, automatic comments, witness execution by default and public release operations"]
+
+[[invariant]]
+id = "INV-LSP-1"
+text = "A diagnostic for a saved version cannot be published as the result of an unsaved edit."
+
+[[acceptance]]
+id = "AC-LSP-1"
+text = "A supported URI spelling identifies the same card. Unrelated files and schemes stay separate."
+proof = ["cargo test --locked -p unsafe-review-cli --lib lsp::"]
+
+[[acceptance]]
+id = "AC-LSP-2"
+text = "Close and save transitions preserve or restore only applicable diagnostics. Missing diff base and invalid configuration are reported without echoing raw configuration."
+proof = ["cargo test --locked -p unsafe-review-cli --lib lsp::", "cargo run --locked -p xtask -- check-pr"]
+
+[[integration]]
+surface = "ReviewCard"
+expected = "A client can open the reviewed card using equivalent file URIs. Closing a clean document preserves diagnostics, and an invalid diff never looks like a successful scan."
+
+[[risk]]
+id = "RISK-LSP-1"
+mitigation = "Exercise the stdio backend with multiple open documents, mixed saved states, missing configuration and drive-letter variations."
+
+[rollback]
+strategy = "Revert the lsp change with its tests and any associated projections. Requalify affected release inputs before publication."

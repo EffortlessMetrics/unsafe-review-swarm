@@ -161,7 +161,8 @@ Defaults:
 
 Invalid configuration must log warning, fall back to defaults, and must not enable blocking or no-new-debt policy.
 Each invalid field is logged and defaulted on its own once the client is
-initialized. An omitted or `null` field is not invalid.
+initialized. Log the field name and expected type or choices. Omit the raw
+value. An omitted or `null` field is not invalid.
 
 With `refreshOnInitialize = false` the server publishes no diagnostics until a
 later refresh, such as a save or `unsafe-review.refresh`.
@@ -178,7 +179,8 @@ not substitute a repo scan.
 - `didClose` of a document with no unsaved changes changes no analyzed input. It
   must not clear diagnostics or discard a refresh in flight. Closing a document
   with unsaved changes discards them, so the server refreshes from the saved
-  files, regardless of `refreshOnSave`.
+  files, regardless of `refreshOnSave`. A refresh must withhold diagnostics
+  for any other document that still has unsaved edits.
 - Client `file:` document URIs are canonicalized before they are matched, so
   differences in drive-letter case or percent-encoding do not hide versions,
   hovers, or card actions. Path case is otherwise compared exactly.

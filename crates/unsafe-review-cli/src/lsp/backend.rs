@@ -129,20 +129,17 @@ impl LanguageServer for Backend {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let uri = canonical_document_uri(params.text_document.uri);
         let version = params.text_document.version;
-        if let Some(TextDocumentContentChangeEvent { text, .. }) =
-            params.content_changes.into_iter().next()
         {
             let mut documents = self.documents.lock().await;
-            if let Some(document) = documents.docs.get_mut(&uri) {
-                document.text = text;
-                document.version = version;
-            } else {
+            if let Some(TextDocumentContentChangeEvent { text, .. }) =
+                params.content_changes.into_iter().next()
+            {
                 documents.upsert(uri.clone(), text, version);
+            } else {
+                documents.update_version(&uri, version);
             }
-        } else {
-            self.documents.lock().await.update_version(&uri, version);
+            documents.set_unsaved(&uri, true);
         }
-        self.documents.lock().await.set_unsaved(&uri, true);
         self.mark_diagnostics_stale().await;
         let refresh_on_change = {
             let config = self.config.lock().await;

@@ -54,8 +54,7 @@ fn parse_unsafe_review_config(config: &Value) -> LspConfig {
         let parsed = parse(value);
         if parsed.is_none() {
             warnings.push(format!(
-                "unsafe-review configuration `{name}` must be {expected}, but is `{value}`; \
-                 using the default."
+                "unsafe-review configuration `{name}` must be {expected}. Using the default."
             ));
         }
         parsed

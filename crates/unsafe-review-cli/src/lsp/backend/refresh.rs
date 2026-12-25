@@ -79,12 +79,15 @@ impl Backend {
             }
         };
         let partial_notice = output.summary.capped_scan_notice();
-        let by_uri = diagnostics_by_uri(&root, &output);
+        let mut by_uri = diagnostics_by_uri(&root, &output);
         // An unmodified document may have been closed during the scan; its
         // version no longer describes anything the client has open.
         {
             let documents = self.documents.lock().await;
             document_versions.retain(|uri, version| documents.version(uri) == Some(*version));
+            // Closing or saving a peer can refresh the workspace while another
+            // buffer still differs from the only source we analyzed on disk.
+            by_uri.retain(|uri, _| !documents.docs.get(uri).is_some_and(|doc| doc.unsaved));
         }
         let Some((clear_uris, publish_batches)) = self
             .install_refresh_result(output, by_uri, document_versions, generation)

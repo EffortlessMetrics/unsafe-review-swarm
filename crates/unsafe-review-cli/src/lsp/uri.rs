@@ -82,18 +82,28 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let path = std::env::current_dir()?.join("a@b +c.rs");
         let canonical = uri_from_path(&path).ok_or("path should serialize to uri")?;
-        assert_eq!(canonical_document_uri(canonical.clone()), canonical);
+        if canonical_document_uri(canonical.clone()) != canonical {
+            return Err("a canonical file URI must remain unchanged".into());
+        }
         let unescaped = canonical.as_str().replace("%40", "@").replace("%2B", "+");
-        assert_ne!(unescaped, canonical.as_str());
-        assert_eq!(canonical_document_uri(unescaped.parse()?), canonical);
+        if unescaped == canonical.as_str() {
+            return Err("the alternate spelling must differ from the canonical URI".into());
+        }
+        if canonical_document_uri(unescaped.parse()?) != canonical {
+            return Err("equivalent file URI spellings must share a key".into());
+        }
 
         // A different file, another scheme, and a URI with no absolute local
         // path must not be folded into this file's key.
         let sibling = canonical.as_str().replace("%2Bc", "%2Bd").parse()?;
-        assert_ne!(canonical_document_uri(sibling), canonical);
+        if canonical_document_uri(sibling) == canonical {
+            return Err("different files must have distinct document keys".into());
+        }
         for other in ["untitled:Untitled-1", "git:/repo/src/lib.rs", "file:"] {
             let other: tower_lsp_server::ls_types::Uri = other.parse()?;
-            assert_eq!(canonical_document_uri(other.clone()), other);
+            if canonical_document_uri(other.clone()) != other {
+                return Err("other schemes and relative URIs must keep their identity".into());
+            }
         }
         Ok(())
     }

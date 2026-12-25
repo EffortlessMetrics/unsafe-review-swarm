@@ -1633,7 +1633,9 @@ fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Err
         .range
         .start;
     let uri: Uri = client_uri.parse()?;
-    assert_ne!(uri, server_uri, "the spelling under test must differ");
+    if uri == server_uri {
+        return Err("the spelling under test must differ".into());
+    }
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
         let messages = collect_messages_during(&mut socket, async {
@@ -1642,12 +1644,12 @@ fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Err
         })
         .await?;
         let published = publications(&messages);
-        assert_eq!(published.len(), 1, "{client_uri}: {published:?}");
-        assert_eq!(
-            published[0].1,
-            Some(3),
-            "{client_uri}: the open document version must be matched"
-        );
+        if published.len() != 1 {
+            return Err(format!("{client_uri}: {published:?}").into());
+        }
+        if published.first().and_then(|entry| entry.1) != Some(3) {
+            return Err(format!("{client_uri}: the open document version must be matched").into());
+        }
         let hover = backend
             .hover(HoverParams {
                 text_document_position_params: TextDocumentPositionParams {
@@ -1657,7 +1659,9 @@ fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Err
                 work_done_progress_params: Default::default(),
             })
             .await?;
-        assert!(hover.is_some(), "{client_uri}: hover must find the card");
+        if hover.is_none() {
+            return Err(format!("{client_uri}: hover must find the card").into());
+        }
         let actions = backend
             .code_action(CodeActionParams {
                 text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -1668,25 +1672,26 @@ fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Err
             })
             .await?
             .unwrap_or_default();
-        assert!(
-            actions.len() > 1,
-            "{client_uri}: card actions must be offered, got {actions:?}"
-        );
+        if actions.len() <= 1 {
+            return Err(
+                format!("{client_uri}: card actions must be offered, got {actions:?}").into(),
+            );
+        }
         // Change and close must address the document that did_open stored.
         let messages = collect_messages_during(&mut socket, async {
             backend.did_change(change_params(&uri, 4)).await;
         })
         .await?;
-        assert_eq!(publications(&messages)[0].1, Some(4), "{client_uri}");
+        if publications(&messages).first().and_then(|entry| entry.1) != Some(4) {
+            return Err(format!("{client_uri}: expected diagnostics for saved version 4").into());
+        }
         let messages = collect_messages_during(&mut socket, async {
             backend.did_close(close_params(&uri)).await;
         })
         .await?;
-        assert_eq!(
-            publications(&messages).first().map(|entry| entry.1),
-            Some(None),
-            "{client_uri}: a closed document has no version"
-        );
+        if publications(&messages).first().map(|entry| entry.1) != Some(None) {
+            return Err(format!("{client_uri}: a closed document has no version").into());
+        }
         Ok(())
     })
 }
@@ -1742,7 +1747,9 @@ fn non_file_uri_does_not_reach_file_cards() -> Result<(), Box<dyn Error>> {
                 work_done_progress_params: Default::default(),
             })
             .await?;
-        assert!(hover.is_none());
+        if hover.is_some() {
+            return Err("non-file URI unexpectedly returned a hover".into());
+        }
         Ok(())
     })
 }
@@ -1757,7 +1764,9 @@ fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Erro
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
         let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
-        assert_eq!(publications(&messages).len(), 1);
+        if publications(&messages).len() != 1 {
+            return Err("expected exactly one diagnostic publication".into());
+        }
 
         for uri in [&other, &lib] {
             let messages = collect_messages_during(&mut socket, async {
@@ -1765,7 +1774,9 @@ fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Erro
                 backend.did_close(close_params(uri)).await;
             })
             .await?;
-            assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+            if !messages.is_empty() {
+                return Err(format!("unexpected messages: {messages:?}").into());
+            }
         }
 
         // An edit that was saved leaves nothing unsaved to discard either.
@@ -1775,17 +1786,19 @@ fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Erro
             backend.did_save(save_params(&other)).await;
         })
         .await?;
-        assert!(
-            publications(&messages)
-                .last()
-                .is_some_and(|entry| entry.2 > 0),
-            "save should republish: {messages:?}"
-        );
+        if !publications(&messages)
+            .last()
+            .is_some_and(|entry| entry.2 > 0)
+        {
+            return Err(format!("save should republish: {messages:?}").into());
+        }
         let messages = collect_messages_during(&mut socket, async {
             backend.did_close(close_params(&other)).await;
         })
         .await?;
-        assert!(messages.is_empty(), "unexpected messages: {messages:?}");
+        if !messages.is_empty() {
+            return Err(format!("unexpected messages: {messages:?}").into());
+        }
         Ok(())
     })
 }
@@ -1803,17 +1816,19 @@ fn closing_an_unmodified_document_keeps_the_in_flight_refresh() -> Result<(), Bo
             join(refresh_now(backend), backend.did_close(close_params(&lib))).await;
         })
         .await?;
-        assert!(
-            message_text(&messages, "window/logMessage").is_empty(),
-            "the refresh must not be discarded: {messages:?}"
-        );
+        if !message_text(&messages, "window/logMessage").is_empty() {
+            return Err(format!("the refresh must not be discarded: {messages:?}").into());
+        }
         let published = publications(&messages);
-        assert_eq!(published.len(), 1, "{published:?}");
-        assert!(published[0].2 > 0);
-        assert_eq!(
-            published[0].1, None,
-            "a document closed during the scan has no version to report"
-        );
+        if published.len() != 1 {
+            return Err(format!("{published:?}").into());
+        }
+        if published.first().is_none_or(|entry| entry.2 == 0) {
+            return Err("expected diagnostics from the in-flight refresh".into());
+        }
+        if published.first().and_then(|entry| entry.1).is_some() {
+            return Err("a document closed during the scan has no version to report".into());
+        }
         Ok(())
     })
 }
@@ -1833,21 +1848,72 @@ fn closing_a_modified_document_reviews_saved_files_again() -> Result<(), Box<dyn
         })
         .await?;
         let published = publications(&messages);
-        assert_eq!(published.len(), 2, "{published:?}");
-        assert_eq!(
-            published[1].2, 0,
-            "didChange must still clear: {published:?}"
-        );
+        if published.len() != 2 {
+            return Err(format!("{published:?}").into());
+        }
+        if published.get(1).is_none_or(|entry| entry.2 != 0) {
+            return Err(format!("didChange must still clear: {published:?}").into());
+        }
 
         let messages = collect_messages_during(&mut socket, async {
             backend.did_close(close_params(&lib)).await;
         })
         .await?;
         let published_again = publications(&messages);
-        assert_eq!(published_again.len(), 1, "{messages:?}");
-        assert_eq!(published_again[0].2, published[0].2);
+        if published_again.len() != 1 {
+            return Err(format!("{messages:?}").into());
+        }
+        if published_again.first().map(|entry| entry.2) != published.first().map(|entry| entry.2) {
+            return Err("closing a modified buffer did not restore the saved diagnostics".into());
+        }
         Ok(())
     })
+}
+
+#[test]
+fn closing_a_dirty_peer_does_not_republish_saved_cards_for_unsaved_text()
+-> Result<(), Box<dyn Error>> {
+    let root = fixture_root()?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
+    let other = uri_from_path(root.join("src/peer.rs")).ok_or("expected file uri")?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        let messages = collect_messages_during(&mut socket, async {
+            for uri in [&lib, &other] {
+                backend.did_open(open_params(uri, 1)).await;
+                backend.did_change(change_params(uri, 2)).await;
+            }
+            backend.did_close(close_params(&other)).await;
+        })
+        .await?;
+        if publications(&messages)
+            .iter()
+            .any(|(_, _, count)| *count > 0)
+        {
+            return Err("saved diagnostics were attributed to unsaved text".into());
+        }
+        let restored = collect_messages_during(&mut socket, async {
+            backend.did_save(save_params(&lib)).await;
+        })
+        .await?;
+        if !publications(&restored)
+            .iter()
+            .any(|(uri, version, count)| uri == lib.as_str() && *version == Some(2) && *count > 0)
+        {
+            return Err("saving the remaining document did not restore its diagnostics".into());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn invalid_configuration_warning_does_not_echo_payload() -> Result<(), Box<dyn Error>> {
+    let config = parse_config(json!({"unsafeReview": {"mode": {"private": "sensitive-value"}}}));
+    let message = config.warnings.first().ok_or("expected a mode warning")?;
+    if !message.contains("mode") || message.contains("sensitive-value") {
+        return Err("expected a field-specific warning without the raw value".into());
+    }
+    Ok(())
 }
 
 /// Diff mode without a base has nothing to compare, which must not look like a
@@ -1867,19 +1933,21 @@ fn diff_mode_without_a_base_reports_a_failed_refresh() -> Result<(), Box<dyn Err
             |backend, socket| {
                 let mut socket = socket;
                 let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
-                assert!(
-                    message_text(&messages, "window/logMessage")
-                        .iter()
-                        .any(|text| text.contains("`mode: \"diff\"` needs `base`")),
-                    "{options}: {messages:?}"
-                );
-                assert!(
-                    message_text(&messages, "window/showMessage")
-                        .iter()
-                        .any(|text| text.contains("not current")),
-                    "{options}: {messages:?}"
-                );
-                assert!(publications(&messages).is_empty(), "{options}");
+                if !message_text(&messages, "window/logMessage")
+                    .iter()
+                    .any(|text| text.contains("`mode: \"diff\"` needs `base`"))
+                {
+                    return Err(format!("{options}: {messages:?}").into());
+                }
+                if !message_text(&messages, "window/showMessage")
+                    .iter()
+                    .any(|text| text.contains("not current"))
+                {
+                    return Err(format!("{options}: {messages:?}").into());
+                }
+                if !publications(&messages).is_empty() {
+                    return Err(format!("{options}").into());
+                }
                 Ok::<(), Box<dyn Error>>(())
             }
         )?;
@@ -1908,12 +1976,12 @@ fn invalid_configuration_is_logged_once_the_client_is_initialized() -> Result<()
                         .is_some_and(|text| text.contains("`mode`"))
                 })
                 .ok_or("an unknown mode should be logged")?;
-            assert_eq!(warning["type"], serde_json::to_value(MessageType::WARNING)?);
-            assert_eq!(
-                publications(&messages).len(),
-                1,
-                "the documented default still reviews the repository"
-            );
+            if warning.get("type") != Some(&serde_json::to_value(MessageType::WARNING)?) {
+                return Err("invalid mode was not logged as a warning".into());
+            }
+            if publications(&messages).len() != 1 {
+                return Err("the documented default still reviews the repository".into());
+            }
             Ok(())
         }
     )
@@ -1931,21 +1999,26 @@ fn disabled_initial_refresh_waits_for_an_explicit_refresh() -> Result<(), Box<dy
                 backend.initialized(InitializedParams {}).await;
             })
             .await?;
-            assert!(
-                !messages.is_empty(),
-                "the trust boundary should still be logged"
-            );
-            assert!(publications(&messages).is_empty());
+            if messages.is_empty() {
+                return Err("the trust boundary should still be logged".into());
+            }
+            if !publications(&messages).is_empty() {
+                return Err(
+                    "unexpected diagnostic publication after disabled initialization".into(),
+                );
+            }
 
             let messages = collect_messages_during(&mut socket, refresh_now(backend)).await?;
-            assert_eq!(publications(&messages).len(), 1);
+            if publications(&messages).len() != 1 {
+                return Err("expected exactly one diagnostic publication".into());
+            }
             Ok(())
         }
     )
 }
 
 #[test]
-fn only_invalid_configuration_values_are_reported() {
+fn only_invalid_configuration_values_are_reported() -> Result<(), String> {
     let config = parse_config(json!({"unsafeReview": {
         "mode": 1,
         "base": 7,
@@ -1954,12 +2027,15 @@ fn only_invalid_configuration_values_are_reported() {
         "refreshOnOpen": "yes",
         "refreshOnSave": 0
     }}));
-    assert_eq!(config.warnings.len(), 6, "{:?}", config.warnings);
-    assert!(
-        config.refresh_on_initialize,
-        "an invalid value keeps the default"
-    );
-    assert_eq!(parse_config(json!({"unsafeReview": []})).warnings.len(), 1);
+    if config.warnings.len() != 6 {
+        return Err(format!("{:?}", config.warnings));
+    }
+    if !config.refresh_on_initialize {
+        return Err("an invalid value keeps the default".to_string());
+    }
+    if parse_config(json!({"unsafeReview": []})).warnings.len() != 1 {
+        return Err("expected one warning for a non-object configuration".to_string());
+    }
     for valid in [
         json!(null),
         json!({}),
@@ -1971,6 +2047,10 @@ fn only_invalid_configuration_values_are_reported() {
         }}),
     ] {
         let config = parse_config(valid);
-        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        if !config.warnings.is_empty() {
+            return Err(format!("{:?}", config.warnings));
+        }
     }
+
+    Ok(())
 }
