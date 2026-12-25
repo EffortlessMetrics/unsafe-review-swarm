@@ -9836,7 +9836,6 @@ fn check_first_pr_markdown_card_identity(
         }
     }
     let (table, witness) = pr_summary_sections(&pr_summary, &pr_summary_path)?;
-    require_pr_summary_owner_group(table, witness, &pr_summary_path, &owners)?;
     require_markdown_top_card_projection(&pr_summary, &pr_summary_path, card_projections)?;
     require_pr_summary_top_card_repair_queue_projection(
         &pr_summary,
@@ -9844,7 +9843,9 @@ fn check_first_pr_markdown_card_identity(
         card_ids,
         repair_queue_projections,
     )?;
-    require_pr_summary_card_table_projection(table, &pr_summary_path, &individuals)?;
+    let table = pr_card_table(table, &pr_summary_path, !card_ids.is_empty())?;
+    require_pr_summary_owner_group(&table, witness, &pr_summary_path, &owners)?;
+    require_pr_summary_card_table_projection(&table, &pr_summary_path, &individuals)?;
     require_pr_summary_witness_plan_projection(witness, &pr_summary_path, &individuals)?;
 
     let witness_plan_path = dir.join("witness-plan.md");
@@ -9965,11 +9966,60 @@ fn pr_summary_sections<'a>(text: &'a str, path: &Path) -> Result<(&'a str, &'a s
     Ok((table.unwrap_or_default(), witness.unwrap_or_default()))
 }
 
-// Count every data row, including Markdown tables without an opening pipe.
-// Canonical rows still have to match the renderer verbatim.
-fn pr_table_rows(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().map(str::trim).filter(|line| {
-        line.contains('|') && !line.starts_with("| ID |") && !line.starts_with("|---|")
+// Count only rows belonging to the generated table. A detached row after a
+// blank line can contain the right text without rendering as a table at all.
+struct PrCardTable<'a> {
+    rows: Vec<&'a str>,
+    has_state_column: bool,
+}
+
+fn pr_card_table<'a>(
+    section: &'a str,
+    path: &Path,
+    has_cards: bool,
+) -> Result<PrCardTable<'a>, String> {
+    const HEADER: &str = "| ID | Class | Proof path | Location | Operation family | Operation | Missing evidence | Route | Next action |";
+    let mut lines = section
+        .lines()
+        .skip(1)
+        .map(str::trim_end)
+        .skip_while(|line| line.is_empty());
+    let invalid = || {
+        format!(
+            "{} must have a contiguous card table with a matching header and delimiter",
+            path.display()
+        )
+    };
+    let Some(header) = lines.next() else {
+        if has_cards {
+            return Err(invalid());
+        }
+        return Ok(PrCardTable {
+            rows: Vec::new(),
+            has_state_column: false,
+        });
+    };
+    let (has_state_column, delimiter) = match header.strip_prefix(HEADER) {
+        Some("") => (false, "|---|---|---|---|---|---|---|---|---|"),
+        Some(" Confirmation state |") => (true, "|---|---|---|---|---|---|---|---|---|---|"),
+        _ => return Err(invalid()),
+    };
+    if lines.next() != Some(delimiter) {
+        return Err(invalid());
+    }
+    let mut rows = Vec::new();
+    for row in lines.by_ref().take_while(|line| !line.is_empty()) {
+        if !row.contains('|') || row.starts_with([' ', '\t']) {
+            return Err(invalid());
+        }
+        rows.push(row);
+    }
+    if lines.any(|line| !line.is_empty()) {
+        return Err(invalid());
+    }
+    Ok(PrCardTable {
+        rows,
+        has_state_column,
     })
 }
 
@@ -10050,14 +10100,14 @@ fn pr_confirmation_label(card: &serde_json::Value) -> Result<Option<String>, Str
 }
 
 fn require_pr_summary_owner_group(
-    table: &str,
+    table: &PrCardTable<'_>,
     witness: &str,
     path: &Path,
     owners: &[&CardProjection],
 ) -> Result<(), String> {
     let count = owners.len();
     check_witness_entries(witness, path)?;
-    let rows = pr_table_rows(table).filter(|row| owner_row(row));
+    let rows = table.rows.iter().copied().filter(|row| owner_row(row));
     let mut entries = witness
         .split("\n- ")
         .filter(|entry| entry.starts_with("(grouped)"))
@@ -10104,7 +10154,7 @@ fn require_pr_summary_owner_group(
         .next()
         .is_some_and(|actual| actual.lines().map(str::trim_end).eq(entry.lines()))
         && entries.next().is_none();
-    if !rows.eq([row.as_str()]) || !matching_entry {
+    if !table.has_state_column || !rows.eq([row.as_str()]) || !matching_entry {
         return Err(format!(
             "{} must have one matching owner-contract group in both the card table and witness plan for {count} obligations",
             path.display()
@@ -10114,16 +10164,16 @@ fn require_pr_summary_owner_group(
 }
 
 fn require_pr_summary_card_table_projection(
-    text: &str,
+    table: &PrCardTable<'_>,
     path: &Path,
     card_projections: &[&CardProjection],
 ) -> Result<(), String> {
-    let rows = pr_table_rows(text)
+    let rows = table
+        .rows
+        .iter()
+        .copied()
         .filter(|row| !owner_row(row))
         .collect::<Vec<_>>();
-    let has_state_column = text.lines().any(|line| {
-        line.trim().starts_with("| ID |") && line.trim().ends_with("| Confirmation state |")
-    });
     for card in card_projections {
         let card_id = &card.id;
         let mut expected = format!(
@@ -10143,7 +10193,7 @@ fn require_pr_summary_card_table_projection(
         if let Some(label) = &card.confirmation_label {
             expected.push_str(&format!(" {label} |"));
         }
-        if card.confirmation_label.is_some() != has_state_column
+        if card.confirmation_label.is_some() != table.has_state_column
             || !rows.contains(&expected.as_str())
         {
             return Err(format!(
@@ -12042,6 +12092,8 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
         let owners = cards.iter().collect::<Vec<_>>();
         let sample = concat!(
             "## Card table\n\n",
+            "| ID | Class | Proof path | Location | Operation family | Operation | Missing evidence | Route | Next action | Confirmation state |\n",
+            "|---|---|---|---|---|---|---|---|---|---|\n",
             "| (grouped) | owner_contract | — | src/lib.rs:1, src/lib.rs:2, src/lib.rs:3 and 1 more | `unsafe_declaration` | 4 owner-contract obligations across 4 unsafe declaration sites — see `cards.json` for full list | — | — | — | — |\n\n",
             "## Witness plan\n\n",
             "- (grouped) 4 owner-contract obligations across 4 unsafe declaration sites — see `cards.json` for full list\n",
@@ -12051,7 +12103,12 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
         let path = Path::new("pr-summary.md");
         let check = |text: &str| {
             let (table, witness) = pr_summary_sections(text, path)?;
-            require_pr_summary_owner_group(table, witness, path, &owners)
+            require_pr_summary_owner_group(
+                &pr_card_table(table, path, true)?,
+                witness,
+                path,
+                &owners,
+            )
         };
         check(sample)?;
         check(&sample.replace("full list\n", "full list  \n"))?;
@@ -12070,7 +12127,12 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             err_text(check(&sample.replace(marker, &extra)))?;
         }
         let (table, witness) = pr_summary_sections(sample, path)?;
-        err_text(require_pr_summary_owner_group(table, witness, path, &[]))?;
+        err_text(require_pr_summary_owner_group(
+            &pr_card_table(table, path, true)?,
+            witness,
+            path,
+            &[],
+        ))?;
         Ok(())
     }
 
@@ -12292,6 +12354,30 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
 
                 check_first_pr_artifacts(&bundle).map_err(|err| format!("{name}: {err}"))?;
 
+                if name == "one-owner" {
+                    let header = "| ID | Class | Proof path | Location | Operation family | Operation | Missing evidence | Route | Next action | Confirmation state |\n";
+                    let delimiter = "|---|---|---|---|---|---|---|---|---|---|\n";
+                    for (old, new) in [
+                        (delimiter, ""),
+                        (header, ""),
+                        (header, "| ID | Other | Confirmation state |\n"),
+                        (delimiter, "|---|---|\n"),
+                        (delimiter, "\n|---|---|---|---|---|---|---|---|---|---|\n"),
+                        ("| (grouped)", "\n| (grouped)"),
+                        ("| (grouped)", "    | (grouped)"),
+                    ] {
+                        let changed = summary.replacen(old, new, 1);
+                        if changed == summary {
+                            return Err(format!("missing mutation target {old}"));
+                        }
+                        write_file(&summary_path, &changed)?;
+                        let err = err_text(check_first_pr_artifacts(&bundle))?;
+                        if !err.contains("card table") {
+                            return Err(format!("unrelated verification failure: {err}"));
+                        }
+                    }
+                    write_file(&summary_path, &summary)?;
+                }
                 if name == "mixed" {
                     verify_generated_summary_variants(&bundle, &summary)?;
                 }

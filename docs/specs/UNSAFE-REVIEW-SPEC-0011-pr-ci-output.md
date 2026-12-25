@@ -405,7 +405,10 @@ witness route summary
   the confirmation state from each card's `confirmation_cue`. A single
   non-reproduction keeps its qualification. Older bundles without this field
   omit these labels. Reject conflicting or duplicate rows, groups and routes
-  even with alternate table spacing or list markers. LF and CRLF are equivalent.
+  even with alternate table spacing or list markers. A nonempty summary requires
+  one card table with its matching header, adjacent delimiter and contiguous
+  data rows. A zero-card packet may omit the table. LF and CRLF are equivalent
+  in the PR summary.
 receipt audit cue pointing to `receipt-audit.md`
   cue must say saved receipt metadata only and that no witness was run
 artifact links or paths
