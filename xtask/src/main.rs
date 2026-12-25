@@ -17804,11 +17804,15 @@ Snapshot reports:
     {
         let dir = first_pr_identity_fixture("unsafe-review-policy-new-gaps")?;
         mutate_json_fixture(&dir.join("cards.json"), |cards| {
-            cards["summary"]["new_gaps"] = serde_json::json!(0);
+            *cards
+                .pointer_mut("/summary/new_gaps")
+                .ok_or("fixture has no new_gaps")? = serde_json::json!(0);
             Ok(())
         })?;
         let err = finish_first_pr_identity_error(&dir)?;
-        assert!(err.contains("policy-report.json summary.new_gaps"), "{err}");
+        if !err.contains("policy-report.json summary.new_gaps") {
+            return Err(format!("expected a policy movement mismatch, got {err}"));
+        }
         Ok(())
     }
 
@@ -20194,7 +20198,9 @@ Snapshot reports:
             fs::write(&path, summary.replacen(prefix, &duplicate, 1))
                 .map_err(|err| format!("write {} failed: {err}", path.display()))?;
             let err = finish_first_pr_identity_error(&dir)?;
-            assert!(err.contains(expected), "{err}");
+            if !err.contains(expected) {
+                return Err(format!("expected {expected} for {prefix}, got {err}"));
+            }
         }
         Ok(())
     }
@@ -20224,7 +20230,11 @@ Snapshot reports:
             fs::write(&path, summary.replacen(marker, changed, 1))
                 .map_err(|err| format!("write {} failed: {err}", path.display()))?;
             let err = check_first_pr_artifacts(&dir).err().unwrap_or_default();
-            assert!(err.contains(expected), "{marker}: {err}");
+            if !err.contains(expected) {
+                return Err(format!(
+                    "expected {expected} after changing {marker}, got {err}"
+                ));
+            }
         }
         fs::write(
             &path,

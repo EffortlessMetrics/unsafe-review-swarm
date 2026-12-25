@@ -11312,6 +11312,7 @@ fn reject_json_positive_overclaims(path: &Path, value: &serde_json::Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn err_text<T>(result: Result<T, String>) -> Result<String, String> {
         match result {
@@ -11975,11 +11976,166 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
         Ok(())
     }
 
+    fn with_bundle_dir(
+        name: &str,
+        run: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| format!("system clock before UNIX_EPOCH: {err}"))?
+            .as_nanos();
+        let id = std::process::id();
+        let root = std::env::temp_dir().join(format!("unsafe-review-bundle-{name}-{id}-{nanos}"));
+        fs::create_dir(&root).map_err(|err| format!("create {}: {err}", root.display()))?;
+        let result = run(&root);
+        let cleanup =
+            fs::remove_dir_all(&root).map_err(|err| format!("remove {}: {err}", root.display()));
+        result.and(cleanup)
+    }
+
+    fn write_file(path: &Path, text: &str) -> Result<(), String> {
+        let parent = path.parent().ok_or("file has no parent directory")?;
+        fs::create_dir_all(parent)
+            .and_then(|()| fs::write(path, text))
+            .map_err(|err| format!("write {} failed: {err}", path.display()))
+    }
+
+    /// Render a bundle with the real producer. Samples written by hand cannot
+    /// show that the verifier and the renderer have drifted apart.
+    fn render_first_pr_bundle(root: &Path, diff: &Path, out: &Path) -> Result<(), String> {
+        let args = [
+            "unsafe-review".to_string(),
+            "first-pr".to_string(),
+            "--root".to_string(),
+            root.display().to_string(),
+            "--diff".to_string(),
+            diff.display().to_string(),
+            "--out-dir".to_string(),
+            out.display().to_string(),
+        ];
+        unsafe_review_cli::run(args).map_err(|err| err.to_string())
+    }
+
     #[test]
-    fn actionability_matches_witness_mismatch_cards() {
-        assert!(class_is_actionable("witness_mismatch"));
-        assert!(!class_is_actionable("guarded_and_witnessed"));
-        assert!(!class_is_actionable("not_a_class"));
+    fn verifier_accepts_real_bundles_with_context_and_owner_cards() -> Result<(), String> {
+        const OPERATION: &str = "pub fn read(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n";
+        const OWNERS: &str = "pub unsafe fn a() {}\npub unsafe fn b() {}\npub unsafe trait T {}\nunsafe impl T for u8 {}\n";
+        let added = |source: &str| {
+            let lines = source.lines().map(|line| format!("+{line}\n"));
+            let count = source.lines().count();
+            format!("@@ -0,0 +1,{count} @@\n{}", lines.collect::<String>())
+        };
+        let mixed = format!("{OPERATION}{OWNERS}");
+        // The operation is only context here: the diff adds the comment above it.
+        let context = OPERATION.replace("    unsafe", "    // note\n    unsafe");
+        let context_hunk = "@@ -1,3 +1,4 @@\n pub fn read(p: *const u8) -> u8 {\n+    // note\n     unsafe { *p }\n }\n";
+        // name, source, hunk, new gaps, open gaps, grouped owner cards
+        let cases = [
+            (
+                "context",
+                context.as_str(),
+                context_hunk.to_string(),
+                0,
+                1,
+                0,
+            ),
+            ("operation", OPERATION, added(OPERATION), 1, 1, 0),
+            (
+                "one-owner",
+                "pub unsafe fn a() {}\n",
+                added("pub unsafe fn a() {}\n"),
+                1,
+                1,
+                1,
+            ),
+            ("mixed", mixed.as_str(), added(&mixed), 5, 5, 4),
+        ];
+        for (name, source, hunk, new_gaps, open_gaps, owners) in cases {
+            with_bundle_dir(name, |dir| {
+                write_file(
+                    &dir.join("Cargo.toml"),
+                    "[package]\nname = \"toy\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+                )?;
+                write_file(&dir.join("src/lib.rs"), source)?;
+                let diff = dir.join("change.diff");
+                write_file(
+                    &diff,
+                    &format!(
+                        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n{hunk}"
+                    ),
+                )?;
+                let bundle = dir.join("bundle");
+                render_first_pr_bundle(dir, &diff, &bundle)?;
+
+                // Guard the scenario itself, so a detector change cannot hollow it out.
+                let cards = crate::parse_json_file(&bundle.join("cards.json"))?;
+                for (field, expected) in
+                    [("new_gaps", new_gaps), ("open_actionable_gaps", open_gaps)]
+                {
+                    let actual = cards
+                        .pointer(&format!("/summary/{field}"))
+                        .and_then(serde_json::Value::as_u64);
+                    if actual != Some(expected) {
+                        return Err(format!(
+                            "{name}: expected {field}={expected}, got {actual:?}"
+                        ));
+                    }
+                }
+                let summary_path = bundle.join("pr-summary.md");
+                let summary = crate::read_to_string(&summary_path)?;
+                let group = format!("- (grouped) {owners} owner-contract obligation");
+                if summary.contains(&group) != (owners > 0) {
+                    return Err(format!(
+                        "{name}: expected {owners} grouped owner obligations"
+                    ));
+                }
+
+                check_first_pr_artifacts(&bundle).map_err(|err| format!("{name}: {err}"))?;
+
+                // Grouping must not hide owner cards the summary fails to account for.
+                if owners > 0 {
+                    let wrong = format!("- (grouped) {} owner-contract obligation", owners + 1);
+                    write_file(&summary_path, &summary.replace(&group, &wrong))?;
+                    let err = err_text(check_first_pr_artifacts(&bundle))?;
+                    if !err.contains("one matching owner-contract group") {
+                        return Err(format!("{name}: unrelated verification failure: {err}"));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_accepts_real_witness_mismatch_bundle() -> Result<(), String> {
+        let root = crate::workspace_path("fixtures/witness_mismatch_tool");
+        with_bundle_dir("mismatch", |out| {
+            render_first_pr_bundle(&root, Path::new("change.diff"), out)?;
+            let cards = crate::parse_json_file(&out.join("cards.json"))?;
+            if cards
+                .pointer("/cards/0/class")
+                .and_then(serde_json::Value::as_str)
+                != Some("witness_mismatch")
+            {
+                return Err("the fixture must produce a witness_mismatch card".to_string());
+            }
+            check_first_pr_artifacts(out)
+        })
+    }
+
+    #[test]
+    fn actionability_matches_witness_mismatch_cards() -> Result<(), String> {
+        for (class, expected) in [
+            ("witness_mismatch", true),
+            ("guarded_and_witnessed", false),
+            ("not_a_class", false),
+        ] {
+            if class_is_actionable(class) != expected {
+                return Err(format!("expected actionable={expected} for {class}"));
+            }
+        }
+        Ok(())
     }
 
     fn minimal_comment_card_projection(
