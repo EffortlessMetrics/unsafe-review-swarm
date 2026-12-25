@@ -23,13 +23,24 @@ pub(super) fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
 /// through here before it is used as a map key. URIs that do not name an
 /// absolute local path are returned unchanged.
 pub(super) fn canonical_document_uri(uri: Uri) -> Uri {
-    if !uri.scheme().as_str().eq_ignore_ascii_case("file") {
-        return uri;
-    }
-    uri_to_path(&uri)
-        .filter(|path| path.is_absolute())
+    local_document_path(&uri)
         .and_then(uri_from_path)
         .unwrap_or(uri)
+}
+
+pub(super) fn local_document_path(uri: &Uri) -> Option<PathBuf> {
+    // File-path conversion can discard the authority on Unix, and the
+    // query or fragment on every platform. Preserve those document keys.
+    if !uri.scheme().as_str().eq_ignore_ascii_case("file")
+        || uri
+            .authority()
+            .is_some_and(|authority| !authority.as_str().is_empty())
+        || uri.query().is_some()
+        || uri.fragment().is_some()
+    {
+        return None;
+    }
+    uri_to_path(uri).filter(|path| path.is_absolute())
 }
 
 #[cfg(test)]
@@ -74,6 +85,25 @@ mod tests {
             Some("path with spaces.rs")
         );
         assert!(!path.to_string_lossy().contains("%20"));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_document_uri_preserves_remote_and_virtual_file_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local = uri_from_path(std::env::current_dir()?.join("src/lib.rs")).ok_or("file URI")?;
+        for spelling in [
+            local
+                .as_str()
+                .replacen("file:///", "file://editor.example/", 1),
+            format!("{}?revision=old", local.as_str()),
+            format!("{}#preview", local.as_str()),
+        ] {
+            let other: tower_lsp_server::ls_types::Uri = spelling.parse()?;
+            if other == local || canonical_document_uri(other.clone()) != other {
+                return Err(format!("file URI lost its identity: {spelling}").into());
+            }
+        }
         Ok(())
     }
 

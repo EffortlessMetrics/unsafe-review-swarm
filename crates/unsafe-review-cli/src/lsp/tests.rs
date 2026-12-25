@@ -1570,6 +1570,13 @@ fn open_params(uri: &Uri, version: i32) -> DidOpenTextDocumentParams {
     }
 }
 
+fn saved_open(uri: &Uri, version: i32) -> Result<DidOpenTextDocumentParams, Box<dyn Error>> {
+    let path = super::uri::uri_to_path(uri).ok_or("expected a local fixture path")?;
+    let mut opened = open_params(uri, version);
+    opened.text_document.text = fs::read_to_string(path)?;
+    Ok(opened)
+}
+
 fn change_params(uri: &Uri, version: i32) -> DidChangeTextDocumentParams {
     DidChangeTextDocumentParams {
         text_document: VersionedTextDocumentIdentifier {
@@ -1638,8 +1645,9 @@ fn assert_uri_spelling_reaches_cards(client_uri: &str) -> Result<(), Box<dyn Err
     }
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
+        let open = saved_open(&uri, 3)?;
         let messages = collect_messages_during(&mut socket, async {
-            backend.did_open(open_params(&uri, 3)).await;
+            backend.did_open(open).await;
             refresh_now(backend).await;
         })
         .await?;
@@ -1769,8 +1777,9 @@ fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Erro
         }
 
         for uri in [&other, &lib] {
+            let open = saved_open(uri, 1)?;
             let messages = collect_messages_during(&mut socket, async {
-                backend.did_open(open_params(uri, 1)).await;
+                backend.did_open(open).await;
                 backend.did_close(close_params(uri)).await;
             })
             .await?;
@@ -1779,9 +1788,10 @@ fn closing_an_unmodified_document_keeps_diagnostics() -> Result<(), Box<dyn Erro
             }
         }
 
+        let open = saved_open(&other, 1)?;
         // An edit that was saved leaves nothing unsaved to discard either.
         let messages = collect_messages_during(&mut socket, async {
-            backend.did_open(open_params(&other, 1)).await;
+            backend.did_open(open).await;
             backend.did_change(change_params(&other, 2)).await;
             backend.did_save(save_params(&other)).await;
         })
@@ -1809,8 +1819,9 @@ fn closing_an_unmodified_document_keeps_the_in_flight_refresh() -> Result<(), Bo
     let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
+        let open = saved_open(&lib, 5)?;
         let messages = collect_messages_during(&mut socket, async {
-            backend.did_open(open_params(&lib, 5)).await;
+            backend.did_open(open).await;
             // The refresh is polled first and suspends in its blocking scan
             // before the close is handled.
             join(refresh_now(backend), backend.did_close(close_params(&lib))).await;
@@ -1841,9 +1852,10 @@ fn closing_a_modified_document_reviews_saved_files_again() -> Result<(), Box<dyn
     let lib = uri_from_path(root.join("src/lib.rs")).ok_or("expected file uri")?;
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
+        let open = saved_open(&lib, 1)?;
         let messages = collect_messages_during(&mut socket, async {
             refresh_now(backend).await;
-            backend.did_open(open_params(&lib, 1)).await;
+            backend.did_open(open).await;
             backend.did_change(change_params(&lib, 2)).await;
         })
         .await?;
@@ -1878,9 +1890,13 @@ fn closing_a_dirty_peer_does_not_republish_saved_cards_for_unsaved_text()
     let other = uri_from_path(root.join("src/peer.rs")).ok_or("expected file uri")?;
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
+        let opens = [
+            (&lib, saved_open(&lib, 1)?),
+            (&other, open_params(&other, 1)),
+        ];
         let messages = collect_messages_during(&mut socket, async {
-            for uri in [&lib, &other] {
-                backend.did_open(open_params(uri, 1)).await;
+            for (uri, opened) in opens {
+                backend.did_open(opened).await;
                 backend.did_change(change_params(uri, 2)).await;
             }
             backend.did_close(close_params(&other)).await;
@@ -1904,6 +1920,117 @@ fn closing_a_dirty_peer_does_not_republish_saved_cards_for_unsaved_text()
         }
         Ok(())
     })
+}
+
+#[test]
+fn editing_during_publication_cancels_the_remaining_diagnostic_batches()
+-> Result<(), Box<dyn Error>> {
+    let (root, output) = fixture_output("mixed_source_roles")?;
+    let by_uri = diagnostics_by_uri(&root, &output);
+    if by_uri.len() < 3 {
+        return Err("the backpressure scenario needs at least three document batches".into());
+    }
+    let changed = by_uri.keys().next_back().ok_or("last document")?.clone();
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        backend.did_open(saved_open(&changed, 1)?).await;
+        // Let the bounded socket fill. After its first notification, stop
+        // polling the refresh until the editor has sent version 2 and the
+        // server has cleared its stale results.
+        let mut refresh = std::pin::pin!(refresh_now(backend));
+        let first = tokio::time::timeout(HANG_GUARD, select(socket.next(), refresh.as_mut()))
+            .await
+            .map_err(|error| format!("refresh did not produce diagnostics: {error}"))?;
+        let Either::Left((Some(message), _)) = first else {
+            return Err("the multi-document refresh did not pause for the client".into());
+        };
+        if publications(&[message])
+            .iter()
+            .all(|(_, _, count)| *count == 0)
+        {
+            return Err("expected a diagnostic batch before the edit".into());
+        }
+        let invalidated =
+            collect_messages_during(&mut socket, backend.did_change(change_params(&changed, 2)))
+                .await?;
+        if !publications(&invalidated)
+            .iter()
+            .any(|(uri, version, count)| {
+                uri == changed.as_str() && *version == Some(2) && *count == 0
+            })
+        {
+            return Err("the edit did not clear the old diagnostics".into());
+        }
+        let remaining = collect_messages_during(&mut socket, refresh.as_mut()).await?;
+        if publications(&remaining)
+            .iter()
+            .any(|(_, _, count)| *count > 0)
+        {
+            return Err(
+                "a superseded refresh published after the editor cleared its results".into(),
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn saving_during_a_refresh_cannot_publish_the_earlier_disk_snapshot() -> Result<(), Box<dyn Error>>
+{
+    let (root, output) = fixture_output("mixed_source_roles")?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("library URI")?;
+    let peer = uri_from_path(root.join("examples/demo.rs")).ok_or("peer URI")?;
+    let diagnostics = diagnostics_by_uri(&root, &output);
+    let saved = diagnostics
+        .get(&lib)
+        .and_then(|items| items.first())
+        .ok_or("library diagnostic")?;
+    lsp_scenario!(
+        &root,
+        Some(json!({"unsafeReview": {"refreshOnSave": false}})),
+        |backend, socket| {
+            let mut socket = socket;
+            let open_lib = saved_open(&lib, 1)?;
+            let open_peer = saved_open(&peer, 1)?;
+            let messages = collect_messages_during(&mut socket, async {
+                backend.did_open(open_lib).await;
+                backend.did_open(open_peer).await;
+                backend.did_change(change_params(&lib, 2)).await;
+                // The first future starts a disk scan with unsaved version 2.
+                // A save clears the dirty flag without incrementing that version.
+                join(refresh_now(backend), backend.did_save(save_params(&lib))).await;
+            })
+            .await?;
+            let published = publications(&messages);
+            if published
+                .iter()
+                .any(|(uri, _, n)| uri == lib.as_str() && *n > 0)
+                || packet_arguments_at(backend, &lib, saved).await?.is_some()
+            {
+                return Err(
+                    "a save during analysis re-enabled pre-save diagnostics or actions".into(),
+                );
+            }
+            if !published
+                .iter()
+                .any(|(uri, _, n)| uri == peer.as_str() && *n > 0)
+            {
+                return Err("a clean peer should still get the refresh".into());
+            }
+            let restored = collect_messages_during(&mut socket, refresh_now(backend)).await?;
+            if !publications(&restored)
+                .iter()
+                .any(|(uri, v, n)| uri == lib.as_str() && *v == Some(2) && *n > 0)
+                || packet_arguments_at(backend, &lib, saved).await?.is_none()
+            {
+                return Err(
+                    "a scan started after the save must restore current actions and diagnostics"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+    )
 }
 
 async fn packet_arguments_at(
@@ -1954,6 +2081,101 @@ async fn request_packet(
 }
 
 #[test]
+fn saved_buffer_comparison_respects_line_endings_and_local_source_boundaries()
+-> Result<(), Box<dyn Error>> {
+    use super::state::opened_with_edits;
+    let root = fixture_root()?;
+    let lib = root.join("src/lib.rs");
+    let uri = uri_from_path(&lib).ok_or("source uri")?;
+    let lf = fs::read_to_string(&lib)?.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    if opened_with_edits(&root, &uri, &lf) || opened_with_edits(&root, &uri, &crlf) {
+        return Err("CRLF and LF should identify the same saved source".into());
+    }
+    let missing = uri_from_path(root.join("src/missing.rs")).ok_or("missing uri")?;
+    if !opened_with_edits(&root, &uri, &format!("{lf}\n"))
+        || !opened_with_edits(&root, &missing, "")
+    {
+        return Err("a new line or a missing file must withhold saved diagnostics".into());
+    }
+    for spelling in [
+        uri.as_str()
+            .replacen("file:///", "file://example.invalid/", 1),
+        format!("{}?revision=x", uri.as_str()),
+        format!("{}#preview", uri.as_str()),
+        uri.as_str().replacen("file:", "git:", 1),
+    ] {
+        if opened_with_edits(&root, &spelling.parse()?, "different") {
+            return Err("a virtual editor buffer was compared with a local file".into());
+        }
+    }
+    let sibling = fixture_root_named("mixed_source_roles")?;
+    if opened_with_edits(&sibling, &uri, "different") {
+        return Err("read a document outside this workspace".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_a_restored_buffer_withholds_only_its_saved_results() -> Result<(), Box<dyn Error>> {
+    let (root, output) = fixture_output("mixed_source_roles")?;
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("library URI")?;
+    let peer = uri_from_path(root.join("examples/demo.rs")).ok_or("peer URI")?;
+    let diagnostics = diagnostics_by_uri(&root, &output);
+    let first = |uri: &Uri| {
+        diagnostics
+            .get(uri)
+            .and_then(|list| list.first())
+            .ok_or("missing diagnostic")
+    };
+    let saved = first(&lib)?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        collect_messages_during(&mut socket, refresh_now(backend)).await?;
+        let original = packet_arguments_at(backend, &lib, saved)
+            .await?
+            .ok_or("missing saved command")?;
+        // A restarted server can receive an edited buffer before any didChange.
+        let mut opened = open_params(&lib, 7);
+        opened.text_document.text = "fn unsaved() {}".to_string();
+        let messages = collect_messages_during(&mut socket, backend.did_open(opened)).await?;
+        if publications(&messages) != vec![(lib.as_str().to_string(), Some(7), 0)]
+            || packet_arguments_at(backend, &lib, saved).await?.is_some()
+            || request_packet(backend, &original)
+                .await?
+                .get("error")
+                .and_then(Value::as_str)
+                != Some("action_unavailable")
+        {
+            return Err("restoring a dirty buffer kept cached results or commands".into());
+        }
+        let retained = packet_arguments_at(backend, &peer, first(&peer)?)
+            .await?
+            .ok_or("cleared the clean peer")?;
+        if !request_packet(backend, &retained).await?.is_string() {
+            return Err("unrelated saved commands must remain available".into());
+        }
+        let refreshed = collect_messages_during(&mut socket, refresh_now(backend)).await?;
+        if publications(&refreshed)
+            .iter()
+            .any(|(uri, _, count)| uri == lib.as_str() && *count > 0)
+            || packet_arguments_at(backend, &lib, saved).await?.is_some()
+        {
+            return Err("workspace refresh re-enabled restored buffer's saved results".into());
+        }
+        let restored =
+            collect_messages_during(&mut socket, backend.did_close(close_params(&lib))).await?;
+        if !publications(&restored)
+            .iter()
+            .any(|(uri, version, count)| uri == lib.as_str() && version.is_none() && *count > 0)
+        {
+            return Err("discarding restored text should restore saved diagnostics".into());
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_current_peer_cannot_replay_a_withheld_document_command() -> Result<(), Box<dyn Error>> {
     let (root, output) = fixture_output("mixed_source_roles")?;
     let diagnostics = diagnostics_by_uri(&root, &output);
@@ -1968,9 +2190,11 @@ fn a_current_peer_cannot_replay_a_withheld_document_command() -> Result<(), Box<
     let saved = at(&lib)?;
     lsp_scenario!(&root, None, |backend, socket| {
         let mut socket = socket;
+        let open_lib = saved_open(&lib, 1)?;
+        let open_peer = saved_open(&peer, 1)?;
         collect_messages_during(&mut socket, async {
-            backend.did_open(open_params(&lib, 1)).await;
-            backend.did_open(open_params(&peer, 1)).await;
+            backend.did_open(open_lib).await;
+            backend.did_open(open_peer).await;
             refresh_now(backend).await;
         })
         .await?;

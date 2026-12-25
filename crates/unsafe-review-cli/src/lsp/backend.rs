@@ -8,7 +8,7 @@ use tower_lsp_server::ls_types::{
     CodeActionOrCommand, CodeActionParams, Diagnostic, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     ExecuteCommandParams, Hover, HoverParams, InitializeParams, InitializeResult,
-    InitializedParams, MessageType, TextDocumentContentChangeEvent, Uri,
+    InitializedParams, MessageType, Uri,
 };
 use tower_lsp_server::{Client, LanguageServer};
 use unsafe_review_core::AnalyzeOutput;
@@ -21,7 +21,7 @@ use super::capabilities::{root_from_initialize_params, server_capabilities};
 use super::config::{LspConfig, parse_config, should_refresh_on_change};
 use super::diagnostics::{canonical_request_diagnostics, diagnostic_card_id};
 use super::hover::hover_for;
-use super::state::DocumentStore;
+use super::state::{DocumentStore, opened_with_edits};
 use super::uri::canonical_document_uri;
 use super::{CMD_OPEN_TEST, CMD_PACKET, CMD_REFRESH, CMD_WITNESS_COMMAND, CMD_WITNESS_ROUTE};
 
@@ -116,11 +116,32 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.documents.lock().await.upsert(
-            canonical_document_uri(params.text_document.uri),
-            params.text_document.text,
-            params.text_document.version,
-        );
+        let uri = canonical_document_uri(params.text_document.uri);
+        let version = params.text_document.version;
+        let root = self.root.lock().await.clone();
+        let clear = {
+            // Serialize document events while the blocking worker verifies the
+            // initial text. A later edit or save must win over this open.
+            let mut documents = self.documents.lock().await;
+            let key = uri.clone();
+            let unsaved = tokio::task::spawn_blocking(move || {
+                opened_with_edits(&root, &key, &params.text_document.text)
+            })
+            .await
+            .unwrap_or(true);
+            documents.upsert(uri.clone(), version, unsaved);
+            if unsaved {
+                self.live_snapshot.lock().await.diagnostics.remove(&uri);
+                self.last_diagnostic_uris.lock().await.remove(&uri)
+            } else {
+                false
+            }
+        };
+        if clear {
+            self.client
+                .publish_diagnostics(uri, Vec::new(), Some(version))
+                .await;
+        }
         if self.config.lock().await.refresh_on_open {
             self.refresh().await;
         }
@@ -131,14 +152,12 @@ impl LanguageServer for Backend {
         let version = params.text_document.version;
         {
             let mut documents = self.documents.lock().await;
-            if let Some(TextDocumentContentChangeEvent { text, .. }) =
-                params.content_changes.into_iter().next()
-            {
-                documents.upsert(uri.clone(), text, version);
-            } else {
+            if params.content_changes.is_empty() {
                 documents.update_version(&uri, version);
+                documents.set_unsaved(&uri, true);
+            } else {
+                documents.upsert(uri.clone(), version, true);
             }
-            documents.set_unsaved(&uri, true);
         }
         self.mark_diagnostics_stale().await;
         let refresh_on_change = {
