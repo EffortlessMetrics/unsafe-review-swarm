@@ -158,10 +158,10 @@ fn diagnostic_for_card_carries_card_id_and_trust_boundary() -> Result<(), Box<dy
         .flatten()
         .next()
         .ok_or("expected diagnostic")?;
-    assert_eq!(
-        diagnostic_card_id(diagnostic),
-        Some(output.cards[0].id.0.clone())
-    );
+    let first = output.cards.first().ok_or("expected a fixture card")?;
+    if diagnostic_card_id(diagnostic) != Some(first.id.0.as_str()) {
+        return Err("the live diagnostic must identify the projected card".into());
+    }
     assert!(
         diagnostic
             .data
@@ -237,7 +237,7 @@ fn live_diagnostic_projects_the_canonical_editor_diagnostic() -> Result<(), Box<
     let live = diagnostics
         .values()
         .flatten()
-        .find(|diagnostic| diagnostic_card_id(diagnostic).as_deref() == Some(&canonical.card_id))
+        .find(|diagnostic| diagnostic_card_id(diagnostic) == Some(canonical.card_id.as_str()))
         .ok_or("expected live diagnostic")?;
     let data = live
         .data
@@ -1901,6 +1901,136 @@ fn closing_a_dirty_peer_does_not_republish_saved_cards_for_unsaved_text()
             .any(|(uri, version, count)| uri == lib.as_str() && *version == Some(2) && *count > 0)
         {
             return Err("saving the remaining document did not restore its diagnostics".into());
+        }
+        Ok(())
+    })
+}
+
+async fn packet_arguments_at(
+    backend: &Backend,
+    uri: &Uri,
+    diagnostic: &tower_lsp_server::ls_types::Diagnostic,
+) -> Result<Option<EditorActionArguments>, Box<dyn Error>> {
+    let actions = backend
+        .code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: diagnostic.range,
+            context: CodeActionContext {
+                diagnostics: vec![diagnostic.clone()],
+                ..Default::default()
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .await?
+        .unwrap_or_default();
+    for action in actions {
+        let command = match action {
+            CodeActionOrCommand::Command(command) => Some(command),
+            CodeActionOrCommand::CodeAction(action) => action.command,
+        };
+        if let Some(command) = command.filter(|command| command.command == CMD_PACKET) {
+            let args = command.arguments.ok_or("missing packet arguments")?;
+            return Ok(Some(serde_json::from_value(
+                args.first().ok_or("empty packet arguments")?.clone(),
+            )?));
+        }
+    }
+    Ok(None)
+}
+
+async fn request_packet(
+    backend: &Backend,
+    arguments: &EditorActionArguments,
+) -> Result<Value, Box<dyn Error>> {
+    backend
+        .execute_command(ExecuteCommandParams {
+            command: CMD_PACKET.to_string(),
+            arguments: vec![serde_json::to_value(arguments)?],
+            work_done_progress_params: Default::default(),
+        })
+        .await?
+        .ok_or_else(|| "missing command response".into())
+}
+
+#[test]
+fn a_current_peer_cannot_replay_a_withheld_document_command() -> Result<(), Box<dyn Error>> {
+    let (root, output) = fixture_output("mixed_source_roles")?;
+    let diagnostics = diagnostics_by_uri(&root, &output);
+    let lib = uri_from_path(root.join("src/lib.rs")).ok_or("library URI")?;
+    let peer = uri_from_path(root.join("examples/demo.rs")).ok_or("peer URI")?;
+    let at = |uri: &Uri| {
+        diagnostics
+            .get(uri)
+            .and_then(|list| list.first())
+            .ok_or("missing fixture diagnostic")
+    };
+    let saved = at(&lib)?;
+    lsp_scenario!(&root, None, |backend, socket| {
+        let mut socket = socket;
+        collect_messages_during(&mut socket, async {
+            backend.did_open(open_params(&lib, 1)).await;
+            backend.did_open(open_params(&peer, 1)).await;
+            refresh_now(backend).await;
+        })
+        .await?;
+        let original = packet_arguments_at(backend, &lib, saved)
+            .await?
+            .ok_or("missing saved packet")?;
+        if !request_packet(backend, &original).await?.is_string() {
+            return Err("saved packet should be available".into());
+        }
+        collect_messages_during(&mut socket, async {
+            backend.did_change(change_params(&lib, 2)).await;
+            backend.did_change(change_params(&peer, 2)).await;
+            backend.did_close(close_params(&peer)).await;
+        })
+        .await?;
+        if request_packet(backend, &original)
+            .await?
+            .get("error")
+            .and_then(Value::as_str)
+            != Some("stale_analysis")
+        {
+            return Err("old commands must keep the stale-analysis response".into());
+        }
+        if packet_arguments_at(backend, &lib, saved).await?.is_some() {
+            return Err("a cached diagnostic re-enabled a withheld action".into());
+        }
+        if backend
+            .hover(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: lib.clone() },
+                    position: saved.range.start,
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .await?
+            .is_some()
+        {
+            return Err("saved hover leaked into an unsaved document".into());
+        }
+        let mut current = packet_arguments_at(backend, &peer, at(&peer)?)
+            .await?
+            .ok_or("missing unaffected peer action")?;
+        if !request_packet(backend, &current).await?.is_string() {
+            return Err("a peer's current action should remain available".into());
+        }
+        current.card_id = original.card_id;
+        if request_packet(backend, &current)
+            .await?
+            .get("error")
+            .and_then(Value::as_str)
+            != Some("action_unavailable")
+        {
+            return Err("a current workspace identity replayed an unsaved card".into());
+        }
+        collect_messages_during(&mut socket, backend.did_save(save_params(&lib))).await?;
+        let restored = packet_arguments_at(backend, &lib, saved)
+            .await?
+            .ok_or("missing restored action")?;
+        if !request_packet(backend, &restored).await?.is_string() {
+            return Err("saving should restore the card action".into());
         }
         Ok(())
     })

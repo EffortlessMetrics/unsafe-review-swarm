@@ -231,6 +231,8 @@ not substitute a repo scan.
 - Analysis and diagnostics are installed and read as one live snapshot. A
   refreshing, failed, changed, or superseded snapshot is not executable; full
   analysis identity must match before current card capability is resolved.
+  A command also requires a current diagnostic for its card. An identity from
+  a saved peer cannot make an unsaved document's withheld card executable.
 
 ## Execute command contract
 

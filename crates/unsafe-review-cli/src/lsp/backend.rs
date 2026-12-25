@@ -19,7 +19,7 @@ use super::actions::{
 };
 use super::capabilities::{root_from_initialize_params, server_capabilities};
 use super::config::{LspConfig, parse_config, should_refresh_on_change};
-use super::diagnostics::canonical_request_diagnostics;
+use super::diagnostics::{canonical_request_diagnostics, diagnostic_card_id};
 use super::hover::hover_for;
 use super::state::DocumentStore;
 use super::uri::canonical_document_uri;
@@ -210,7 +210,7 @@ impl LanguageServer for Backend {
                 let snapshot = self.live_snapshot.lock().await;
                 let Some(output) = snapshot
                     .current
-                    .then(|| snapshot.analysis.clone())
+                    .then_some(snapshot.analysis.as_ref())
                     .flatten()
                 else {
                     return Ok(Some(json!({
@@ -220,7 +220,20 @@ impl LanguageServer for Backend {
                     })));
                 };
                 if let Err(code) =
-                    validate_command_arguments(params.command.as_str(), &params.arguments, &output)
+                    validate_command_arguments(params.command.as_str(), &params.arguments, output)
+                        .and_then(|id| {
+                            // A workspace refresh can retain saved cards for unsaved files.
+                            // Only cards in this same live diagnostic snapshot are executable.
+                            snapshot
+                                .diagnostics
+                                .values()
+                                .flatten()
+                                .any(|diagnostic| {
+                                    diagnostic_card_id(diagnostic) == Some(id.as_str())
+                                })
+                                .then_some(())
+                                .ok_or("action_unavailable")
+                        })
                 {
                     return Ok(Some(json!({
                         "ok": false,
@@ -229,7 +242,7 @@ impl LanguageServer for Backend {
                     })));
                 }
                 let result =
-                    execute_card_command(params.command.as_str(), &params.arguments, &output);
+                    execute_card_command(params.command.as_str(), &params.arguments, output);
                 Ok(result.or_else(|| {
                     Some(json!({
                         "ok": false,
