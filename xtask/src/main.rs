@@ -17997,8 +17997,8 @@ Snapshot reports:
         fs::write(
             &path,
             witness_plan.replace(
-                "cargo +nightly miri test card",
-                "cargo +nightly miri test unrelated_card",
+                "- Verify command:\n\n```bash\ncargo +nightly miri test card",
+                "- Verify command:\n\n```bash\ncargo +nightly miri test unrelated_card",
             ),
         )
         .map_err(|err| format!("write witness plan failed: {err}"))?;
@@ -18042,7 +18042,7 @@ Snapshot reports:
     }
 
     #[test]
-    fn first_pr_artifact_checker_accepts_witness_plan_repeated_route_group_heading()
+    fn first_pr_artifact_checker_rejects_witness_plan_duplicated_route_section()
     -> Result<(), String> {
         let dir = unique_temp_dir("unsafe-review-first-pr-witness-repeated-heading")?;
         fs::create_dir_all(&dir).map_err(|err| format!("create temp dir failed: {err}"))?;
@@ -18066,7 +18066,12 @@ Snapshot reports:
         let result = check_first_pr_artifacts(&dir);
 
         fs::remove_dir_all(&dir).map_err(|err| format!("remove temp dir failed: {err}"))?;
-        result
+        let err = result.err().unwrap_or_default();
+        assert!(
+            err.contains("witness-plan ReviewCard `card-1`") && err.contains("duplicate"),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -18172,15 +18177,10 @@ Snapshot reports:
         let path = dir.join("witness-plan.md");
         let witness_plan =
             fs::read_to_string(&path).map_err(|err| format!("read witness plan failed: {err}"))?;
-        let witness_plan = witness_plan
-            .replace(
-                "```bash\ncargo +nightly miri test card\n```",
-                "```bash\ncargo +nightly miri test unrelated_card\n```",
-            )
-            .replace(
-                "## Trust boundary",
-                "## Trust boundary\n\nOriginal verify command mention: cargo +nightly miri test card",
-            );
+        let witness_plan = witness_plan.replace(
+            "  - Command:\n\n```bash\ncargo +nightly miri test card\n```",
+            "  - Command:\n\n```bash\ncargo +nightly miri test unrelated_card\n```",
+        );
         fs::write(&path, witness_plan)
             .map_err(|err| format!("write witness plan failed: {err}"))?;
 
@@ -24993,6 +24993,11 @@ review_after = "2026-08-01"
 - Next action: Add or expose the local guard that discharges the `raw_pointer_read` safety obligation.
 - Hypothesis to confirm: static `guard_missing` ReviewCard for `unsafe { ptr.cast::<Header>().read() }`; confirm with external evidence before treating it as observed runtime behavior
 - Confirmation step: build/run `cargo +nightly miri test card` first for this card, then attach a matching receipt if it confirms the route
+- Verify command:
+
+```bash
+cargo +nightly miri test card
+```
 - Route: `miri`
   - Reason: route
   - What it can show: a focused run
