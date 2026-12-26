@@ -9460,6 +9460,14 @@ fn require_witness_plan_card_projections(
     path: &Path,
     card_projections: &BTreeMap<String, CardProjection>,
 ) -> Result<(), String> {
+    // Markdown also treats a lone CR as a line break. Rust's lines() only
+    // consumes LF and CRLF, so a bare CR could hide a field in a receipt hint.
+    if text.lines().any(|line| line.contains('\r')) {
+        return Err(format!(
+            "{} has a bare carriage return in the witness plan",
+            path.display()
+        ));
+    }
     let fallback = WitnessRouteProjection {
         kind: "human-deep-review".to_string(),
         reason: "no automatic witness route was selected".to_string(),
@@ -9550,6 +9558,15 @@ fn require_witness_plan_card_projections(
             rest = tail;
             require_witness_plan_common_card_projection(section, path, card_id, card)?;
             require_witness_plan_routes(section, path, card, &routes)?;
+        } else if line.starts_with('#')
+            && (section_heading.is_some() || line != "# unsafe-review witness plan")
+        {
+            // The section scanner stops at every heading. Never retain the
+            // previous family across an empty, tab-separated or top-level one.
+            return Err(format!(
+                "{} unexpected witness-plan heading `{line}`",
+                path.display()
+            ));
         } else if witness_plan_field(line) {
             stray = true;
         }
@@ -9569,22 +9586,20 @@ fn require_witness_plan_card_projections(
     Ok(())
 }
 
-// Detect alternate Markdown list markers too, so they cannot hide an extra
-// projection before the first canonical entry or outside a card.
+// Before Verify and outside a card, recognize fields even inside nested
+// lists or quotes. The actual entries still need the renderer's exact form.
 fn witness_plan_field(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("```")
-        || trimmed.starts_with("~~~")
-        || list_item(line).is_some_and(|item| {
-            [
-                "Route:",
-                "Reason:",
-                "Command:",
-                "Verify command:",
-                "Verify commands:",
-            ]
-            .iter()
-            .any(|prefix| item.starts_with(prefix))
+    let mut item = line.trim();
+    while let Some(inner) = list_item(item).or_else(|| item.strip_prefix('>')) {
+        item = inner.trim_start();
+    }
+    item.starts_with("```")
+        || item.starts_with("~~~")
+        || item.split_once(':').is_some_and(|(label, _)| {
+            matches!(
+                label.trim_end().trim_matches(['*', '_', '`']),
+                "Route" | "Reason" | "Command" | "Verify command" | "Verify commands"
+            )
         })
 }
 
@@ -11689,6 +11704,56 @@ mod tests {
                 return Err(format!(
                     "unrelated rejection for misplaced ASan section: {err}"
                 ));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn first_pr_witness_plan_rejects_displaced_sections_and_hidden_fields() -> Result<(), String> {
+        let root = crate::workspace_path("fixtures/raw_pointer_alignment");
+        with_bundle_dir("route-boundaries", |bundle| {
+            render_first_pr_bundle(&root, Path::new("change.diff"), bundle)?;
+            check_first_pr_artifacts(bundle)?;
+            let path = bundle.join("witness-plan.md");
+            let plan = crate::read_to_string(&path)?;
+            let reject = |before: &str, insertion: &str, diagnostic: &str| {
+                let changed = plan.replacen(before, &format!("{insertion}{before}"), 1);
+                if changed == plan {
+                    return Err(format!("missing target for {insertion:?}"));
+                }
+                write_file(&path, &changed)?;
+                let Err(err) = check_first_pr_artifacts(bundle) else {
+                    return Err(format!("accepted hidden or displaced entry {insertion:?}"));
+                };
+                if !err.contains("witness-plan.md") || !err.contains(diagnostic) {
+                    return Err(format!("unrelated rejection of {insertion:?}: {err}"));
+                }
+                Ok(())
+            };
+
+            for heading in [
+                "# Other\n",
+                "##\tTrust boundary\n",
+                "###\tSanitizers\n",
+                "###\n",
+                "####\t`other`\n",
+            ] {
+                reject("#### `", heading, "unexpected witness-plan heading")?;
+            }
+            for field in [
+                "- - Route: conflicting\n",
+                "- + Command: cargo test other\n",
+                "> 1. **Route:** other\n",
+            ] {
+                reject("- Verify commands:", field, "witness route")?;
+            }
+            for field in ["- Route: conflicting", "  - Command: cargo test other"] {
+                reject(
+                    "\n- Route: `cargo-careful`",
+                    &format!("\r{field}"),
+                    "bare carriage return",
+                )?;
             }
             Ok(())
         })
