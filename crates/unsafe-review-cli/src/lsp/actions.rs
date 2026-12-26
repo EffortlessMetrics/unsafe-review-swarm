@@ -39,10 +39,10 @@ pub(super) fn code_actions_for(
         .filter(|diagnostic| range_contains(diagnostic.range, pos))
         .filter_map(|diagnostic| diagnostic_card_id(diagnostic).map(|id| (id, diagnostic)))
         .collect::<Vec<_>>();
-    matched.sort_by(|(left, _), (right, _)| left.cmp(right));
+    matched.sort_by_key(|(id, _)| *id);
     matched.dedup_by(|(left, _), (right, _)| left == right);
     for (card_id, diagnostic) in matched {
-        let Ok(contracts) = actions_for_card(output, &card_id) else {
+        let Ok(contracts) = actions_for_card(output, card_id) else {
             continue;
         };
         if !support.literals {
@@ -141,12 +141,12 @@ pub(super) fn validate_command_arguments(
     command: &str,
     arguments: &[Value],
     output: &AnalyzeOutput,
-) -> Result<(), &'static str> {
-    if arguments.len() != 1 {
+) -> Result<String, &'static str> {
+    let [argument] = arguments else {
         return Err("invalid_action_arguments");
-    }
+    };
     let typed: EditorActionArguments =
-        serde_json::from_value(arguments[0].clone()).map_err(|_err| "invalid_action_arguments")?;
+        serde_json::from_value(argument.clone()).map_err(|_err| "invalid_action_arguments")?;
     if typed.analysis != output.analysis_identity {
         return Err("stale_analysis");
     }
@@ -160,5 +160,5 @@ pub(super) fn validate_command_arguments(
     {
         return Err("action_unavailable");
     }
-    Ok(())
+    Ok(typed.card_id)
 }

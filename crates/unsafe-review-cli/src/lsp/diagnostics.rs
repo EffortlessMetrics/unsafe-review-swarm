@@ -80,13 +80,8 @@ pub(super) fn find_diagnostic_at_position(
         .find(|diagnostic| range_contains(diagnostic.range, pos))
 }
 
-pub(super) fn diagnostic_card_id(diagnostic: &Diagnostic) -> Option<String> {
-    diagnostic
-        .data
-        .as_ref()
-        .and_then(|data| data.get("card_id"))
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
+pub(super) fn diagnostic_card_id(diagnostic: &Diagnostic) -> Option<&str> {
+    diagnostic.data.as_ref()?.get("card_id")?.as_str()
 }
 
 pub(super) fn canonical_request_diagnostics(
