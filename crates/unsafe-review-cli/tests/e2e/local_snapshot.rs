@@ -124,7 +124,9 @@ fn staged_static_test_evidence_comes_from_the_index() -> Result<(), Box<dyn Erro
 fn deleting_a_guard_reselects_its_owner_without_calling_it_an_added_site()
 -> Result<(), Box<dyn Error>> {
     let (_temp, root) = work_fixture_repo("snapshot-guard")?;
-    let guard = fs::read_to_string(fixture_root("nonnull_new_guard").join("src/lib.rs"))?;
+    // A CRLF checkout would make the guard removal below match nothing.
+    let guard = fs::read_to_string(fixture_root("nonnull_new_guard").join("src/lib.rs"))?
+        .replace("\r\n", "\n");
     fs::write(root.join("src/lib.rs"), &guard)?;
     run_git(&root, &["add", "src/lib.rs"])?;
     fs::write(

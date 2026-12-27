@@ -326,7 +326,9 @@ review_after = "2027-12-01"
 #[test]
 fn removed_guard_before_nested_item_selects_the_enclosing_operation() -> Result<(), String> {
     let dir = fresh_repo("snapshot-owner-guard")?;
-    let original = include_str!("../../../../fixtures/nonnull_new_guard/src/lib.rs");
+    // A CRLF checkout would make the guard edits below match nothing.
+    let original =
+        include_str!("../../../../fixtures/nonnull_new_guard/src/lib.rs").replace("\r\n", "\n");
     let guard = "    NonNull::new(ptr)?;\n";
     for (before, after) in [
         ("", "    fn inner() {}\n"),
