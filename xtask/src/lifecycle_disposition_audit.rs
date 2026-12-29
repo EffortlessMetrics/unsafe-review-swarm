@@ -16,8 +16,6 @@ const DEFAULT_WORK_SPEC_ROOT: &str = "plans/work-specs";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalClass {
     Active,
-    Deferred,
-    Superseded,
     Delivered,
 }
 
@@ -37,7 +35,6 @@ struct WorkSpecArtifact {
     delivery_pr: Option<String>,
     delivery_closeout: Option<String>,
     local_class: LocalClass,
-    replacement_links: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +72,8 @@ struct DispositionSnapshot {
 
 pub(crate) fn check() -> Result<(), String> {
     ensure_schema_dialect(SNAPSHOT_SCHEMA)?;
+    let examples_root = workspace_path("plans/work-specs/examples");
+    let _ = load_artifacts(&[(examples_root, false)])?;
     let audit_dirs = audit_fixture_dirs(&workspace_path(AUDIT_FIXTURES_ROOT))?;
     if audit_dirs.is_empty() {
         return Err(format!(
@@ -106,7 +105,7 @@ pub(crate) fn run_audit_cli(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "--snapshot requires a path argument".to_string())?;
                 snapshot_path = Some(PathBuf::from(path));
             }
-            "--work-spec-root" | "--contracts-root" => {
+            "--work-spec-root" => {
                 index += 1;
                 let path = args
                     .get(index)
@@ -250,7 +249,8 @@ fn run_audit_fixture(dir: &Path) -> Result<(), String> {
         return Err(format!("{} missing work-spec.toml", dir.display()));
     }
     let work_spec_roots = vec![(dir.to_path_buf(), true)];
-    let artifacts = load_artifacts(&work_spec_roots)?;
+    let mut artifacts = load_artifacts(&work_spec_roots)?;
+    apply_closeouts(&mut artifacts, &load_fixture_closeouts(dir)?);
     let snapshot = load_snapshot(&snapshot_path)?;
     let discrepancies = audit_artifacts(&artifacts, &snapshot);
     let expected = parse_expected_discrepancies(&expected_path)?;
@@ -324,11 +324,11 @@ fn load_artifacts(work_spec_roots: &[(PathBuf, bool)]) -> Result<Vec<WorkSpecArt
             specs.push(parse_work_spec_file(&path)?);
         }
     }
-    let merge_closeouts = work_spec_roots
+    if work_spec_roots
         .iter()
-        .all(|(root, _)| !is_lifecycle_audit_fixture_root(root));
-    if merge_closeouts {
-        apply_closeouts(&mut specs, load_closeout_artifacts()?);
+        .all(|(root, _)| !is_lifecycle_audit_fixture_root(root))
+    {
+        apply_closeouts(&mut specs, &load_closeout_artifacts()?);
     }
     Ok(specs)
 }
@@ -349,26 +349,28 @@ fn workspace_relative_path(path: &Path) -> PathBuf {
     }
 }
 
-fn apply_closeouts(specs: &mut Vec<WorkSpecArtifact>, closeouts: Vec<CloseoutArtifact>) {
+fn apply_closeouts(specs: &mut [WorkSpecArtifact], closeouts: &[CloseoutArtifact]) {
     for closeout in closeouts {
-        if let Some(spec) = specs.iter_mut().find(|s| s.issue_url == closeout.issue_url) {
-            if closeout.status.eq_ignore_ascii_case("released") {
-                spec.local_class = LocalClass::Delivered;
-            }
+        if !closeout.status.eq_ignore_ascii_case("released") {
             continue;
         }
-        specs.push(WorkSpecArtifact {
-            path: closeout.path,
-            issue_url: closeout.issue_url,
-            delivery_pr: None,
-            delivery_closeout: None,
-            local_class: if closeout.status.eq_ignore_ascii_case("released") {
-                LocalClass::Delivered
-            } else {
-                LocalClass::Active
-            },
-            replacement_links: Vec::new(),
-        });
+        let Some(spec) = specs.iter_mut().find(|s| s.issue_url == closeout.issue_url) else {
+            continue;
+        };
+        if spec.delivery_closeout.is_none() {
+            spec.delivery_closeout = Some(closeout.path.clone());
+        }
+        spec.local_class =
+            classify_work_spec(spec.delivery_pr.as_ref(), spec.delivery_closeout.as_ref());
+    }
+}
+
+fn load_fixture_closeouts(dir: &Path) -> Result<Vec<CloseoutArtifact>, String> {
+    let path = dir.join("closeout.toml");
+    if path.is_file() {
+        Ok(vec![parse_closeout_file(&path)?])
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -421,85 +423,31 @@ fn parse_work_spec_file(path: &Path) -> Result<WorkSpecArtifact, String> {
     let mut delivery_pr = None;
     let mut delivery_closeout = None;
     if let Some(delivery) = table.get("delivery").and_then(toml::Value::as_table) {
-        delivery_pr = optional_string(delivery, "pr")?;
-        delivery_closeout = optional_string(delivery, "closeout")?.filter(|s| !s.trim().is_empty());
+        delivery_pr = optional_nonempty_string(delivery, "pr")?;
+        delivery_closeout = optional_nonempty_string(delivery, "closeout")?;
         if let Some(pr) = &delivery_pr {
             work_specs::validate_pull_request_url(pr, &display, "delivery.pr")?;
         }
     }
-    let text_blob = collect_work_spec_text(table);
-    let local_class =
-        classify_work_spec(&text_blob, delivery_pr.as_ref(), delivery_closeout.as_ref());
-    let replacement_links = collect_github_links(&text_blob);
+    let local_class = classify_work_spec(delivery_pr.as_ref(), delivery_closeout.as_ref());
     Ok(WorkSpecArtifact {
         path: display,
         issue_url: normalize_url(&issue),
         delivery_pr,
         delivery_closeout,
         local_class,
-        replacement_links,
     })
 }
 
-fn collect_work_spec_text(table: &toml::map::Map<String, toml::Value>) -> String {
-    let mut parts = Vec::new();
-    for key in ["objective", "user_outcome", "claim_boundary"] {
-        if let Some(value) = table.get(key).and_then(toml::Value::as_str) {
-            parts.push(value.to_string());
-        }
-    }
-    if let Some(compatibility) = table.get("compatibility").and_then(toml::Value::as_table)
-        && let Some(posture) = compatibility.get("posture").and_then(toml::Value::as_str)
-    {
-        parts.push(posture.to_string());
-    }
-    if let Some(rollback) = table.get("rollback").and_then(toml::Value::as_table)
-        && let Some(strategy) = rollback.get("strategy").and_then(toml::Value::as_str)
-    {
-        parts.push(strategy.to_string());
-    }
-    for field in ["dependencies", "blockers"] {
-        if let Some(values) = table.get(field).and_then(toml::Value::as_array) {
-            for value in values {
-                if let Some(text) = value.as_str() {
-                    parts.push(text.to_string());
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
 fn classify_work_spec(
-    text_blob: &str,
     delivery_pr: Option<&String>,
     delivery_closeout: Option<&String>,
 ) -> LocalClass {
-    let lower = text_blob.to_lowercase();
-    if lower.contains("superseded") {
-        return LocalClass::Superseded;
-    }
-    if lower.contains("deferred") {
-        return LocalClass::Deferred;
-    }
-    let pr_present = delivery_pr.is_some();
-    let closeout_present = delivery_closeout.is_some();
-    if pr_present && closeout_present {
+    if delivery_pr.is_some() && delivery_closeout.is_some() {
         LocalClass::Delivered
     } else {
         LocalClass::Active
     }
-}
-
-fn collect_github_links(text: &str) -> Vec<String> {
-    let mut links = BTreeSet::new();
-    for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != ':');
-        if trimmed.starts_with("https://github.com/") {
-            links.insert(normalize_url(trimmed));
-        }
-    }
-    links.into_iter().collect()
 }
 
 fn audit_artifacts(
@@ -623,14 +571,6 @@ fn audit_one_artifact(
                 "Add delivery.pr and delivery.closeout links or reopen/supersede the issue on GitHub.",
             ));
         }
-        LocalClass::Deferred if remote_state == "closed" => {
-            out.push(make_discrepancy(
-                artifact,
-                "local_deferred_remote_closed",
-                "work spec is deferred locally but remote issue is closed".to_string(),
-                "Add a disposition comment on the issue or update the work spec scope to match the closed state.",
-            ));
-        }
         LocalClass::Delivered
             if remote_state == "open" && issue.disposition_comment_present != Some(true) =>
         {
@@ -686,20 +626,6 @@ fn local_structure_checks(artifact: &WorkSpecArtifact) -> Vec<Discrepancy> {
             ));
         }
     }
-    if artifact.local_class == LocalClass::Superseded {
-        let has_replacement = artifact
-            .replacement_links
-            .iter()
-            .any(|link| link != &artifact.issue_url);
-        if !has_replacement {
-            out.push(make_discrepancy(
-                artifact,
-                "superseded_missing_replacement",
-                "superseded work spec missing replacement link".to_string(),
-                "Record a replacement issue or PR URL in dependencies, rollback.strategy, or delivery.closeout.",
-            ));
-        }
-    }
     out
 }
 
@@ -749,10 +675,27 @@ fn load_snapshot(path: &Path) -> Result<DispositionSnapshot, String> {
     })
 }
 
+const SNAPSHOT_ROOT_KEYS: &[&str] = &[
+    "schema_version",
+    "as_of",
+    "source",
+    "issues",
+    "pull_requests",
+];
+const SNAPSHOT_ISSUE_KEYS: &[&str] = &[
+    "url",
+    "found",
+    "state",
+    "disposition_comment_present",
+    "relocated_url",
+];
+const SNAPSHOT_PR_KEYS: &[&str] = &["url", "found", "state", "relocated_url"];
+
 fn parse_issue_snapshot(value: &toml::Value, path: &str) -> Result<IssueSnapshot, String> {
     let table = value
         .as_table()
         .ok_or_else(|| format!("{path} issue entry must be a table"))?;
+    reject_unknown_table_keys(table, SNAPSHOT_ISSUE_KEYS, path, "issue entry")?;
     let url = normalize_url(&required_string(table, path, "url")?);
     work_specs::validate_issue_url(&url, path)?;
     let found = optional_bool(table, "found")?
@@ -765,6 +708,10 @@ fn parse_issue_snapshot(value: &toml::Value, path: &str) -> Result<IssueSnapshot
         if validated != "open" && validated != "closed" {
             return Err(format!("{path} issue state must be open or closed"));
         }
+    } else if state.is_some() {
+        return Err(format!(
+            "{path} issue entry for {url} must not include state when found=false"
+        ));
     }
     let disposition_comment_present = optional_bool(table, "disposition_comment_present")?;
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
@@ -787,6 +734,7 @@ fn parse_pull_request_snapshot(
     let table = value
         .as_table()
         .ok_or_else(|| format!("{path} pull request entry must be a table"))?;
+    reject_unknown_table_keys(table, SNAPSHOT_PR_KEYS, path, "pull request entry")?;
     let url = normalize_url(&required_string(table, path, "url")?);
     work_specs::validate_pull_request_url(&url, path, "pull_requests.url")?;
     let found = optional_bool(table, "found")?
@@ -799,6 +747,10 @@ fn parse_pull_request_snapshot(
         if validated != "open" && validated != "closed" && validated != "merged" {
             return Err(format!("{path} pull state must be open, closed, or merged"));
         }
+    } else if state.is_some() {
+        return Err(format!(
+            "{path} pull request entry for {url} must not include state when found=false"
+        ));
     }
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
     if let Some(relocated) = &relocated_url {
@@ -816,20 +768,47 @@ fn validate_snapshot(value: &toml::Value, path: &str) -> Result<(), String> {
     let table = value
         .as_table()
         .ok_or_else(|| format!("{path} must be a TOML table"))?;
+    reject_unknown_table_keys(table, SNAPSHOT_ROOT_KEYS, path, "snapshot")?;
     let schema_version = required_string(table, path, "schema_version")?;
     if schema_version != "1" {
         return Err(format!("{path} schema_version must be 1"));
     }
     let _ = required_string(table, path, "as_of")?;
     let _ = required_string(table, path, "source")?;
-    if let Some(issues) = table.get("issues").and_then(toml::Value::as_array) {
-        for issue in issues {
-            parse_issue_snapshot(issue, path)?;
+    match table.get("issues") {
+        None => {}
+        Some(value) => {
+            let issues = value
+                .as_array()
+                .ok_or_else(|| format!("{path} issues must be an array when present"))?;
+            for issue in issues {
+                parse_issue_snapshot(issue, path)?;
+            }
         }
     }
-    if let Some(prs) = table.get("pull_requests").and_then(toml::Value::as_array) {
-        for pr in prs {
-            parse_pull_request_snapshot(pr, path)?;
+    match table.get("pull_requests") {
+        None => {}
+        Some(value) => {
+            let prs = value
+                .as_array()
+                .ok_or_else(|| format!("{path} pull_requests must be an array when present"))?;
+            for pr in prs {
+                parse_pull_request_snapshot(pr, path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown_table_keys(
+    table: &toml::map::Map<String, toml::Value>,
+    allowed: &[&str],
+    path: &str,
+    context: &str,
+) -> Result<(), String> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{path} {context} contains unknown field `{key}`"));
         }
     }
     Ok(())
@@ -872,7 +851,7 @@ fn walk_toml(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
             walk_toml(&path, paths)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name == "snapshot.toml" || name == "expected.toml" {
+            if name == "snapshot.toml" || name == "expected.toml" || name == "closeout.toml" {
                 continue;
             }
             paths.push(path);
@@ -898,6 +877,24 @@ fn required_string(
         return Err(format!("{path} string `{key}` is empty"));
     }
     Ok(value.to_string())
+}
+
+fn optional_nonempty_string(
+    table: &toml::map::Map<String, toml::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("`{key}` must be a string when present"))?;
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(text.to_string()))
+        }
+    }
 }
 
 fn optional_string(
@@ -934,6 +931,22 @@ fn optional_bool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        workspace_path(AUDIT_FIXTURES_ROOT).join(name)
+    }
+
+    fn load_fixture_audit(
+        name: &str,
+    ) -> Result<(DispositionSnapshot, Vec<WorkSpecArtifact>, Vec<Discrepancy>), String> {
+        let dir = fixture_dir(name);
+        let mut artifacts = load_artifacts(&[(dir.clone(), true)])?;
+        apply_closeouts(&mut artifacts, &load_fixture_closeouts(&dir)?);
+        let snapshot = load_snapshot(&dir.join("snapshot.toml"))?;
+        let discrepancies = audit_artifacts(&artifacts, &snapshot);
+        Ok((snapshot, artifacts, discrepancies))
+    }
 
     #[test]
     fn audit_orders_pending_closed_deterministically() -> Result<(), String> {
@@ -943,7 +956,6 @@ mod tests {
             delivery_pr: None,
             delivery_closeout: None,
             local_class: LocalClass::Active,
-            replacement_links: Vec::new(),
         };
         let snapshot = DispositionSnapshot {
             path: "snap.toml".to_string(),
@@ -971,41 +983,165 @@ mod tests {
     }
 
     #[test]
-    fn human_and_json_reports_agree_on_fixture_corpus() -> Result<(), String> {
-        check()?;
-        let dir = workspace_path(AUDIT_FIXTURES_ROOT).join("aligned");
-        let artifacts = load_artifacts(&[(dir.clone(), true)])?;
-        let snapshot = load_snapshot(&dir.join("snapshot.toml"))?;
-        let discrepancies = audit_artifacts(&artifacts, &snapshot);
+    fn default_work_spec_tree_parses_for_audit() -> Result<(), String> {
+        let root = workspace_path("plans/work-specs/examples");
+        for path in work_spec_toml_files(&root)? {
+            parse_work_spec_file(&path)?;
+        }
+        parse_work_spec_file(&root.join("UNSAFE-REVIEW-WORK-2220.toml"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn released_closeout_does_not_create_orphan_artifacts() -> Result<(), String> {
+        let closeout = CloseoutArtifact {
+            path: "plans/release-cutline/UNSAFE-REVIEW-CLOSEOUT-1925.toml".to_string(),
+            issue_url: "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1925"
+                .to_string(),
+            status: "released".to_string(),
+        };
+        let mut specs = Vec::new();
+        apply_closeouts(&mut specs, &[closeout]);
+        assert!(specs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn released_closeout_enriches_closeout_path_without_forcing_delivered() -> Result<(), String> {
+        let mut specs = vec![WorkSpecArtifact {
+            path: "plans/work-specs/sample.toml".to_string(),
+            issue_url: "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1880"
+                .to_string(),
+            delivery_pr: Some(
+                "https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/1".to_string(),
+            ),
+            delivery_closeout: None,
+            local_class: LocalClass::Active,
+        }];
+        let closeout = CloseoutArtifact {
+            path: "plans/release-cutline/UNSAFE-REVIEW-CLOSEOUT-1880.toml".to_string(),
+            issue_url: "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1880"
+                .to_string(),
+            status: "released".to_string(),
+        };
+        apply_closeouts(&mut specs, &[closeout]);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].delivery_closeout.as_deref(),
+            Some("plans/release-cutline/UNSAFE-REVIEW-CLOSEOUT-1880.toml")
+        );
+        assert_eq!(specs[0].local_class, LocalClass::Delivered);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_snapshot_rejects_unknown_root_field() {
+        let value = parse_toml_file_str(
+            "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\nunexpected = true",
+        )
+        .expect("parse");
+        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
+        assert!(err.contains("unknown field"));
+    }
+
+    #[test]
+    fn validate_snapshot_rejects_non_array_issues() {
+        let value = parse_toml_file_str(
+            "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\nissues = \"not-an-array\"",
+        )
+        .expect("parse");
+        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
+        assert!(err.contains("issues must be an array"));
+    }
+
+    #[test]
+    fn validate_snapshot_rejects_state_when_issue_not_found() {
+        let value = parse_toml_file_str(
+            "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\n\n[[issues]]\nurl = \"https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1\"\nfound = false\nstate = \"open\"",
+        )
+        .expect("parse");
+        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
+        assert!(err.contains("must not include state when found=false"));
+    }
+
+    #[test]
+    fn human_and_json_reports_agree_on_discrepancy_fixture() -> Result<(), String> {
+        let (snapshot, artifacts, discrepancies) =
+            load_fixture_audit("completed-missing-closeout")?;
+        assert!(!discrepancies.is_empty());
         print_human_report(&snapshot, artifacts.len(), &discrepancies)?;
         let json = encode_audit_report_json(&snapshot, artifacts.len(), &discrepancies)?;
         let parsed: serde_json::Value =
             serde_json::from_str(&json).map_err(|err| format!("json must parse: {err}"))?;
-        assert_eq!(
-            parsed
-                .get("discrepancies")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len()),
-            Some(discrepancies.len())
-        );
+        let entries = parsed
+            .get("discrepancies")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "json discrepancies must be an array".to_string())?;
+        assert_eq!(entries.len(), discrepancies.len());
+        for (disc, entry) in discrepancies.iter().zip(entries.iter()) {
+            assert_eq!(
+                entry.get("kind").and_then(|v| v.as_str()),
+                Some(disc.kind.as_str())
+            );
+            assert_eq!(
+                entry.get("artifact_path").and_then(|v| v.as_str()),
+                Some(disc.artifact_path.as_str())
+            );
+            assert_eq!(
+                entry.get("proposed_repair").and_then(|v| v.as_str()),
+                Some(disc.proposed_repair.as_str())
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn json_stdout_has_no_ok_line_in_json_mode() -> Result<(), String> {
-        let dir = workspace_path(AUDIT_FIXTURES_ROOT).join("aligned");
-        let args = vec![
-            "xtask".to_string(),
-            "audit-lifecycle-dispositions".to_string(),
-            "--snapshot".to_string(),
-            dir.join("snapshot.toml").display().to_string(),
-            "--work-spec-root".to_string(),
-            dir.display().to_string(),
-            "--format".to_string(),
-            "json".to_string(),
-        ];
-        // run_audit_cli prints JSON only to stdout; status message goes to stderr via eprintln on success
-        run_audit_cli(&args)?;
+        let dir = fixture_dir("aligned");
+        let xtask_bin = std::env::var("CARGO_BIN_EXE_xtask").unwrap_or_else(|_| {
+            workspace_path(if cfg!(debug_assertions) {
+                "target/debug/xtask"
+            } else {
+                "target/release/xtask"
+            })
+            .display()
+            .to_string()
+        });
+        let output = Command::new(&xtask_bin)
+            .current_dir(workspace_path("."))
+            .args([
+                "audit-lifecycle-dispositions",
+                "--snapshot",
+                &dir.join("snapshot.toml").display().to_string(),
+                "--work-spec-root",
+                &dir.display().to_string(),
+                "--format",
+                "json",
+            ])
+            .output()
+            .map_err(|err| format!("failed to run xtask: {err}"))?;
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|err| format!("xtask stdout was not utf-8: {err}"))?;
+        let stderr = String::from_utf8(output.stderr)
+            .map_err(|err| format!("xtask stderr was not utf-8: {err}"))?;
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .map_err(|err| format!("stdout must be valid json: {err}"))?;
+        assert!(
+            !stdout.contains("audit-lifecycle-dispositions: ok"),
+            "status line must not appear on stdout"
+        );
+        if output.status.success() {
+            assert!(stderr.contains("audit-lifecycle-dispositions: ok"));
+        }
         Ok(())
+    }
+
+    #[test]
+    fn lifecycle_audit_fixture_regression() -> Result<(), String> {
+        check()
+    }
+
+    fn parse_toml_file_str(text: &str) -> Result<toml::Value, String> {
+        toml::from_str(text.trim()).map_err(|err| format!("invalid toml: {err}"))
     }
 }

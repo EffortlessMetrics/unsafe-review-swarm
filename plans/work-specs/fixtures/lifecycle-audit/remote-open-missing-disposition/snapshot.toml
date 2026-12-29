@@ -3,12 +3,12 @@ as_of = "2026-12-29T00:00:00Z"
 source = "fixture"
 
 [[issues]]
-url = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/111"
+url = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2220"
 found = true
 state = "open"
 disposition_comment_present = false
 
 [[pull_requests]]
-url = "https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/9011"
+url = "https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2221"
 found = true
 state = "merged"

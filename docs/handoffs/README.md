@@ -5,7 +5,7 @@ what not to do next. Do not put active specs here.
 
 | Handoff | Date | Scope |
 |---|---|---|
-| [Issue #1898 lifecycle disposition audit](2026-12-29-issue-1898-lifecycle-disposition-audit.md) | 2026-12-29 | offline work specs vs recorded GitHub disposition snapshots; `check-lifecycle-dispositions` / `audit-lifecycle-dispositions`; not in `check-pr`; no network or automatic mutation |
+| [Issue #1898 lifecycle disposition audit](2026-12-29-issue-1898-lifecycle-disposition-audit.md) | 2026-12-29 | offline work specs vs disposition snapshots; Active/Delivered from delivery fields + released closeouts; deferred/superseded gap documented; not in `check-pr` |
 | [Standalone installation-receipt admission](2026-10-05-standalone-receipt-admission.md) | 2026-10-05 | rejects invalid/failed v1 upstream schema and row populations before source-qualified consumer admission under #1887; real-entry-point RED/GREEN, explicit diagnostics and preserved #2352 historical proof |
 | [Installed consumer qualification](2026-10-05-installed-consumer-qualification.md) | 2026-10-05 | exact Source 735fb clean-prefix identity, 19 qualification rows and 20 consumer cases; strict canonical cue verifier repair, explicit current witness-prose boundary, preserved legacy negative control and nonpublishing limits under #1887/#2302/#1918 |
 | [Source init native sync](2026-10-05-source-init-native-sync.md) | 2026-10-05 | absorbs unpublished source PR #576 native identity/Git-presence corrections, exact native assertions, source-built facade recovery and nearby docs under #1885; advances the source-absorption checkpoint while retaining newer swarm features and existing publication receipts |
