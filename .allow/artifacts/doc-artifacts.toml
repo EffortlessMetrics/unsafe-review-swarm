@@ -182,16 +182,6 @@ created = "2026-07-14"
 linked_proposal = "UNSAFE-REVIEW-PROP-0002"
 
 [[artifact]]
-id = "UNSAFE-REVIEW-LIFECYCLE-1898-EXAMPLE"
-kind = "plan_item"
-path = "plans/lifecycle-contracts/examples/UNSAFE-REVIEW-LIFECYCLE-1898-EXAMPLE.toml"
-status = "draft"
-owner = "repo-infra"
-created = "2026-12-29"
-linked_proposal = "UNSAFE-REVIEW-PROP-0002"
-linked_spec = "UNSAFE-REVIEW-SPEC-0020"
-
-[[artifact]]
 id = "UNSAFE-REVIEW-WORK-1900"
 kind = "plan_item"
 path = "plans/work-specs/examples/UNSAFE-REVIEW-WORK-1900.toml"

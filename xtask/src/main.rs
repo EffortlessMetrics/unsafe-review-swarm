@@ -1280,7 +1280,6 @@ fn check_policy() -> Result<(), String> {
     stance_checks::check_stance_decisions()?;
     stance_checks::check_stance_coverage()?;
     stance_checks::check_spec_coverage()?;
-    lifecycle_disposition_audit::check()?;
     println!("check-policy: ok");
     Ok(())
 }

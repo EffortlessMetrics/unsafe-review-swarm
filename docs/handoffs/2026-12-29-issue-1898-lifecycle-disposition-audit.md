@@ -1,8 +1,11 @@
 # 2026-12-29 — issue #1898 lifecycle disposition audit (offline)
 
-Scope: offline reconciliation between checked lifecycle-linked contracts and
-recorded GitHub disposition snapshots. Does not query GitHub, schedule work, or
-mutate `.allow` / issues / PRs.
+Scope: offline reconciliation between checked issue-linked work specs
+(`plans/work-specs/*.toml`, validated by `issue-work-spec.schema.json`) and
+recorded GitHub disposition snapshots. Optional merge of `released` closeouts from
+`plans/release-cutline/UNSAFE-REVIEW-CLOSEOUT-*.toml` when auditing the full
+work-spec tree. Does not query GitHub, schedule work, or mutate `.allow` / issues
+/ PRs. Not wired into `check-pr` or `check-policy`.
 
 ## Commands
 
@@ -10,19 +13,21 @@ mutate `.allow` / issues / PRs.
 cargo run --locked -p xtask -- check-lifecycle-dispositions
 cargo run --locked -p xtask -- audit-lifecycle-dispositions \
   --snapshot path/to/snapshot.toml \
-  --contracts-root plans/lifecycle-contracts/contracts
+  --work-spec-root plans/work-specs \
+  --format human
 ```
 
-`check-pr` and normal `cargo-allow` checks remain fully offline. The audit command
-accepts fixture or operator-exported snapshot files only.
+`--contracts-root` is an alias for `--work-spec-root`. Fixture regression lives
+under `plans/work-specs/fixtures/lifecycle-audit/`.
 
 ## Schemas
 
-- `docs/schemas/lifecycle-linked-contract.schema.json`
 - `docs/schemas/github-disposition-snapshot.schema.json`
+- `docs/schemas/issue-work-spec.schema.json` (work spec inputs)
 
 ## Claim boundary
 
-The audit reports structural lifecycle drift between durable contracts and a
-provided snapshot. It does not establish implementation correctness, merge
+The audit reports structural lifecycle drift between durable work specs (and
+optional closeouts) and a provided snapshot, including `proposed_repair` hints
+(report-only). It does not establish implementation correctness, merge
 readiness, safety, or live GitHub truth without an intentionally supplied snapshot.

@@ -1,7 +1,0 @@
-schema_version = "1"
-artifact_id = "LIFECYCLE-AUDIT-OPEN-REMOTE"
-issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/111"
-pr = "https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2000"
-contract_status = "completed"
-closeout = "docs/handoffs/example-closeout.md"
-claim_boundary = "Fixture for terminal local contract with still-open remote issue."

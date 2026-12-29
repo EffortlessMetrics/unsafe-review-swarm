@@ -1,5 +1,0 @@
-schema_version = "1"
-artifact_id = "LIFECYCLE-AUDIT-EXTRA-REMOTE"
-issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/106"
-contract_status = "deferred"
-claim_boundary = "Fixture for snapshot issue not referenced by any contract."
