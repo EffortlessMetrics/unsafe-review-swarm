@@ -49,7 +49,6 @@ pub enum OwnershipApplicability {
 /// Escalation routing evidence — not approval to merge or edit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EscalationState {
-    Routine,
     HumanReviewRequired { reason: String },
     Unowned { reason: String },
 }
@@ -112,11 +111,8 @@ pub(crate) fn parse_owner_token(token: &str) -> Result<ReviewOwner, String> {
                 OwnerKind::User
             };
             (kind, trimmed.to_string())
-        } else if trimmed.starts_with('%') {
-            (
-                OwnerKind::LocalAlias,
-                trimmed.trim_start_matches('%').to_string(),
-            )
+        } else if let Some(alias) = trimmed.strip_prefix('%') {
+            (OwnerKind::LocalAlias, alias.to_string())
         } else if trimmed.starts_with(':') {
             (OwnerKind::Role, trimmed.to_string())
         } else {

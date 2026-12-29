@@ -1,4 +1,8 @@
 //! Offline discovery of human review owners (CODEOWNERS + explicit policy).
+//!
+//! Optional [`.unsafe-review/review-ownership.toml`] is part of PR 1 because issue #2320
+//! precedence requires explicit unsafe-review ownership policy to beat CODEOWNERS. This file
+//! is a minimal path→owner overlay only; richer module/family mappings remain the PR 3 seam.
 
 mod codeowners;
 mod policy;
@@ -10,15 +14,48 @@ pub use types::*;
 
 use codeowners::CodeownersRule;
 use policy::PolicyRule;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Parsed repository inputs for offline routing.
 #[derive(Clone, Debug, Default)]
 pub struct OwnershipCatalog {
-    pub policy_path: Option<PathBuf>,
-    pub policy_rules: Vec<PolicyRule>,
-    pub codeowners_path: Option<PathBuf>,
-    pub codeowners_rules: Vec<CodeownersRule>,
+    policy_path: Option<PathBuf>,
+    policy_rules: Vec<PolicyRule>,
+    codeowners_path: Option<PathBuf>,
+    codeowners_rules: Vec<CodeownersRule>,
+    pub limitations: Vec<OwnershipLimitation>,
+}
+
+impl OwnershipCatalog {
+    pub fn limitations(&self) -> &[OwnershipLimitation] {
+        &self.limitations
+    }
+
+    pub fn codeowners_path(&self) -> Option<&Path> {
+        self.codeowners_path.as_deref()
+    }
+
+    pub fn policy_path(&self) -> Option<&Path> {
+        self.policy_path.as_deref()
+    }
+
+    pub(crate) fn policy_rules(&self) -> &[PolicyRule] {
+        &self.policy_rules
+    }
+
+    pub(crate) fn codeowners_rules(&self) -> &[CodeownersRule] {
+        &self.codeowners_rules
+    }
+
+    pub(crate) fn set_policy(&mut self, path: PathBuf, rules: Vec<PolicyRule>) {
+        self.policy_path = Some(path);
+        self.policy_rules = rules;
+    }
+
+    pub(crate) fn set_codeowners(&mut self, path: PathBuf, rules: Vec<CodeownersRule>) {
+        self.codeowners_path = Some(path);
+        self.codeowners_rules = rules;
+    }
 }
 
 #[cfg(test)]
@@ -85,21 +122,24 @@ mod ownership_tests {
     }
 
     #[test]
-    fn ownership_negated_last_match_clears_inherited_owners() -> Result<(), String> {
+    fn ownership_policy_negation_last_match_clears_inherited_owners() -> Result<(), String> {
         let root = disposable_repo(
-            "negation",
-            "* @fallback\n\
-             !vendor/** \n\
-             vendor/generated/** @generated\n",
-            None,
+            "policy-negation",
+            "* @fallback\n",
+            Some(
+                "schema_version = 1\n\n\
+                 [[path_rules]]\n\
+                 pattern = \"vendor/**\"\n\
+                 owners = [\"@vendor\"]\n\n\
+                 [[path_rules]]\n\
+                 pattern = \"!vendor/generated/**\"\n\
+                 owners = []\n",
+            ),
         )?;
         let catalog = load_ownership_catalog(&root)?;
-        let blocked = resolve_path_review_ownership(&catalog, "vendor/lib.rs")?;
+        let blocked = resolve_path_review_ownership(&catalog, "vendor/generated/foo.rs")?;
         assert!(blocked.owners.is_empty());
-        assert!(matches!(
-            blocked.escalation,
-            EscalationState::Unowned { .. }
-        ));
+        assert_eq!(blocked.source, OwnershipSource::ExplicitUnsafeReviewConfig);
         assert!(
             blocked
                 .limitations
@@ -107,9 +147,8 @@ mod ownership_tests {
                 .any(|item| item.code == "negated_path_rule")
         );
 
-        let allowed = resolve_path_review_ownership(&catalog, "vendor/generated/foo.rs")?;
-        assert_eq!(allowed.owners.len(), 1);
-        assert_eq!(allowed.owners[0].identity, "@generated");
+        let sibling = resolve_path_review_ownership(&catalog, "vendor/lib.rs")?;
+        assert_eq!(sibling.owners[0].identity, "@vendor");
         Ok(())
     }
 
@@ -192,6 +231,17 @@ mod ownership_tests {
             OwnershipApplicability::NotConfigured
         );
         assert!(resolved.owners.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_load_surfaces_skipped_codeowners_lines() -> Result<(), String> {
+        let root = disposable_repo("skipped-line", "good/ @ok\n[invalid-line\n", None)?;
+        let catalog = load_ownership_catalog(&root)?;
+        assert_eq!(catalog.limitations().len(), 1);
+        assert_eq!(catalog.limitations()[0].code, "codeowners_line_skipped");
+        let resolved = resolve_path_review_ownership(&catalog, "good/file.rs")?;
+        assert_eq!(resolved.owners[0].identity, "@ok");
         Ok(())
     }
 }

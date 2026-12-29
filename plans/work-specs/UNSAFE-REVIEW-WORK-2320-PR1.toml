@@ -4,7 +4,7 @@ issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2320"
 kind = "correctness"
 objective = "Parse repository CODEOWNERS and optional unsafe-review ownership policy offline, resolve human review owners with explicit precedence, and surface escalation targets for human-only stops without conflating Rust item owners with review routing."
 user_outcome = "A maintainer or agent packet can name CODEOWNERS-backed review owners, provenance, and an unowned state for a changed path without network lookup; precedence and last-match behavior are test-pinned."
-claim_boundary = "This slice proves deterministic owner discovery, CODEOWNERS last-match semantics, explicit-policy precedence, and escalation routing evidence; it does not request GitHub reviewers, prove safety, discharge obligations, change first-screen ranking, or wire full agent-packet projection (PR 2)."
+claim_boundary = "This slice proves deterministic owner discovery, GitHub CODEOWNERS anchoring and last-match semantics (no GitHub ! negation), explicit-policy precedence including policy-only negation, skipped-line load evidence, and escalation routing; it does not request GitHub reviewers, prove safety, discharge obligations, change first-screen ranking, or wire full agent-packet projection (PR 2)."
 
 [scope]
 included = [

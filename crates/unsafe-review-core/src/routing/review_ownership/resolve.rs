@@ -1,5 +1,5 @@
 use super::OwnershipCatalog;
-use super::codeowners::{self, CodeownersRule};
+use super::codeowners::{self, CodeownersLoad, CodeownersRule};
 use super::policy::{self, PolicyRule};
 use super::types::{
     EscalationState, OwnershipApplicability, OwnershipLimitation, OwnershipRuleMatch,
@@ -11,12 +11,18 @@ use std::path::Path;
 pub fn load_ownership_catalog(repo_root: &Path) -> Result<OwnershipCatalog, String> {
     let mut catalog = OwnershipCatalog::default();
     if let Some((path, rules)) = policy::load_policy_from_repo(repo_root)? {
-        catalog.policy_path = Some(path);
-        catalog.policy_rules = rules;
+        catalog.set_policy(path, rules);
     }
-    if let Ok((path, rules)) = codeowners::load_codeowners_from_repo(repo_root) {
-        catalog.codeowners_path = Some(path);
-        catalog.codeowners_rules = rules;
+    match codeowners::load_codeowners_from_repo(repo_root)? {
+        CodeownersLoad::Absent => {}
+        CodeownersLoad::Present {
+            path,
+            rules,
+            skipped_lines,
+        } => {
+            catalog.set_codeowners(path, rules);
+            catalog.limitations.extend(skipped_lines);
+        }
     }
     Ok(catalog)
 }
@@ -30,11 +36,11 @@ pub fn resolve_path_review_ownership(
         return Err("path is empty".to_string());
     }
 
-    let policy_matches = policy::matching_policy_rules(&catalog.policy_rules, &path);
-    let codeowners_matches = codeowners::matching_rules(&catalog.codeowners_rules, &path);
+    let policy_matches = policy::matching_policy_rules(catalog.policy_rules(), &path);
+    let codeowners_matches = codeowners::matching_rules(catalog.codeowners_rules(), &path);
 
     let mut audit_trail = Vec::new();
-    let mut limitations = Vec::new();
+    let mut limitations = catalog.limitations.clone();
 
     if !policy_matches.is_empty() {
         append_audit(
@@ -47,7 +53,12 @@ pub fn resolve_path_review_ownership(
             return finish_resolution(
                 &path,
                 OwnershipSource::ExplicitUnsafeReviewConfig,
-                RuleView::from(rule),
+                RuleView {
+                    line_number: rule.line_number,
+                    pattern: &rule.pattern,
+                    negated: rule.negated,
+                    owner_tokens: &rule.owner_tokens,
+                },
                 &codeowners_matches,
                 &mut audit_trail,
                 std::mem::take(&mut limitations),
@@ -66,7 +77,12 @@ pub fn resolve_path_review_ownership(
             return finish_resolution(
                 &path,
                 OwnershipSource::Codeowners,
-                rule_from_codeowners(rule),
+                RuleView {
+                    line_number: rule.line_number,
+                    pattern: &rule.pattern,
+                    negated: false,
+                    owner_tokens: &rule.owner_tokens,
+                },
                 &[],
                 &mut audit_trail,
                 std::mem::take(&mut limitations),
@@ -99,15 +115,6 @@ struct RuleView<'a> {
     owner_tokens: &'a [String],
 }
 
-fn rule_from_codeowners(rule: &CodeownersRule) -> RuleView<'_> {
-    RuleView {
-        line_number: rule.line_number,
-        pattern: &rule.pattern,
-        negated: rule.negated,
-        owner_tokens: &rule.owner_tokens,
-    }
-}
-
 fn finish_resolution(
     path: &str,
     source: OwnershipSource,
@@ -133,7 +140,7 @@ fn finish_resolution(
                 line_number: co_rule.line_number,
                 owners: co_rule.owner_tokens.clone(),
                 selected: false,
-                negated: co_rule.negated,
+                negated: false,
             });
         }
     }
@@ -142,7 +149,7 @@ fn finish_resolution(
         limitations.push(OwnershipLimitation {
             code: "negated_path_rule".to_string(),
             detail: format!(
-                "Last matching rule `{}` is a negation; review owners are not inherited from earlier rules",
+                "Last matching review-ownership policy rule `{}` is a negation; review owners are not inherited from earlier rules",
                 rule.pattern
             ),
         });
@@ -248,26 +255,8 @@ fn append_audit(
                 line_number: rule.line_number,
                 owners: rule.owner_tokens.clone(),
                 selected: false,
-                negated: rule.negated,
+                negated: false,
             });
         }
-    }
-}
-
-impl RuleView<'_> {
-    fn from_policy(rule: &PolicyRule) -> RuleView<'_> {
-        RuleView {
-            line_number: rule.line_number,
-            pattern: &rule.pattern,
-            negated: rule.negated,
-            owner_tokens: &rule.owner_tokens,
-        }
-    }
-}
-
-// Policy branch uses PolicyRule directly in resolve — fix finish_resolution call for policy:
-impl<'a> From<&'a PolicyRule> for RuleView<'a> {
-    fn from(rule: &'a PolicyRule) -> Self {
-        RuleView::from_policy(rule)
     }
 }

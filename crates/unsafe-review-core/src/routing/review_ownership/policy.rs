@@ -1,3 +1,8 @@
+//! Repository-local review-ownership overlay (beats CODEOWNERS per #2320).
+//!
+//! Negation via `!pattern` or `negate = true` is supported here only; GitHub CODEOWNERS
+//! does not implement `!` negation.
+
 use globset::GlobMatcher;
 use serde::Deserialize;
 use std::path::Path;

@@ -1,12 +1,12 @@
+use super::types::OwnershipLimitation;
 use globset::{GlobBuilder, GlobMatcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One CODEOWNERS rule in file order (index drives last-match semantics).
 #[derive(Clone, Debug)]
 pub struct CodeownersRule {
     pub line_number: usize,
     pub pattern: String,
-    pub negated: bool,
     pub owner_tokens: Vec<String>,
     matcher: GlobMatcher,
 }
@@ -17,8 +17,17 @@ impl CodeownersRule {
     }
 }
 
-pub fn parse_codeowners_text(text: &str) -> Result<Vec<CodeownersRule>, String> {
-    let mut rules = Vec::new();
+#[derive(Clone, Debug, Default)]
+pub struct ParsedCodeowners {
+    pub rules: Vec<CodeownersRule>,
+    pub skipped_lines: Vec<OwnershipLimitation>,
+}
+
+/// Parse CODEOWNERS text. Invalid lines are skipped (GitHub ignores unusable lines) and
+/// recorded in `skipped_lines`. GitHub does not support `!` negation; a leading `!` is
+/// part of the pattern literal.
+pub fn parse_codeowners_text(text: &str) -> ParsedCodeowners {
+    let mut parsed = ParsedCodeowners::default();
     for (idx, raw_line) in text.lines().enumerate() {
         let line_number = idx + 1;
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -26,40 +35,35 @@ pub fn parse_codeowners_text(text: &str) -> Result<Vec<CodeownersRule>, String> 
             continue;
         }
         let mut parts = line.split_whitespace();
-        let pattern = parts
-            .next()
-            .ok_or_else(|| format!("CODEOWNERS line {line_number}: missing pattern"))?;
-        let mut negated = false;
-        let mut pattern_text = pattern.to_string();
-        if let Some(rest) = pattern_text.strip_prefix('!') {
-            negated = true;
-            pattern_text = rest.to_string();
-            if pattern_text.is_empty() {
-                return Err(format!(
-                    "CODEOWNERS line {line_number}: negation pattern is empty"
-                ));
-            }
+        let Some(pattern) = parts.next() else {
+            continue;
+        };
+        let pattern_text = pattern.to_string();
+        if pattern_text.is_empty() {
+            continue;
         }
         let owner_tokens: Vec<String> = parts.map(str::to_string).collect();
-        let matcher = compile_github_pattern(&pattern_text).map_err(|detail| {
-            format!("CODEOWNERS line {line_number}: pattern `{pattern_text}`: {detail}")
-        })?;
-        rules.push(CodeownersRule {
+        let matcher = match compile_github_pattern(&pattern_text) {
+            Ok(matcher) => matcher,
+            Err(detail) => {
+                parsed.skipped_lines.push(OwnershipLimitation {
+                    code: "codeowners_line_skipped".to_string(),
+                    detail: format!("CODEOWNERS line {line_number}: {detail}"),
+                });
+                continue;
+            }
+        };
+        parsed.rules.push(CodeownersRule {
             line_number,
-            pattern: if negated {
-                format!("!{pattern_text}")
-            } else {
-                pattern_text
-            },
-            negated,
+            pattern: pattern_text,
             owner_tokens,
             matcher,
         });
     }
-    Ok(rules)
+    parsed
 }
 
-pub fn discover_codeowners_path(repo_root: &Path) -> Option<std::path::PathBuf> {
+pub fn discover_codeowners_path(repo_root: &Path) -> Option<PathBuf> {
     const CANDIDATES: &[&str] = &[".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
     for candidate in CANDIDATES {
         let path = repo_root.join(candidate);
@@ -70,15 +74,28 @@ pub fn discover_codeowners_path(repo_root: &Path) -> Option<std::path::PathBuf> 
     None
 }
 
-pub fn load_codeowners_from_repo(
-    repo_root: &Path,
-) -> Result<(std::path::PathBuf, Vec<CodeownersRule>), String> {
-    let path = discover_codeowners_path(repo_root)
-        .ok_or_else(|| "no CODEOWNERS file in .github/, root, or docs/".to_string())?;
+#[derive(Clone, Debug)]
+pub enum CodeownersLoad {
+    Absent,
+    Present {
+        path: PathBuf,
+        rules: Vec<CodeownersRule>,
+        skipped_lines: Vec<OwnershipLimitation>,
+    },
+}
+
+pub fn load_codeowners_from_repo(repo_root: &Path) -> Result<CodeownersLoad, String> {
+    let Some(path) = discover_codeowners_path(repo_root) else {
+        return Ok(CodeownersLoad::Absent);
+    };
     let text =
         std::fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-    let rules = parse_codeowners_text(&text)?;
-    Ok((path, rules))
+    let parsed = parse_codeowners_text(&text);
+    Ok(CodeownersLoad::Present {
+        path,
+        rules: parsed.rules,
+        skipped_lines: parsed.skipped_lines,
+    })
 }
 
 pub fn matching_rules<'a>(
@@ -94,6 +111,9 @@ pub fn matching_rules<'a>(
 
 pub(crate) fn compile_github_pattern(pattern: &str) -> Result<GlobMatcher, String> {
     let glob_expr = github_pattern_to_glob(pattern);
+    if glob_expr.is_empty() {
+        return Err("empty glob".to_string());
+    }
     GlobBuilder::new(&glob_expr)
         .literal_separator(true)
         .build()
@@ -101,20 +121,30 @@ pub(crate) fn compile_github_pattern(pattern: &str) -> Result<GlobMatcher, Strin
         .map(|glob| glob.compile_matcher())
 }
 
-/// Translate GitHub CODEOWNERS path patterns into `globset` expressions.
-fn github_pattern_to_glob(pattern: &str) -> String {
+/// Translate GitHub CODEOWNERS path patterns into `globset` expressions (gitignore rules).
+pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return String::new();
     }
-    let anchored = pattern.strip_prefix('/');
-    let core = anchored.unwrap_or(pattern);
-    let mut glob = if anchored.is_some() {
+    let leading_anchor = pattern.starts_with('/');
+    let without_leading = pattern.trim_start_matches('/');
+    let directory_trailing = without_leading.ends_with('/');
+    let core = without_leading.trim_end_matches('/');
+
+    let anchored = leading_anchor || core.contains('/');
+    let mut glob = if anchored {
         core.to_string()
+    } else if directory_trailing {
+        format!("{core}/**")
     } else {
         format!("**/{core}")
     };
-    if glob.ends_with('/') {
+
+    if directory_trailing && anchored {
+        if !glob.ends_with('/') {
+            glob.push('/');
+        }
         glob.push_str("**");
     }
     glob
@@ -126,30 +156,98 @@ mod tests {
 
     #[test]
     fn ownership_codeowners_github_path_mapping() -> Result<(), String> {
-        let rule = compile_github_pattern("*.rs")
-            .map(|matcher| matcher.is_match("src/lib.rs"))
-            .map_err(|err| err.to_string())?;
-        assert!(rule);
-        let rule_root = compile_github_pattern("/docs/*").map_err(|err| err.to_string())?;
-        assert!(rule_root.is_match("docs/guide.md"));
-        assert!(!rule_root.is_match("src/docs/guide.md"));
+        assert!(
+            compile_github_pattern("*.rs")?.is_match("src/lib.rs"),
+            "unanchored *.rs matches any depth"
+        );
+        let docs_star = compile_github_pattern("docs/*")?;
+        assert!(docs_star.is_match("docs/guide.md"));
+        assert!(
+            !docs_star.is_match("src/docs/guide.md"),
+            "docs/* is repository-root anchored"
+        );
+        let crates = compile_github_pattern("crates/**")?;
+        assert!(crates.is_match("crates/runtime/lib.rs"));
+        assert!(
+            !crates.is_match("vendor/crates/x.rs"),
+            "crates/** does not match under vendor/"
+        );
         Ok(())
     }
 
     #[test]
     fn ownership_codeowners_last_rule_matching_keeps_file_order() -> Result<(), String> {
-        let rules = parse_codeowners_text(
+        let parsed = parse_codeowners_text(
             "* @global\n\
              crates/runtime/** @runtime\n\
              crates/runtime/core/ @core\n",
-        )?;
+        );
         let path = "crates/runtime/core/src/lib.rs";
-        let matches = matching_rules(&rules, path);
+        let matches = matching_rules(&parsed.rules, path);
         assert_eq!(matches.len(), 3);
         let (_, last) = matches
             .last()
             .ok_or_else(|| "expected a last match".to_string())?;
         assert_eq!(last.owner_tokens, vec!["@core".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_bang_prefix_is_literal_not_github_negation() -> Result<(), String> {
+        let parsed = parse_codeowners_text(
+            "* @fallback\n\
+             !vendor/** @ignored-syntax\n",
+        );
+        let resolved = matching_rules(&parsed.rules, "vendor/lib.rs");
+        let (_, last) = resolved
+            .last()
+            .ok_or_else(|| "expected last match".to_string())?;
+        assert_eq!(
+            last.owner_tokens,
+            vec!["@fallback".to_string()],
+            "GitHub does not apply ! negation; only * matches vendor/lib.rs"
+        );
+        assert!(parsed.skipped_lines.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_skips_invalid_line_and_keeps_valid_rules() -> Result<(), String> {
+        let parsed = parse_codeowners_text("valid/ @ok\n[bogus\nstill/* @still\n");
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.skipped_lines.len(), 1);
+        assert!(parsed.skipped_lines[0].code == "codeowners_line_skipped");
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_file_precedence_prefers_dot_github() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!(
+            "unsafe-review-co-precedence-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".github")).map_err(|err| err.to_string())?;
+        std::fs::write(root.join(".github/CODEOWNERS"), "src/** @from-dot-github\n")
+            .map_err(|err| err.to_string())?;
+        std::fs::write(root.join("CODEOWNERS"), "src/** @from-root\n")
+            .map_err(|err| err.to_string())?;
+        let load = load_codeowners_from_repo(&root)?;
+        let CodeownersLoad::Present { path, rules, .. } = load else {
+            return Err("expected CODEOWNERS present".to_string());
+        };
+        assert!(
+            path.ends_with(".github/CODEOWNERS"),
+            "first existing file in GitHub order must win"
+        );
+        let matches = matching_rules(&rules, "src/lib.rs");
+        let match_last = matches
+            .last()
+            .ok_or_else(|| "expected match".to_string())?;
+        assert_eq!(
+            match_last.1.owner_tokens,
+            vec!["@from-dot-github".to_string()]
+        );
         Ok(())
     }
 }
