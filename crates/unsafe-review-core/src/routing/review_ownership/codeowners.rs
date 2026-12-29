@@ -130,15 +130,6 @@ fn pattern_has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
 
-/// Anchored patterns whose final segment is a dotted non-hidden name (e.g. `src/lib.rs`)
-/// match only that path, not hypothetical children under a same-named directory.
-fn anchored_dotted_final_segment(core: &str) -> bool {
-    let Some(last) = core.rsplit('/').next() else {
-        return false;
-    };
-    last.contains('.') && !last.starts_with('.')
-}
-
 fn github_pattern_to_primary_glob(pattern: &str) -> (String, String, bool) {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -150,7 +141,7 @@ fn github_pattern_to_primary_glob(pattern: &str) -> (String, String, bool) {
     let core = without_leading.trim_end_matches('/').to_string();
 
     let anchored = leading_anchor || core.contains('/');
-    let basename_directory = directory_trailing && !core.contains('/');
+    let basename_directory = directory_trailing && !core.contains('/') && !leading_anchor;
 
     let mut glob = if basename_directory {
         format!("**/{core}/**")
@@ -176,9 +167,6 @@ pub(crate) fn github_pattern_globs(pattern: &str) -> Vec<String> {
         return Vec::new();
     }
     if pattern_has_wildcard(&core) || primary.ends_with("/**") {
-        return vec![primary];
-    }
-    if leading_anchor && anchored_dotted_final_segment(&core) {
         return vec![primary];
     }
     let descendant = format!("{primary}/**");
@@ -215,7 +203,11 @@ mod tests {
         assert!(pattern_matches("docs/", "sub/docs/guide.md")?);
         assert!(pattern_matches("/apps/github", "apps/github/src/lib.rs")?);
         assert!(pattern_matches("/src/lib.rs", "src/lib.rs")?);
-        assert!(!pattern_matches("/src/lib.rs", "src/lib.rs/extra")?);
+        assert!(pattern_matches("/docs/", "docs/guide.md")?);
+        assert!(!pattern_matches("/docs/", "vendor/docs/guide.md")?);
+        assert!(!pattern_matches("/apps/", "src/apps/x.rs")?);
+        assert!(pattern_matches("/docs/v1.2", "docs/v1.2/intro.md")?);
+        assert!(pattern_matches("/foo.d", "foo.d/bar")?);
         assert!(pattern_matches("Makefile", "Makefile")?);
         assert!(pattern_matches("Makefile", "src/Makefile")?);
         assert!(pattern_matches("LICENSE", "LICENSE")?);
@@ -248,6 +240,57 @@ mod tests {
                 vec![owner.to_string()],
                 "last owner for {path}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_root_anchored_directory_trailing_slash() -> Result<(), String> {
+        let parsed = parse_codeowners_text(
+            "/docs/ @root-docs\n\
+             /apps/ @root-apps\n",
+        );
+        assert_owner_last(&parsed, "docs/guide.md", Some("@root-docs"))?;
+        assert_owner_last(&parsed, "vendor/docs/guide.md", None)?;
+        assert_owner_last(&parsed, "src/apps/x.rs", None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_dotted_literal_path_covers_descendants() -> Result<(), String> {
+        let parsed = parse_codeowners_text(
+            "/docs/v1.2 @a\n\
+             /foo.d @b\n\
+             /src/lib.rs @c\n",
+        );
+        assert_owner_last(&parsed, "docs/v1.2/intro.md", Some("@a"))?;
+        assert_owner_last(&parsed, "foo.d/bar", Some("@b"))?;
+        assert_owner_last(&parsed, "src/lib.rs", Some("@c"))?;
+        Ok(())
+    }
+
+    fn assert_owner_last(
+        parsed: &ParsedCodeowners,
+        path: &str,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        let matches = matching_rules(&parsed.rules, path);
+        match expected {
+            Some(owner) => {
+                let (_, last) = matches
+                    .last()
+                    .ok_or_else(|| format!("expected match for {path}"))?;
+                assert_eq!(
+                    last.owner_tokens,
+                    vec![owner.to_string()],
+                    "last owner for {path}"
+                );
+            }
+            None => assert!(
+                matches.is_empty(),
+                "expected no rule match for {path}, got {}",
+                matches.len()
+            ),
         }
         Ok(())
     }
