@@ -1,0 +1,9 @@
+schema_version = "1"
+artifact_id = "LIFECYCLE-AUDIT-STALE-OBS"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/108"
+contract_status = "implemented"
+claim_boundary = "Fixture for stale committed remote_observation metadata."
+
+[remote_observation]
+as_of = "2026-01-01"
+issue_state = "open"

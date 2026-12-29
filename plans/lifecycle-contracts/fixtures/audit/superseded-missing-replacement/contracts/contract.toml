@@ -1,0 +1,5 @@
+schema_version = "1"
+artifact_id = "LIFECYCLE-AUDIT-SUPERSEDED"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/104"
+contract_status = "superseded"
+claim_boundary = "Fixture for superseded contract missing replacement link."

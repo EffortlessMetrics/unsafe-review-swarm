@@ -1,0 +1,6 @@
+schema_version = "1"
+artifact_id = "LIFECYCLE-INVALID-SCHED"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1"
+contract_status = "draft"
+claim_boundary = "Invalid because it smuggles scheduling state into a durable contract."
+priority = "P0"

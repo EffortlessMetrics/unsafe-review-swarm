@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EffortlessMetrics/unsafe-review-swarm/blob/main/docs/schemas/lifecycle-linked-contract.schema.json",
+  "title": "Lifecycle-linked durable contract",
+  "description": "Durable lifecycle fields for issue-linked work aligned with the spec-system graph. Not a scheduler.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "artifact_id",
+    "issue",
+    "contract_status",
+    "claim_boundary"
+  ],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "artifact_id": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9._-]+$"
+    },
+    "issue": {
+      "type": "string",
+      "pattern": "^https://github\\.com/[^/]+/[^/]+/issues/[1-9][0-9]*$"
+    },
+    "pr": {
+      "type": "string",
+      "pattern": "^https://github\\.com/[^/]+/[^/]+/pull/[1-9][0-9]*$"
+    },
+    "contract_status": {
+      "enum": [
+        "draft",
+        "ready",
+        "implemented",
+        "completed",
+        "blocked",
+        "deferred",
+        "superseded",
+        "rejected"
+      ]
+    },
+    "claim_boundary": { "type": "string", "minLength": 1 },
+    "closeout": { "type": "string", "minLength": 1 },
+    "replacement": { "type": "string", "minLength": 1 },
+    "dependencies": { "$ref": "#/$defs/string_array" },
+    "blockers": { "$ref": "#/$defs/string_array" },
+    "remote_observation": { "$ref": "#/$defs/remote_observation" }
+  },
+  "$defs": {
+    "string_array": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "remote_observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["as_of", "issue_state"],
+      "properties": {
+        "as_of": { "type": "string", "minLength": 1 },
+        "issue_state": { "enum": ["open", "closed"] },
+        "disposition_comment_present": { "type": "boolean" }
+      }
+    }
+  }
+}

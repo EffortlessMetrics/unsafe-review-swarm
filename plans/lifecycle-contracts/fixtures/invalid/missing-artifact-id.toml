@@ -1,0 +1,4 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1"
+contract_status = "draft"
+claim_boundary = "Invalid because artifact_id is required."

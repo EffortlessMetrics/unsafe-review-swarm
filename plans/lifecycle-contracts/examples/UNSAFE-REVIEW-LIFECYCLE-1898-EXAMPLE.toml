@@ -1,0 +1,5 @@
+schema_version = "1"
+artifact_id = "LIFECYCLE-1898-EXAMPLE"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1898"
+contract_status = "implemented"
+claim_boundary = "Structural example for lifecycle-linked contracts; does not prove implementation correctness or safety."

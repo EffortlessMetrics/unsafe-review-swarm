@@ -45,6 +45,7 @@ mod first_hour;
 mod fixture_surfaces;
 mod fuzz_artifact_checks;
 mod latency_baseline;
+mod lifecycle_disposition_audit;
 mod lsp_smoke;
 mod markdown;
 mod public_badges;
@@ -960,6 +961,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         commands::XtaskCommand::CheckRealPrCorpus => real_pr_corpus::check(),
         commands::XtaskCommand::CheckReleaseTruth => release_truth::check_release_truth(),
+        commands::XtaskCommand::CheckLifecycleDispositions => lifecycle_disposition_audit::check(),
+        commands::XtaskCommand::AuditLifecycleDispositions(raw_args) => {
+            lifecycle_disposition_audit::run_audit_cli(&raw_args)
+        }
         commands::XtaskCommand::CheckCorpusPartitions => corpus_partitions::check(),
         commands::XtaskCommand::CheckSeamBatch => seam_batch::check(),
         commands::XtaskCommand::CheckEvidenceLossChallenges => evidence_loss_challenges::check(),
@@ -1001,7 +1006,7 @@ fn print_help() {
 /// command list; the trailing note records that classification.
 fn help_text() -> String {
     format!(
-        "xtask options before command: [--workspace-root <path>] (or {WORKSPACE_ROOT_ENV})\nxtask commands: check-pr, check-docs, check-policy, check-support-tiers, check-fixtures, check-calibration, check-dogfood, check-fuzz, cleanup-audit, check-doc-artifacts, check-work-specs, check-subagent-briefs, check-subagent-results, check-docs-automation, check-spec-status, check-public-surfaces, check-package-boundary, check-ci-lanes, ci-test (run structured tests), ci-test-validate <dir> (validate structured diagnostics), check-advisory-artifacts <dir>, check-first-pr-artifacts <dir>, check-manual-candidate-examples, check-first-hour, dogfood-usefulness, external-pilot-rollup, lsp-smoke, latency-baseline [--out <path>] [--runs <N>] [--skip-lsp] [--skip-repo], sync-calibration-snapshot, source-divergence, check-source-sync, bless-goldens [fixture ...], corpus-backstop [--out <path>], check-corpus-backstop-schema <path>, corpus-usefulness [--out <path>], check-corpus-usefulness-schema <path>, check-detector-contracts, check-self-unsafe, check-stance-decisions, check-stance-coverage, check-spec-coverage, check-fixture-surface-parity, check-surface-determinism, check-real-pr-corpus, check-release-truth, check-corpus-partitions, check-seam-batch, check-evidence-loss-challenges, check-external-pilots, check-local [--base <ref>] [--format human|json] [--out <path>], dogfood-exec [--target <id>] [--include-holdout] [--work-dir <path>] [--max-cards <N>] [--strict] [--clean] [--timeout <secs>], workflow-pin-sync [--check] [--write] [--format human|json]\nnot listed: check-goals (deprecated compatibility) and check-local-run (internal subprocess plumbing); both remain parseable"
+        "xtask options before command: [--workspace-root <path>] (or {WORKSPACE_ROOT_ENV})\nxtask commands: check-pr, check-docs, check-policy, check-support-tiers, check-fixtures, check-calibration, check-dogfood, check-fuzz, cleanup-audit, check-doc-artifacts, check-work-specs, check-subagent-briefs, check-subagent-results, check-docs-automation, check-spec-status, check-public-surfaces, check-package-boundary, check-ci-lanes, ci-test (run structured tests), ci-test-validate <dir> (validate structured diagnostics), check-advisory-artifacts <dir>, check-first-pr-artifacts <dir>, check-manual-candidate-examples, check-first-hour, dogfood-usefulness, external-pilot-rollup, lsp-smoke, latency-baseline [--out <path>] [--runs <N>] [--skip-lsp] [--skip-repo], sync-calibration-snapshot, source-divergence, check-source-sync, bless-goldens [fixture ...], corpus-backstop [--out <path>], check-corpus-backstop-schema <path>, corpus-usefulness [--out <path>], check-corpus-usefulness-schema <path>, check-detector-contracts, check-self-unsafe, check-stance-decisions, check-stance-coverage, check-spec-coverage, check-fixture-surface-parity, check-surface-determinism, check-real-pr-corpus, check-release-truth, check-lifecycle-dispositions, audit-lifecycle-dispositions [--snapshot <path>] [--contracts-root <path>] [--format human|json], check-corpus-partitions, check-seam-batch, check-evidence-loss-challenges, check-external-pilots, check-local [--base <ref>] [--format human|json] [--out <path>], dogfood-exec [--target <id>] [--include-holdout] [--work-dir <path>] [--max-cards <N>] [--strict] [--clean] [--timeout <secs>], workflow-pin-sync [--check] [--write] [--format human|json]\nnot listed: check-goals (deprecated compatibility) and check-local-run (internal subprocess plumbing); both remain parseable"
     )
 }
 
@@ -1275,6 +1280,7 @@ fn check_policy() -> Result<(), String> {
     stance_checks::check_stance_decisions()?;
     stance_checks::check_stance_coverage()?;
     stance_checks::check_spec_coverage()?;
+    lifecycle_disposition_audit::check()?;
     println!("check-policy: ok");
     Ok(())
 }

@@ -1,0 +1,5 @@
+schema_version = "1"
+artifact_id = "LIFECYCLE-AUDIT-PENDING-CLOSED"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/102"
+contract_status = "implemented"
+claim_boundary = "Fixture for pending local state vs closed remote issue."

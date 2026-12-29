@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/EffortlessMetrics/unsafe-review-swarm/blob/main/docs/schemas/github-disposition-snapshot.schema.json",
+  "title": "GitHub disposition snapshot",
+  "description": "Offline recorded issue/PR disposition inputs for lifecycle reconciliation. Not a portfolio mirror or scheduler.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "as_of", "source"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "as_of": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Observation timestamp for this snapshot; stale relative to newer snapshots."
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "How the snapshot was produced (fixture, recorded export, operator paste)."
+    },
+    "issues": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/issue_entry" }
+    },
+    "pull_requests": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/pull_request_entry" }
+    }
+  },
+  "$defs": {
+    "issue_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "found"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://github\\.com/[^/]+/[^/]+/issues/[1-9][0-9]*$"
+        },
+        "found": { "type": "boolean" },
+        "state": {
+          "enum": ["open", "closed"],
+          "description": "Required when found is true."
+        },
+        "disposition_comment_present": {
+          "type": "boolean",
+          "description": "Whether a durable disposition comment exists on the issue thread."
+        },
+        "relocated_url": {
+          "type": "string",
+          "pattern": "^https://github\\.com/[^/]+/[^/]+/issues/[1-9][0-9]*$"
+        }
+      }
+    },
+    "pull_request_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "found"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https://github\\.com/[^/]+/[^/]+/pull/[1-9][0-9]*$"
+        },
+        "found": { "type": "boolean" },
+        "state": {
+          "enum": ["open", "closed", "merged"],
+          "description": "Required when found is true."
+        },
+        "relocated_url": {
+          "type": "string",
+          "pattern": "^https://github\\.com/[^/]+/[^/]+/pull/[1-9][0-9]*$"
+        }
+      }
+    }
+  }
+}

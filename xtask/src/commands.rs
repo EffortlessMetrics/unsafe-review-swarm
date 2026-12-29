@@ -47,6 +47,8 @@ pub(crate) enum XtaskCommand {
     CheckCorpusPartitions,
     CheckSeamBatch,
     CheckReleaseTruth,
+    CheckLifecycleDispositions,
+    AuditLifecycleDispositions(Vec<String>),
     CheckEvidenceLossChallenges,
     CheckExternalPilots,
     ExternalPilotRollup,
@@ -177,6 +179,14 @@ impl XtaskCommand {
             }
             Some("check-release-truth") => {
                 parse_no_extra(args, "check-release-truth", Self::CheckReleaseTruth)
+            }
+            Some("check-lifecycle-dispositions") => parse_no_extra(
+                args,
+                "check-lifecycle-dispositions",
+                Self::CheckLifecycleDispositions,
+            ),
+            Some("audit-lifecycle-dispositions") => {
+                Ok(Self::AuditLifecycleDispositions(args.to_vec()))
             }
             Some("check-corpus-partitions") => {
                 parse_no_extra(args, "check-corpus-partitions", Self::CheckCorpusPartitions)

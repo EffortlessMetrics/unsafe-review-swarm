@@ -1,0 +1,1 @@
+discrepancy_kinds = ["local_pending_remote_closed", "observation_mismatches_snapshot", "observation_mismatches_snapshot"]
