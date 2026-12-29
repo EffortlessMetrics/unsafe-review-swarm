@@ -13,6 +13,7 @@ pub mod handoff;
 mod input;
 mod output;
 mod policy;
+pub mod routing;
 mod util;
 
 pub use output::agent::index::{
@@ -106,6 +107,11 @@ pub use input::stages::{
     AnalysisStage, FactRequirement, FactState, STAGE_SCHEMA_VERSION, StageCompleteness,
     StageConfigurationInput, StageInventory, StageRecord, assemble_stage_inventory,
     render_stages_human,
+};
+pub use routing::{
+    EscalationState, OwnerKind, OwnerScope, OwnershipApplicability, OwnershipCatalog,
+    OwnershipLimitation, OwnershipSource, ReviewOwner, ReviewOwnership, ReviewSubject,
+    load_ownership_catalog, resolve_path_review_ownership,
 };
 
 /// Compute the SHA-256 hex digest of raw bytes.

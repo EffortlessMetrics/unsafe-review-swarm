@@ -1,0 +1,48 @@
+# Issue-linked work specification for offline review-ownership discovery (PR 1).
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2320"
+kind = "correctness"
+objective = "Parse repository CODEOWNERS and optional unsafe-review ownership policy offline, resolve human review owners with explicit precedence, and surface escalation targets for human-only stops without conflating Rust item owners with review routing."
+user_outcome = "A maintainer or agent packet can name CODEOWNERS-backed review owners, provenance, and an unowned state for a changed path without network lookup; precedence and last-match behavior are test-pinned."
+claim_boundary = "This slice proves deterministic owner discovery, CODEOWNERS last-match semantics, explicit-policy precedence, and escalation routing evidence; it does not request GitHub reviewers, prove safety, discharge obligations, change first-screen ranking, or wire full agent-packet projection (PR 2)."
+
+[scope]
+included = [
+    "ReviewOwnership projection types distinct from Rust site `owner` strings",
+    "CODEOWNERS discovery (.github/CODEOWNERS, CODEOWNERS, docs/CODEOWNERS) with GitHub file precedence",
+    "GitHub-style path matching with last matching rule wins",
+    "Optional `.unsafe-review/review-ownership.toml` explicit policy beating CODEOWNERS",
+    "EscalationState for human-review-required vs unowned vs routine",
+    "Precedence edge-case unit tests: last-match-wins, negation/absent owners, nested paths, policy override",
+    "Thin CLI and product e2e tests calling the core resolver on a disposable repository",
+]
+excluded = [
+    "Git blame, contributor scoring, or automatic reviewer requests",
+    "Agent packet / explain / map surfacing (PR 2)",
+    "Full manifest/module policy source (stub remains visible)",
+    "Hosted handoff or comment posting",
+    "Support-tier promotion or calibration claims",
+]
+
+[[invariant]]
+id = "INV-1"
+text = "Review routing owners remain distinct from analyzer item owners; routing never suppresses cards or discharges obligations."
+
+[[invariant]]
+id = "INV-2"
+text = "Offline resolution never requires network or GitHub API access."
+
+[[acceptance]]
+id = "AC-2320-PR1-1"
+text = "CODEOWNERS last-match, negation, absent owners, and nested path controls pass targeted ownership tests."
+proof = ["cargo test -p unsafe-review-core ownership --locked"]
+
+[[acceptance]]
+id = "AC-2320-PR1-2"
+text = "CLI and product crates expose at least one ownership routing smoke test."
+proof = ["cargo test -p unsafe-review-cli ownership --locked", "cargo test -p unsafe-review --test ownership_routing --locked"]
+
+[[acceptance]]
+id = "AC-2320-PR1-3"
+text = "Full workspace gate stays green."
+proof = ["cargo fmt --check", "cargo check --workspace --all-targets --locked", "cargo clippy --workspace --all-targets --locked -- -D warnings", "cargo test --workspace --all-targets --locked", "RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --locked", "cargo run --locked -p xtask -- check-pr"]
