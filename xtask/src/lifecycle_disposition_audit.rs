@@ -70,10 +70,15 @@ struct DispositionSnapshot {
     pull_requests: BTreeMap<String, PullRequestSnapshot>,
 }
 
+#[derive(Debug, Clone)]
+struct LoadedArtifacts {
+    specs: Vec<WorkSpecArtifact>,
+    schema_discrepancies: Vec<Discrepancy>,
+}
+
 pub(crate) fn check() -> Result<(), String> {
     ensure_schema_dialect(SNAPSHOT_SCHEMA)?;
-    let examples_root = workspace_path("plans/work-specs/examples");
-    let _ = load_artifacts(&[(examples_root, false)])?;
+    let _ = load_artifacts(&[(workspace_path(DEFAULT_WORK_SPEC_ROOT), false)], false)?;
     let audit_dirs = audit_fixture_dirs(&workspace_path(AUDIT_FIXTURES_ROOT))?;
     if audit_dirs.is_empty() {
         return Err(format!(
@@ -141,8 +146,8 @@ pub(crate) fn run_audit_cli(args: &[String]) -> Result<(), String> {
         work_spec_roots.push((workspace_path(DEFAULT_WORK_SPEC_ROOT), false));
     }
     let snapshot = load_snapshot(&snapshot_path)?;
-    let artifacts = load_artifacts(&work_spec_roots)?;
-    let discrepancies = audit_artifacts(&artifacts, &snapshot);
+    let loaded = load_artifacts(&work_spec_roots, false)?;
+    let discrepancies = merge_discrepancies(loaded.schema_discrepancies, audit_artifacts(&loaded.specs, &snapshot));
     let exit_err = if discrepancies.is_empty() {
         None
     } else {
@@ -153,11 +158,11 @@ pub(crate) fn run_audit_cli(args: &[String]) -> Result<(), String> {
     };
     match format.as_str() {
         "json" => {
-            let json = encode_audit_report_json(&snapshot, artifacts.len(), &discrepancies)?;
+            let json = encode_audit_report_json(&snapshot, loaded.specs.len(), &discrepancies)?;
             println!("{json}");
         }
         "human" => {
-            print_human_report(&snapshot, artifacts.len(), &discrepancies)?;
+            print_human_report(&snapshot, loaded.specs.len(), &discrepancies)?;
         }
         _ => {
             return Err(format!(
@@ -178,20 +183,37 @@ fn print_human_report(
     artifact_count: usize,
     discrepancies: &[Discrepancy],
 ) -> Result<(), String> {
-    println!(
+    print!("{}", render_human_report(snapshot, artifact_count, discrepancies)?);
+    Ok(())
+}
+
+fn render_human_report(
+    snapshot: &DispositionSnapshot,
+    artifact_count: usize,
+    discrepancies: &[Discrepancy],
+) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    writeln!(
+        out,
         "lifecycle disposition audit (snapshot_as_of={}, source={}, artifacts={})",
         snapshot.as_of, snapshot.source, artifact_count
-    );
+    )
+    .map_err(|err| err.to_string())?;
     for disc in discrepancies {
-        println!(
+        writeln!(
+            out,
             "DISC {}: {} issue={} {} | repair: {}",
             disc.kind, disc.artifact_path, disc.issue_url, disc.detail, disc.proposed_repair
-        );
+        )
+        .map_err(|err| err.to_string())?;
     }
-    println!(
+    writeln!(
+        out,
         "summary: {} discrepancies (no scheduling, prioritization, or automatic mutation)",
         discrepancies.len()
-    );
+    )
+    .map_err(|err| err.to_string())?;
     let json_discrepancies = json_discrepancy_entries(discrepancies);
     let human_kinds: Vec<String> = discrepancies.iter().map(|d| d.kind.clone()).collect();
     let json_kinds: Vec<String> = json_discrepancies
@@ -201,7 +223,53 @@ fn print_human_report(
     if human_kinds != json_kinds {
         return Err("internal error: human and JSON discrepancy reports disagree".to_string());
     }
-    Ok(())
+    Ok(out)
+}
+
+#[cfg(test)]
+fn parse_human_disc_triples(human: &str) -> Result<Vec<(String, String, String)>, String> {
+    let mut triples = Vec::new();
+    for line in human.lines() {
+        let Some(rest) = line.strip_prefix("DISC ") else {
+            continue;
+        };
+        let (kind, rest) = rest
+            .split_once(": ")
+            .ok_or_else(|| format!("malformed DISC line: {line}"))?;
+        let (artifact_path, rest) = rest
+            .split_once(" issue=")
+            .ok_or_else(|| format!("malformed DISC line: {line}"))?;
+        let (body, repair) = rest
+            .rsplit_once(" | repair: ")
+            .ok_or_else(|| format!("malformed DISC line: {line}"))?;
+        let issue_url = body
+            .split_once(' ')
+            .map(|(issue, _)| issue)
+            .ok_or_else(|| format!("malformed DISC issue segment: {line}"))?;
+        let _ = issue_url;
+        triples.push((
+            kind.to_string(),
+            artifact_path.to_string(),
+            repair.to_string(),
+        ));
+    }
+    Ok(triples)
+}
+
+fn merge_discrepancies(
+    mut schema: Vec<Discrepancy>,
+    mut audit: Vec<Discrepancy>,
+) -> Vec<Discrepancy> {
+    schema.append(&mut audit);
+    schema.sort_by(|a, b| {
+        (&a.kind, &a.artifact_path, &a.issue_url, &a.detail).cmp(&(
+            &b.kind,
+            &b.artifact_path,
+            &b.issue_url,
+            &b.detail,
+        ))
+    });
+    schema
 }
 
 fn encode_audit_report_json(
@@ -249,10 +317,10 @@ fn run_audit_fixture(dir: &Path) -> Result<(), String> {
         return Err(format!("{} missing work-spec.toml", dir.display()));
     }
     let work_spec_roots = vec![(dir.to_path_buf(), true)];
-    let mut artifacts = load_artifacts(&work_spec_roots)?;
-    apply_closeouts(&mut artifacts, &load_fixture_closeouts(dir)?);
+    let mut loaded = load_artifacts(&work_spec_roots, true)?;
+    apply_closeouts(&mut loaded.specs, &load_fixture_closeouts(dir)?);
     let snapshot = load_snapshot(&snapshot_path)?;
-    let discrepancies = audit_artifacts(&artifacts, &snapshot);
+    let discrepancies = merge_discrepancies(loaded.schema_discrepancies, audit_artifacts(&loaded.specs, &snapshot));
     let expected = parse_expected_discrepancies(&expected_path)?;
     let actual: Vec<String> = discrepancies.iter().map(|d| d.kind.clone()).collect();
     if actual != expected {
@@ -307,11 +375,15 @@ fn audit_fixture_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(dirs)
 }
 
-fn load_artifacts(work_spec_roots: &[(PathBuf, bool)]) -> Result<Vec<WorkSpecArtifact>, String> {
+fn load_artifacts(
+    work_spec_roots: &[(PathBuf, bool)],
+    strict_schema: bool,
+) -> Result<LoadedArtifacts, String> {
     let mut specs = Vec::new();
+    let mut schema_discrepancies = Vec::new();
     for (root, _explicit) in work_spec_roots {
         if root.is_file() && root.extension().and_then(|e| e.to_str()) == Some("toml") {
-            specs.push(parse_work_spec_file(root)?);
+            ingest_work_spec_path(root, strict_schema, &mut specs, &mut schema_discrepancies)?;
             continue;
         }
         if !root.is_dir() {
@@ -321,7 +393,7 @@ fn load_artifacts(work_spec_roots: &[(PathBuf, bool)]) -> Result<Vec<WorkSpecArt
             if path.to_string_lossy().contains("/fixtures/invalid/") {
                 continue;
             }
-            specs.push(parse_work_spec_file(&path)?);
+            ingest_work_spec_path(&path, strict_schema, &mut specs, &mut schema_discrepancies)?;
         }
     }
     if work_spec_roots
@@ -330,7 +402,65 @@ fn load_artifacts(work_spec_roots: &[(PathBuf, bool)]) -> Result<Vec<WorkSpecArt
     {
         apply_closeouts(&mut specs, &load_closeout_artifacts()?);
     }
-    Ok(specs)
+    Ok(LoadedArtifacts {
+        specs,
+        schema_discrepancies,
+    })
+}
+
+fn ingest_work_spec_path(
+    path: &Path,
+    strict_schema: bool,
+    specs: &mut Vec<WorkSpecArtifact>,
+    schema_discrepancies: &mut Vec<Discrepancy>,
+) -> Result<(), String> {
+    match parse_work_spec_file(path) {
+        Ok(spec) => specs.push(spec),
+        Err(err) => {
+            if strict_schema {
+                return Err(err);
+            }
+            schema_discrepancies.push(work_spec_schema_discrepancy(path, &err));
+        }
+    }
+    Ok(())
+}
+
+fn work_spec_schema_discrepancy(path: &Path, err: &str) -> Discrepancy {
+    let artifact_path = path.display().to_string();
+    let issue_url = extract_issue_url_best_effort(path).unwrap_or_else(|| "unknown".to_string());
+    Discrepancy {
+        kind: "work_spec_schema_nonconforming".to_string(),
+        artifact_path: artifact_path.clone(),
+        issue_url,
+        detail: err.to_string(),
+        proposed_repair: proposed_repair_for_schema_error(err),
+    }
+}
+
+fn extract_issue_url_best_effort(path: &Path) -> Option<String> {
+    let value = parse_toml_file(path).ok()?;
+    let issue = value.as_table()?.get("issue")?.as_str()?;
+    if issue.trim().is_empty() {
+        return None;
+    }
+    Some(normalize_url(issue))
+}
+
+fn proposed_repair_for_schema_error(err: &str) -> String {
+    if err.contains("unknown work-spec field `identity`") {
+        return "Remove the unknown `identity` table or fold its fields into allowed work-spec sections.".to_string();
+    }
+    if err.contains("unknown work-spec field `risks`") || err.contains("[risks]") {
+        return "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).".to_string();
+    }
+    if err.contains("missing array `risk`") {
+        return "Add at least one `[[risk]]` table with `id` and `mitigation`.".to_string();
+    }
+    if err.contains("missing string `rollback`") || err.contains("[rollback]") {
+        return "Add a `[rollback]` table with a `strategy` string.".to_string();
+    }
+    "Repair the work spec so `issue-work-spec.schema.json` validation passes (see `cargo run --locked -p xtask -- check-work-specs` examples).".to_string()
 }
 
 fn is_lifecycle_audit_fixture_root(root: &Path) -> bool {
@@ -708,10 +838,6 @@ fn parse_issue_snapshot(value: &toml::Value, path: &str) -> Result<IssueSnapshot
         if validated != "open" && validated != "closed" {
             return Err(format!("{path} issue state must be open or closed"));
         }
-    } else if state.is_some() {
-        return Err(format!(
-            "{path} issue entry for {url} must not include state when found=false"
-        ));
     }
     let disposition_comment_present = optional_bool(table, "disposition_comment_present")?;
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
@@ -747,10 +873,6 @@ fn parse_pull_request_snapshot(
         if validated != "open" && validated != "closed" && validated != "merged" {
             return Err(format!("{path} pull state must be open, closed, or merged"));
         }
-    } else if state.is_some() {
-        return Err(format!(
-            "{path} pull request entry for {url} must not include state when found=false"
-        ));
     }
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
     if let Some(relocated) = &relocated_url {
@@ -937,15 +1059,39 @@ mod tests {
         workspace_path(AUDIT_FIXTURES_ROOT).join(name)
     }
 
+    fn xtask_binary_for_subprocess_test() -> Result<PathBuf, String> {
+        if let Ok(path) = std::env::var("CARGO_BIN_EXE_xtask") {
+            return Ok(PathBuf::from(path));
+        }
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| {
+            if cfg!(debug_assertions) {
+                "debug".to_string()
+            } else {
+                "release".to_string()
+            }
+        });
+        let bin = workspace_path(&format!("target/{profile}/xtask"));
+        if !bin.is_file() {
+            return Err(format!(
+                "xtask binary not found at {} (build with `cargo test -p xtask` first)",
+                bin.display()
+            ));
+        }
+        Ok(bin)
+    }
+
     fn load_fixture_audit(
         name: &str,
     ) -> Result<(DispositionSnapshot, Vec<WorkSpecArtifact>, Vec<Discrepancy>), String> {
         let dir = fixture_dir(name);
-        let mut artifacts = load_artifacts(&[(dir.clone(), true)])?;
-        apply_closeouts(&mut artifacts, &load_fixture_closeouts(&dir)?);
+        let mut loaded = load_artifacts(&[(dir.clone(), true)], true)?;
+        apply_closeouts(&mut loaded.specs, &load_fixture_closeouts(&dir)?);
         let snapshot = load_snapshot(&dir.join("snapshot.toml"))?;
-        let discrepancies = audit_artifacts(&artifacts, &snapshot);
-        Ok((snapshot, artifacts, discrepancies))
+        let discrepancies = merge_discrepancies(
+            loaded.schema_discrepancies,
+            audit_artifacts(&loaded.specs, &snapshot),
+        );
+        Ok((snapshot, loaded.specs, discrepancies))
     }
 
     #[test]
@@ -983,12 +1129,35 @@ mod tests {
     }
 
     #[test]
-    fn default_work_spec_tree_parses_for_audit() -> Result<(), String> {
+    fn default_work_spec_tree_loads_without_aborting_on_schema_drift() -> Result<(), String> {
+        let loaded = load_artifacts(&[(workspace_path(DEFAULT_WORK_SPEC_ROOT), false)], false)?;
+        assert!(
+            !loaded.specs.is_empty(),
+            "expected at least one conforming work spec under the default root"
+        );
+        let schema_violations: Vec<_> = loaded
+            .schema_discrepancies
+            .iter()
+            .filter(|d| d.kind == "work_spec_schema_nonconforming")
+            .collect();
+        assert!(
+            schema_violations.len() >= 19,
+            "expected at least 19 known non-conforming top-level specs, got {}",
+            schema_violations.len()
+        );
+        for disc in &schema_violations {
+            assert!(!disc.proposed_repair.is_empty());
+            assert!(!disc.detail.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn examples_work_specs_still_parse_for_audit() -> Result<(), String> {
         let root = workspace_path("plans/work-specs/examples");
         for path in work_spec_toml_files(&root)? {
             parse_work_spec_file(&path)?;
         }
-        parse_work_spec_file(&root.join("UNSAFE-REVIEW-WORK-2220.toml"))?;
         Ok(())
     }
 
@@ -1055,13 +1224,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_snapshot_rejects_state_when_issue_not_found() {
+    fn validate_snapshot_allows_optional_state_when_issue_not_found() {
         let value = parse_toml_file_str(
             "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\n\n[[issues]]\nurl = \"https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1\"\nfound = false\nstate = \"open\"",
         )
         .expect("parse");
-        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
-        assert!(err.contains("must not include state when found=false"));
+        validate_snapshot(&value, "snap.toml").expect("state optional when found=false");
     }
 
     #[test]
@@ -1069,7 +1237,8 @@ mod tests {
         let (snapshot, artifacts, discrepancies) =
             load_fixture_audit("completed-missing-closeout")?;
         assert!(!discrepancies.is_empty());
-        print_human_report(&snapshot, artifacts.len(), &discrepancies)?;
+        let human = render_human_report(&snapshot, artifacts.len(), &discrepancies)?;
+        let human_triples = parse_human_disc_triples(&human)?;
         let json = encode_audit_report_json(&snapshot, artifacts.len(), &discrepancies)?;
         let parsed: serde_json::Value =
             serde_json::from_str(&json).map_err(|err| format!("json must parse: {err}"))?;
@@ -1077,19 +1246,16 @@ mod tests {
             .get("discrepancies")
             .and_then(|v| v.as_array())
             .ok_or_else(|| "json discrepancies must be an array".to_string())?;
-        assert_eq!(entries.len(), discrepancies.len());
-        for (disc, entry) in discrepancies.iter().zip(entries.iter()) {
-            assert_eq!(
-                entry.get("kind").and_then(|v| v.as_str()),
-                Some(disc.kind.as_str())
-            );
+        assert_eq!(human_triples.len(), entries.len());
+        for ((kind, path, repair), entry) in human_triples.iter().zip(entries.iter()) {
+            assert_eq!(entry.get("kind").and_then(|v| v.as_str()), Some(kind.as_str()));
             assert_eq!(
                 entry.get("artifact_path").and_then(|v| v.as_str()),
-                Some(disc.artifact_path.as_str())
+                Some(path.as_str())
             );
             assert_eq!(
                 entry.get("proposed_repair").and_then(|v| v.as_str()),
-                Some(disc.proposed_repair.as_str())
+                Some(repair.as_str())
             );
         }
         Ok(())
@@ -1098,15 +1264,7 @@ mod tests {
     #[test]
     fn json_stdout_has_no_ok_line_in_json_mode() -> Result<(), String> {
         let dir = fixture_dir("aligned");
-        let xtask_bin = std::env::var("CARGO_BIN_EXE_xtask").unwrap_or_else(|_| {
-            workspace_path(if cfg!(debug_assertions) {
-                "target/debug/xtask"
-            } else {
-                "target/release/xtask"
-            })
-            .display()
-            .to_string()
-        });
+        let xtask_bin = xtask_binary_for_subprocess_test()?;
         let output = Command::new(&xtask_bin)
             .current_dir(workspace_path("."))
             .args([

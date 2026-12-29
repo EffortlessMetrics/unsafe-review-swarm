@@ -14,6 +14,10 @@ Lifecycle classes are **Active** vs **Delivered** only (both `delivery.pr` and
 record). **Deferred** and **superseded** are not expressible in the work-spec
 delivery model today; report that gap rather than inferring from prose.
 
+Work specs that fail `validate_work_spec` are not skipped: each becomes a
+`work_spec_schema_nonconforming` discrepancy with a `proposed_repair` hint, while
+conforming specs continue through snapshot comparison.
+
 ## Commands
 
 ```bash
