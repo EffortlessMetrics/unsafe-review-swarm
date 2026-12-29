@@ -454,11 +454,17 @@ fn proposed_repair_for_schema_error(err: &str) -> String {
     if err.contains("unknown work-spec field `risks`") || err.contains("[risks]") {
         return "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).".to_string();
     }
-    if err.contains("missing array `risk`") {
+    if err.contains("missing required field `risk`") {
         return "Add at least one `[[risk]]` table with `id` and `mitigation`.".to_string();
     }
-    if err.contains("missing string `rollback`") || err.contains("[rollback]") {
+    if err.contains("missing required field `rollback`") {
         return "Add a `[rollback]` table with a `strategy` string.".to_string();
+    }
+    if err.contains("integration[") && err.contains("unknown field") {
+        return "Remove unknown keys from `[[integration]]` tables or fold them into allowed `surface`/`expected` fields.".to_string();
+    }
+    if err.contains(".proof must be an array of strings") {
+        return "Set each `acceptance[].proof` to an array of proof command strings.".to_string();
     }
     "Repair the work spec so `issue-work-spec.schema.json` validation passes (see `cargo run --locked -p xtask -- check-work-specs` examples).".to_string()
 }
@@ -831,10 +837,12 @@ fn parse_issue_snapshot(value: &toml::Value, path: &str) -> Result<IssueSnapshot
     let found = optional_bool(table, "found")?
         .ok_or_else(|| format!("{path} issue entry for {url} missing boolean found"))?;
     let state = optional_string(table, "state")?;
-    if found {
-        let validated = state.as_ref().ok_or_else(|| {
-            format!("{path} issue entry for {url} requires state when found=true")
-        })?;
+    if found && state.is_none() {
+        return Err(format!(
+            "{path} issue entry for {url} requires state when found=true"
+        ));
+    }
+    if let Some(validated) = state.as_ref() {
         if validated != "open" && validated != "closed" {
             return Err(format!("{path} issue state must be open or closed"));
         }
@@ -866,10 +874,12 @@ fn parse_pull_request_snapshot(
     let found = optional_bool(table, "found")?
         .ok_or_else(|| format!("{path} pull request entry for {url} missing boolean found"))?;
     let state = optional_string(table, "state")?;
-    if found {
-        let validated = state.as_ref().ok_or_else(|| {
-            format!("{path} pull request entry for {url} requires state when found=true")
-        })?;
+    if found && state.is_none() {
+        return Err(format!(
+            "{path} pull request entry for {url} requires state when found=true"
+        ));
+    }
+    if let Some(validated) = state.as_ref() {
         if validated != "open" && validated != "closed" && validated != "merged" {
             return Err(format!("{path} pull state must be open, closed, or merged"));
         }
@@ -1135,21 +1145,121 @@ mod tests {
             !loaded.specs.is_empty(),
             "expected at least one conforming work spec under the default root"
         );
+        let expected: BTreeMap<&str, &str> = BTreeMap::from([
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1891-PR1.toml",
+                "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1908-PR1.toml",
+                "Remove the unknown `identity` table or fold its fields into allowed work-spec sections.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1908-PR2.toml",
+                "Remove the unknown `identity` table or fold its fields into allowed work-spec sections.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1909-PR1.toml",
+                "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1909-PR2.toml",
+                "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-1909-PR3.toml",
+                "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2224-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2224-PR2.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2226-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2227-ROLE-COUNTS.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2230-NEW-GAP-SCOPE.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2232-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2285-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2288-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2289-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2290-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2291-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2292-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+            (
+                "plans/work-specs/UNSAFE-REVIEW-WORK-2293-PR1.toml",
+                "Add at least one `[[risk]]` table with `id` and `mitigation`.",
+            ),
+        ]);
+
         let schema_violations: Vec<_> = loaded
             .schema_discrepancies
             .iter()
             .filter(|d| d.kind == "work_spec_schema_nonconforming")
             .collect();
-        assert!(
-            schema_violations.len() >= 19,
-            "expected at least 19 known non-conforming top-level specs, got {}",
-            schema_violations.len()
+        let observed: BTreeMap<String, String> = schema_violations
+            .iter()
+            .map(|d| {
+                (
+                    repo_relative_artifact_path(&d.artifact_path),
+                    d.proposed_repair.clone(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            expected.len(),
+            19,
+            "round-4 review pins exactly 19 top-level schema drifts"
         );
-        for disc in &schema_violations {
-            assert!(!disc.proposed_repair.is_empty());
-            assert!(!disc.detail.is_empty());
+        for (path, repair) in expected {
+            assert_eq!(
+                observed.get(path),
+                Some(&repair.to_string()),
+                "proposed_repair mismatch for {path}"
+            );
         }
         Ok(())
+    }
+
+    fn repo_relative_artifact_path(artifact_path: &str) -> String {
+        let path = Path::new(artifact_path);
+        let root = workspace_path("");
+        path.strip_prefix(&root)
+            .map(|p| p.display().to_string().replace('\\', "/"))
+            .unwrap_or_else(|_| artifact_path.replace('\\', "/"))
     }
 
     #[test]
@@ -1230,6 +1340,16 @@ mod tests {
         )
         .expect("parse");
         validate_snapshot(&value, "snap.toml").expect("state optional when found=false");
+    }
+
+    #[test]
+    fn validate_snapshot_rejects_invalid_issue_state_when_not_found() {
+        let value = parse_toml_file_str(
+            "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\n\n[[issues]]\nurl = \"https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1\"\nfound = false\nstate = \"merged\"",
+        )
+        .expect("parse");
+        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
+        assert!(err.contains("issue state must be open or closed"));
     }
 
     #[test]
