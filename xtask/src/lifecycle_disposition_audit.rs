@@ -147,7 +147,10 @@ pub(crate) fn run_audit_cli(args: &[String]) -> Result<(), String> {
     }
     let snapshot = load_snapshot(&snapshot_path)?;
     let loaded = load_artifacts(&work_spec_roots, false)?;
-    let discrepancies = merge_discrepancies(loaded.schema_discrepancies, audit_artifacts(&loaded.specs, &snapshot));
+    let discrepancies = merge_discrepancies(
+        loaded.schema_discrepancies,
+        audit_artifacts(&loaded.specs, &snapshot),
+    );
     let exit_err = if discrepancies.is_empty() {
         None
     } else {
@@ -183,7 +186,10 @@ fn print_human_report(
     artifact_count: usize,
     discrepancies: &[Discrepancy],
 ) -> Result<(), String> {
-    print!("{}", render_human_report(snapshot, artifact_count, discrepancies)?);
+    print!(
+        "{}",
+        render_human_report(snapshot, artifact_count, discrepancies)?
+    );
     Ok(())
 }
 
@@ -320,7 +326,10 @@ fn run_audit_fixture(dir: &Path) -> Result<(), String> {
     let mut loaded = load_artifacts(&work_spec_roots, true)?;
     apply_closeouts(&mut loaded.specs, &load_fixture_closeouts(dir)?);
     let snapshot = load_snapshot(&snapshot_path)?;
-    let discrepancies = merge_discrepancies(loaded.schema_discrepancies, audit_artifacts(&loaded.specs, &snapshot));
+    let discrepancies = merge_discrepancies(
+        loaded.schema_discrepancies,
+        audit_artifacts(&loaded.specs, &snapshot),
+    );
     let expected = parse_expected_discrepancies(&expected_path)?;
     let actual: Vec<String> = discrepancies.iter().map(|d| d.kind.clone()).collect();
     if actual != expected {
@@ -452,7 +461,8 @@ fn proposed_repair_for_schema_error(err: &str) -> String {
         return "Remove the unknown `identity` table or fold its fields into allowed work-spec sections.".to_string();
     }
     if err.contains("unknown work-spec field `risks`") || err.contains("[risks]") {
-        return "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`).".to_string();
+        return "Replace `[risks]` with one or more `[[risk]]` tables (`id`, `mitigation`)."
+            .to_string();
     }
     if err.contains("missing required field `risk`") {
         return "Add at least one `[[risk]]` table with `id` and `mitigation`.".to_string();
@@ -842,10 +852,11 @@ fn parse_issue_snapshot(value: &toml::Value, path: &str) -> Result<IssueSnapshot
             "{path} issue entry for {url} requires state when found=true"
         ));
     }
-    if let Some(validated) = state.as_ref() {
-        if validated != "open" && validated != "closed" {
-            return Err(format!("{path} issue state must be open or closed"));
-        }
+    if let Some(validated) = state.as_ref()
+        && validated != "open"
+        && validated != "closed"
+    {
+        return Err(format!("{path} issue state must be open or closed"));
     }
     let disposition_comment_present = optional_bool(table, "disposition_comment_present")?;
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
@@ -879,10 +890,12 @@ fn parse_pull_request_snapshot(
             "{path} pull request entry for {url} requires state when found=true"
         ));
     }
-    if let Some(validated) = state.as_ref() {
-        if validated != "open" && validated != "closed" && validated != "merged" {
-            return Err(format!("{path} pull state must be open, closed, or merged"));
-        }
+    if let Some(validated) = state.as_ref()
+        && validated != "open"
+        && validated != "closed"
+        && validated != "merged"
+    {
+        return Err(format!("{path} pull state must be open, closed, or merged"));
     }
     let relocated_url = optional_string(table, "relocated_url")?.map(|s| normalize_url(&s));
     if let Some(relocated) = &relocated_url {
@@ -1314,42 +1327,47 @@ mod tests {
     }
 
     #[test]
-    fn validate_snapshot_rejects_unknown_root_field() {
+    fn validate_snapshot_rejects_unknown_root_field() -> Result<(), String> {
         let value = parse_toml_file_str(
             "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\nunexpected = true",
-        )
-        .expect("parse");
-        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
-        assert!(err.contains("unknown field"));
+        )?;
+        match validate_snapshot(&value, "snap.toml") {
+            Err(err) if err.contains("unknown field") => Ok(()),
+            Err(err) => Err(format!("unexpected error: {err}")),
+            Ok(()) => Err("expected validate_snapshot to fail".to_string()),
+        }
     }
 
     #[test]
-    fn validate_snapshot_rejects_non_array_issues() {
+    fn validate_snapshot_rejects_non_array_issues() -> Result<(), String> {
         let value = parse_toml_file_str(
             "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\nissues = \"not-an-array\"",
-        )
-        .expect("parse");
-        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
-        assert!(err.contains("issues must be an array"));
+        )?;
+        match validate_snapshot(&value, "snap.toml") {
+            Err(err) if err.contains("issues must be an array") => Ok(()),
+            Err(err) => Err(format!("unexpected error: {err}")),
+            Ok(()) => Err("expected validate_snapshot to fail".to_string()),
+        }
     }
 
     #[test]
-    fn validate_snapshot_allows_optional_state_when_issue_not_found() {
+    fn validate_snapshot_allows_optional_state_when_issue_not_found() -> Result<(), String> {
         let value = parse_toml_file_str(
             "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\n\n[[issues]]\nurl = \"https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1\"\nfound = false\nstate = \"open\"",
-        )
-        .expect("parse");
-        validate_snapshot(&value, "snap.toml").expect("state optional when found=false");
+        )?;
+        validate_snapshot(&value, "snap.toml")
     }
 
     #[test]
-    fn validate_snapshot_rejects_invalid_issue_state_when_not_found() {
+    fn validate_snapshot_rejects_invalid_issue_state_when_not_found() -> Result<(), String> {
         let value = parse_toml_file_str(
             "schema_version = \"1\"\nas_of = \"2026-01-01\"\nsource = \"test\"\n\n[[issues]]\nurl = \"https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1\"\nfound = false\nstate = \"merged\"",
-        )
-        .expect("parse");
-        let err = validate_snapshot(&value, "snap.toml").unwrap_err();
-        assert!(err.contains("issue state must be open or closed"));
+        )?;
+        match validate_snapshot(&value, "snap.toml") {
+            Err(err) if err.contains("issue state must be open or closed") => Ok(()),
+            Err(err) => Err(format!("unexpected error: {err}")),
+            Ok(()) => Err("expected validate_snapshot to fail".to_string()),
+        }
     }
 
     #[test]
@@ -1368,7 +1386,10 @@ mod tests {
             .ok_or_else(|| "json discrepancies must be an array".to_string())?;
         assert_eq!(human_triples.len(), entries.len());
         for ((kind, path, repair), entry) in human_triples.iter().zip(entries.iter()) {
-            assert_eq!(entry.get("kind").and_then(|v| v.as_str()), Some(kind.as_str()));
+            assert_eq!(
+                entry.get("kind").and_then(|v| v.as_str()),
+                Some(kind.as_str())
+            );
             assert_eq!(
                 entry.get("artifact_path").and_then(|v| v.as_str()),
                 Some(path.as_str())
