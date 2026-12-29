@@ -8,12 +8,12 @@ pub struct CodeownersRule {
     pub line_number: usize,
     pub pattern: String,
     pub owner_tokens: Vec<String>,
-    matcher: GlobMatcher,
+    matchers: Vec<GlobMatcher>,
 }
 
 impl CodeownersRule {
     pub fn matches(&self, rel_path: &str) -> bool {
-        self.matcher.is_match(rel_path)
+        self.matchers.iter().any(|matcher| matcher.is_match(rel_path))
     }
 }
 
@@ -43,8 +43,8 @@ pub fn parse_codeowners_text(text: &str) -> ParsedCodeowners {
             continue;
         }
         let owner_tokens: Vec<String> = parts.map(str::to_string).collect();
-        let matcher = match compile_github_pattern(&pattern_text) {
-            Ok(matcher) => matcher,
+        let matchers = match compile_github_matchers(&pattern_text) {
+            Ok(matchers) => matchers,
             Err(detail) => {
                 parsed.skipped_lines.push(OwnershipLimitation {
                     code: "codeowners_line_skipped".to_string(),
@@ -57,7 +57,7 @@ pub fn parse_codeowners_text(text: &str) -> ParsedCodeowners {
             line_number,
             pattern: pattern_text,
             owner_tokens,
-            matcher,
+            matchers,
         });
     }
     parsed
@@ -109,38 +109,45 @@ pub fn matching_rules<'a>(
         .collect()
 }
 
-pub(crate) fn compile_github_pattern(pattern: &str) -> Result<GlobMatcher, String> {
-    let glob_expr = github_pattern_to_glob(pattern);
-    if glob_expr.is_empty() {
+pub(crate) fn compile_github_matchers(pattern: &str) -> Result<Vec<GlobMatcher>, String> {
+    let glob_exprs = github_pattern_globs(pattern);
+    if glob_exprs.is_empty() {
         return Err("empty glob".to_string());
     }
-    GlobBuilder::new(&glob_expr)
-        .literal_separator(true)
-        .build()
-        .map_err(|err| err.to_string())
-        .map(|glob| glob.compile_matcher())
+    glob_exprs
+        .iter()
+        .map(|glob_expr| {
+            GlobBuilder::new(glob_expr)
+                .literal_separator(true)
+                .build()
+                .map_err(|err| err.to_string())
+                .map(|glob| glob.compile_matcher())
+        })
+        .collect()
 }
 
 fn pattern_has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
 
-fn looks_like_file_path(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|name| !name.is_empty() && name.contains('.'))
+/// Anchored patterns whose final segment is a dotted non-hidden name (e.g. `src/lib.rs`)
+/// match only that path, not hypothetical children under a same-named directory.
+fn anchored_dotted_final_segment(core: &str) -> bool {
+    let Some(last) = core.rsplit('/').next() else {
+        return false;
+    };
+    last.contains('.') && !last.starts_with('.')
 }
 
-/// Translate GitHub CODEOWNERS path patterns into `globset` expressions (gitignore rules).
-pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
+fn github_pattern_to_primary_glob(pattern: &str) -> (String, String, bool) {
     let pattern = pattern.trim();
     if pattern.is_empty() {
-        return String::new();
+        return (String::new(), String::new(), false);
     }
     let leading_anchor = pattern.starts_with('/');
     let without_leading = pattern.trim_start_matches('/');
     let directory_trailing = without_leading.ends_with('/');
-    let core = without_leading.trim_end_matches('/');
+    let core = without_leading.trim_end_matches('/').to_string();
 
     let anchored = leading_anchor || core.contains('/');
     let basename_directory = directory_trailing && !core.contains('/');
@@ -148,7 +155,7 @@ pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
     let mut glob = if basename_directory {
         format!("**/{core}/**")
     } else if anchored {
-        core.to_string()
+        core.clone()
     } else {
         format!("**/{core}")
     };
@@ -159,50 +166,89 @@ pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
         }
         glob.push_str("**");
     }
+    (glob, core, leading_anchor)
+}
 
-    if !pattern_has_wildcard(&core)
-        && !glob.ends_with("/**")
-        && (directory_trailing || !looks_like_file_path(&core))
-    {
-        if !glob.ends_with('/') {
-            glob.push('/');
-        }
-        glob.push_str("**");
+/// Translate GitHub CODEOWNERS path patterns into `globset` expressions (gitignore rules).
+pub(crate) fn github_pattern_globs(pattern: &str) -> Vec<String> {
+    let (primary, core, leading_anchor) = github_pattern_to_primary_glob(pattern);
+    if primary.is_empty() {
+        return Vec::new();
     }
-    glob
+    if pattern_has_wildcard(&core) || primary.ends_with("/**") {
+        return vec![primary];
+    }
+    if leading_anchor && anchored_dotted_final_segment(&core) {
+        return vec![primary];
+    }
+    let descendant = format!("{primary}/**");
+    vec![primary, descendant]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn pattern_matches(pattern: &str, path: &str) -> Result<bool, String> {
+        Ok(compile_github_matchers(pattern)?
+            .iter()
+            .any(|matcher| matcher.is_match(path)))
+    }
+
     #[test]
     fn ownership_codeowners_github_path_mapping() -> Result<(), String> {
         assert!(
-            compile_github_pattern("*.rs")?.is_match("src/lib.rs"),
+            pattern_matches("*.rs", "src/lib.rs")?,
             "unanchored *.rs matches any depth"
         );
-        let docs_star = compile_github_pattern("docs/*")?;
-        assert!(docs_star.is_match("docs/guide.md"));
+        assert!(pattern_matches("docs/*", "docs/guide.md")?);
         assert!(
-            !docs_star.is_match("src/docs/guide.md"),
+            !pattern_matches("docs/*", "src/docs/guide.md")?,
             "docs/* is repository-root anchored"
         );
-        let crates = compile_github_pattern("crates/**")?;
-        assert!(crates.is_match("crates/runtime/lib.rs"));
+        assert!(pattern_matches("crates/**", "crates/runtime/lib.rs")?);
         assert!(
-            !crates.is_match("vendor/crates/x.rs"),
+            !pattern_matches("crates/**", "vendor/crates/x.rs")?,
             "crates/** does not match under vendor/"
         );
-        let apps_dir = compile_github_pattern("apps/")?;
-        assert!(apps_dir.is_match("src/apps/x.rs"));
-        let docs_dir = compile_github_pattern("docs/")?;
-        assert!(docs_dir.is_match("sub/docs/guide.md"));
-        let anchored_dir = compile_github_pattern("/apps/github")?;
-        assert!(anchored_dir.is_match("apps/github/src/lib.rs"));
-        let file_rule = compile_github_pattern("/src/lib.rs")?;
-        assert!(file_rule.is_match("src/lib.rs"));
-        assert!(!file_rule.is_match("src/lib.rs/extra"));
+        assert!(pattern_matches("apps/", "src/apps/x.rs")?);
+        assert!(pattern_matches("docs/", "sub/docs/guide.md")?);
+        assert!(pattern_matches("/apps/github", "apps/github/src/lib.rs")?);
+        assert!(pattern_matches("/src/lib.rs", "src/lib.rs")?);
+        assert!(!pattern_matches("/src/lib.rs", "src/lib.rs/extra")?);
+        assert!(pattern_matches("Makefile", "Makefile")?);
+        assert!(pattern_matches("Makefile", "src/Makefile")?);
+        assert!(pattern_matches("LICENSE", "LICENSE")?);
+        assert!(pattern_matches("/Dockerfile", "Dockerfile")?);
+        assert!(pattern_matches(".github", ".github/workflows/ci.yml")?);
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_literal_patterns_own_path_and_directory_children() -> Result<(), String> {
+        let parsed = parse_codeowners_text(
+            "Makefile @a\n\
+             LICENSE @b\n\
+             /Dockerfile @c\n\
+             .github @d\n",
+        );
+        for (path, owner) in [
+            ("Makefile", "@a"),
+            ("src/Makefile", "@a"),
+            ("LICENSE", "@b"),
+            ("Dockerfile", "@c"),
+            (".github/workflows/ci.yml", "@d"),
+        ] {
+            let matches = matching_rules(&parsed.rules, path);
+            let (_, last) = matches
+                .last()
+                .ok_or_else(|| format!("expected match for {path}"))?;
+            assert_eq!(
+                last.owner_tokens,
+                vec![owner.to_string()],
+                "last owner for {path}"
+            );
+        }
         Ok(())
     }
 

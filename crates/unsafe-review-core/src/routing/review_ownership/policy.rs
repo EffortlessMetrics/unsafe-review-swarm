@@ -13,12 +13,14 @@ pub struct PolicyRule {
     pub pattern: String,
     pub negated: bool,
     pub owner_tokens: Vec<String>,
-    matcher: GlobMatcher,
+    matchers: Vec<GlobMatcher>,
 }
 
 impl PolicyRule {
     pub fn matches(&self, rel_path: &str) -> bool {
-        self.matcher.is_match(rel_path)
+        self.matchers
+            .iter()
+            .any(|matcher| matcher.is_match(rel_path))
     }
 }
 
@@ -72,7 +74,7 @@ pub fn load_policy_from_repo(
         if pattern_text.is_empty() {
             return Err(format!("policy path_rules[{line_number}]: empty pattern"));
         }
-        let matcher = super::codeowners::compile_github_pattern(&pattern_text)?;
+        let matchers = super::codeowners::compile_github_matchers(&pattern_text)?;
         rules.push(PolicyRule {
             line_number,
             pattern: if negated {
@@ -82,7 +84,7 @@ pub fn load_policy_from_repo(
             },
             negated,
             owner_tokens: entry.owners,
-            matcher,
+            matchers,
         });
     }
     Ok(Some((path, rules)))

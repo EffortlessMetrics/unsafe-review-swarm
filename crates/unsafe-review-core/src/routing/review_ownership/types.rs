@@ -137,7 +137,9 @@ mod tests {
 
     #[test]
     fn ownership_rejects_bare_percent_owner_token() {
-        let err = parse_owner_token("%").expect_err("bare % must be rejected");
-        assert!(err.contains("bare %"));
+        match parse_owner_token("%") {
+            Ok(_) => panic!("bare % must be rejected"),
+            Err(err) => assert!(err.contains("bare %")),
+        }
     }
 }
