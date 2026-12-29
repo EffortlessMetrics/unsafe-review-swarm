@@ -13,7 +13,9 @@ pub struct CodeownersRule {
 
 impl CodeownersRule {
     pub fn matches(&self, rel_path: &str) -> bool {
-        self.matchers.iter().any(|matcher| matcher.is_match(rel_path))
+        self.matchers
+            .iter()
+            .any(|matcher| matcher.is_match(rel_path))
     }
 }
 
@@ -162,7 +164,7 @@ fn github_pattern_to_primary_glob(pattern: &str) -> (String, String, bool) {
 
 /// Translate GitHub CODEOWNERS path patterns into `globset` expressions (gitignore rules).
 pub(crate) fn github_pattern_globs(pattern: &str) -> Vec<String> {
-    let (primary, core, leading_anchor) = github_pattern_to_primary_glob(pattern);
+    let (primary, core, _leading_anchor) = github_pattern_to_primary_glob(pattern);
     if primary.is_empty() {
         return Vec::new();
     }
@@ -217,7 +219,8 @@ mod tests {
     }
 
     #[test]
-    fn ownership_codeowners_literal_patterns_own_path_and_directory_children() -> Result<(), String> {
+    fn ownership_codeowners_literal_patterns_own_path_and_directory_children() -> Result<(), String>
+    {
         let parsed = parse_codeowners_text(
             "Makefile @a\n\
              LICENSE @b\n\
@@ -375,9 +378,7 @@ mod tests {
             "first existing file in GitHub order must win"
         );
         let matches = matching_rules(&rules, "src/lib.rs");
-        let match_last = matches
-            .last()
-            .ok_or_else(|| "expected match".to_string())?;
+        let match_last = matches.last().ok_or_else(|| "expected match".to_string())?;
         assert_eq!(
             match_last.1.owner_tokens,
             vec!["@from-dot-github".to_string()]

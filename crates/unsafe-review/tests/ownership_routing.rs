@@ -13,11 +13,8 @@ fn ownership_disposable_repo_codeowners_resolution() -> Result<(), String> {
     ));
     let _ = fs::remove_dir_all(&temp);
     fs::create_dir_all(temp.join(".github")).map_err(|err| err.to_string())?;
-    fs::write(
-        temp.join(".github/CODEOWNERS"),
-        "src/** @product-owner\n",
-    )
-    .map_err(|err| err.to_string())?;
+    fs::write(temp.join(".github/CODEOWNERS"), "src/** @product-owner\n")
+        .map_err(|err| err.to_string())?;
 
     let catalog = load_ownership_catalog(&temp)?;
     let resolved = resolve_path_review_ownership(&catalog, "src/lib.rs")?;
