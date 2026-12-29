@@ -335,9 +335,18 @@ fn load_artifacts(work_spec_roots: &[(PathBuf, bool)]) -> Result<Vec<WorkSpecArt
 
 fn is_lifecycle_audit_fixture_root(root: &Path) -> bool {
     let fixture_root = workspace_path(AUDIT_FIXTURES_ROOT);
+    let root = workspace_relative_path(root);
     root.strip_prefix(&fixture_root)
         .ok()
         .is_some_and(|rest| rest.components().count() == 1 && !rest.as_os_str().is_empty())
+}
+
+fn workspace_relative_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_path(&path.to_string_lossy())
+    }
 }
 
 fn apply_closeouts(specs: &mut Vec<WorkSpecArtifact>, closeouts: Vec<CloseoutArtifact>) {

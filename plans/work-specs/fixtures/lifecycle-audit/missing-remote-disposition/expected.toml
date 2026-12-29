@@ -1,1 +1,5 @@
-discrepancy_kinds = ["missing_remote_disposition"]
+discrepancy_kinds = [
+    "completed_missing_closeout",
+    "missing_remote_disposition",
+    "missing_remote_disposition",
+]

@@ -26,5 +26,8 @@ expected = "Fixture participates in audit regression only."
 id = "RISK-FIXTURE-1"
 mitigation = "Keep fixture scope minimal and offline."
 
+[delivery]
+pr = "https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/9005"
+
 [rollback]
 strategy = "Remove the fixture directory."
