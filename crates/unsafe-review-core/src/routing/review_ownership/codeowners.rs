@@ -121,6 +121,16 @@ pub(crate) fn compile_github_pattern(pattern: &str) -> Result<GlobMatcher, Strin
         .map(|glob| glob.compile_matcher())
 }
 
+fn pattern_has_wildcard(text: &str) -> bool {
+    text.contains(['*', '?', '['])
+}
+
+fn looks_like_file_path(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| !name.is_empty() && name.contains('.'))
+}
+
 /// Translate GitHub CODEOWNERS path patterns into `globset` expressions (gitignore rules).
 pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
     let pattern = pattern.trim();
@@ -133,15 +143,27 @@ pub(crate) fn github_pattern_to_glob(pattern: &str) -> String {
     let core = without_leading.trim_end_matches('/');
 
     let anchored = leading_anchor || core.contains('/');
-    let mut glob = if anchored {
+    let basename_directory = directory_trailing && !core.contains('/');
+
+    let mut glob = if basename_directory {
+        format!("**/{core}/**")
+    } else if anchored {
         core.to_string()
-    } else if directory_trailing {
-        format!("{core}/**")
     } else {
         format!("**/{core}")
     };
 
-    if directory_trailing && anchored {
+    if directory_trailing && anchored && !basename_directory {
+        if !glob.ends_with('/') {
+            glob.push('/');
+        }
+        glob.push_str("**");
+    }
+
+    if !pattern_has_wildcard(&core)
+        && !glob.ends_with("/**")
+        && (directory_trailing || !looks_like_file_path(&core))
+    {
         if !glob.ends_with('/') {
             glob.push('/');
         }
@@ -172,6 +194,29 @@ mod tests {
             !crates.is_match("vendor/crates/x.rs"),
             "crates/** does not match under vendor/"
         );
+        let apps_dir = compile_github_pattern("apps/")?;
+        assert!(apps_dir.is_match("src/apps/x.rs"));
+        let docs_dir = compile_github_pattern("docs/")?;
+        assert!(docs_dir.is_match("sub/docs/guide.md"));
+        let anchored_dir = compile_github_pattern("/apps/github")?;
+        assert!(anchored_dir.is_match("apps/github/src/lib.rs"));
+        let file_rule = compile_github_pattern("/src/lib.rs")?;
+        assert!(file_rule.is_match("src/lib.rs"));
+        assert!(!file_rule.is_match("src/lib.rs/extra"));
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_codeowners_directory_name_inherits_descendants() -> Result<(), String> {
+        let parsed = parse_codeowners_text(
+            "/apps/ @default\n\
+             /apps/github @specific\n",
+        );
+        let matches = matching_rules(&parsed.rules, "apps/github/src/lib.rs");
+        let (_, last) = matches
+            .last()
+            .ok_or_else(|| "expected last match".to_string())?;
+        assert_eq!(last.owner_tokens, vec!["@specific".to_string()]);
         Ok(())
     }
 

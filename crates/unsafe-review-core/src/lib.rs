@@ -108,6 +108,7 @@ pub use input::stages::{
     StageConfigurationInput, StageInventory, StageRecord, assemble_stage_inventory,
     render_stages_human,
 };
+
 /// Compute the SHA-256 hex digest of raw bytes.
 ///
 /// Exposed for use in the CLI layer where the diff content or file bytes need to be

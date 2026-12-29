@@ -112,6 +112,9 @@ pub(crate) fn parse_owner_token(token: &str) -> Result<ReviewOwner, String> {
             };
             (kind, trimmed.to_string())
         } else if let Some(alias) = trimmed.strip_prefix('%') {
+            if alias.is_empty() {
+                return Err("bare % is not a valid local alias".to_string());
+            }
             (OwnerKind::LocalAlias, alias.to_string())
         } else if trimmed.starts_with(':') {
             (OwnerKind::Role, trimmed.to_string())
@@ -126,4 +129,15 @@ pub(crate) fn parse_owner_token(token: &str) -> Result<ReviewOwner, String> {
         kind,
         scope: OwnerScope::Repository,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_owner_token;
+
+    #[test]
+    fn ownership_rejects_bare_percent_owner_token() {
+        let err = parse_owner_token("%").expect_err("bare % must be rejected");
+        assert!(err.contains("bare %"));
+    }
 }

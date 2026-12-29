@@ -12,8 +12,8 @@ included = [
     "CODEOWNERS discovery (.github/CODEOWNERS, CODEOWNERS, docs/CODEOWNERS) with GitHub file precedence",
     "GitHub-style path matching with last matching rule wins",
     "Optional `.unsafe-review/review-ownership.toml` explicit policy beating CODEOWNERS",
-    "EscalationState for human-review-required vs unowned vs routine",
-    "Precedence edge-case unit tests: last-match-wins, negation/absent owners, nested paths, policy override",
+    "EscalationState for human-review-required vs unowned",
+    "Precedence edge-case unit tests: last-match-wins, policy-only negation, absent owners, nested paths, policy override",
     "Thin CLI and product e2e tests calling the core resolver on a disposable repository",
 ]
 excluded = [
@@ -34,7 +34,7 @@ text = "Offline resolution never requires network or GitHub API access."
 
 [[acceptance]]
 id = "AC-2320-PR1-1"
-text = "CODEOWNERS last-match, negation, absent owners, and nested path controls pass targeted ownership tests."
+text = "CODEOWNERS last-match, policy-only negation, absent owners, and nested path controls pass targeted ownership tests."
 proof = ["cargo test -p unsafe-review-core ownership --locked"]
 
 [[acceptance]]
