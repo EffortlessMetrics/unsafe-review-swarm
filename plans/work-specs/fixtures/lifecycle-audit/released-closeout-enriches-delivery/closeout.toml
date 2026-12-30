@@ -1,0 +1,3 @@
+schema_version = "1"
+issue = "https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1880"
+status = "released"

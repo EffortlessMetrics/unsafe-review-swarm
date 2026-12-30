@@ -276,7 +276,11 @@ pub(crate) fn validate_work_spec(value: &toml::Value, path: &str) -> Result<(), 
                     format!("{path} delivery.{field} must be a string URL when present")
                 })?;
                 if !link.is_empty() {
-                    validate_https_url(link, path, &format!("delivery.{field}"))?;
+                    if field == "pr" {
+                        validate_pull_request_url(link, path, &format!("delivery.{field}"))?;
+                    } else {
+                        validate_https_url(link, path, &format!("delivery.{field}"))?;
+                    }
                 }
             }
         }
@@ -411,7 +415,7 @@ fn require_id(id: &str, prefix: &str, path: &str, field: &str, index: usize) -> 
     Ok(())
 }
 
-fn validate_issue_url(url: &str, path: &str) -> Result<(), String> {
+pub(crate) fn validate_issue_url(url: &str, path: &str) -> Result<(), String> {
     let parts: Vec<&str> = url.split('/').collect();
     if parts.len() != 7
         || parts[0] != "https:"
@@ -436,6 +440,29 @@ fn validate_issue_url(url: &str, path: &str) -> Result<(), String> {
 fn validate_https_url(url: &str, path: &str, field: &str) -> Result<(), String> {
     if !url.starts_with("https://") || url.contains(char::is_whitespace) {
         return Err(format!("{path} field `{field}` must be an HTTPS URL"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pull_request_url(url: &str, path: &str, field: &str) -> Result<(), String> {
+    validate_https_url(url, path, field)?;
+    let parts: Vec<&str> = url.split('/').collect();
+    if parts.len() != 7
+        || parts[0] != "https:"
+        || !parts[1].is_empty()
+        || parts[2] != "github.com"
+        || parts[5] != "pull"
+        || parts[3].is_empty()
+        || parts[4].is_empty()
+        || parts[6]
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number > 0)
+            .is_none()
+    {
+        return Err(format!(
+            "{path} field `{field}` must be an https://github.com/<owner>/<repo>/pull/<number> URL"
+        ));
     }
     Ok(())
 }

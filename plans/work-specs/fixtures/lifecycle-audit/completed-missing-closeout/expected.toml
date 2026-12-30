@@ -1,0 +1,1 @@
+discrepancy_kinds = ["completed_missing_closeout", "local_pending_remote_closed"]
