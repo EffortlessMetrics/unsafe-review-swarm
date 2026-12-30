@@ -13,6 +13,7 @@ pub mod handoff;
 mod input;
 mod output;
 mod policy;
+pub mod routing;
 mod util;
 
 pub use output::agent::index::{
