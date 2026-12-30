@@ -1,6 +1,6 @@
 //! Offline discovery of human review owners (CODEOWNERS + explicit policy).
 //!
-//! Optional [`.unsafe-review/review-ownership.toml`] is part of PR 1 because issue #2320
+//! Optional `.unsafe-review/review-ownership.toml` is part of PR 1 because issue #2320
 //! precedence requires explicit unsafe-review ownership policy to beat CODEOWNERS. This file
 //! is a minimal path→owner overlay only; richer module/family mappings remain the PR 3 seam.
 
