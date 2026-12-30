@@ -1,0 +1,64 @@
+schema_version = "0.1"
+policy = "admission"
+owner = "core/ci"
+
+# Standing authorization to operate.
+#
+# Ordinary pull requests are admitted to expensive product proof by this policy
+# plus review evidence, not by a per-pull-request coordinator attestation. The
+# policy is read from the BASE commit at admission time, so a pull request
+# cannot loosen the rule that admits it.
+#
+# mode = "shadow"  -> evaluate and report only; the native coordinator record
+#                     remains the sole authority (transition default)
+# mode = "enforce" -> a standing-policy admission is sufficient on its own
+mode = "shadow"
+
+# Reviewed on or before this date; flip the mode deliberately, not silently.
+review_after = "2027-03-01"
+
+[admission]
+# Evidence must bind the exact head and base being admitted.
+require_exact_subject = true
+# A review lane may not grade its own work: the evidence record must name a
+# review lane different from the author lane.
+require_separate_lane = true
+# Any enumerated blocking finding refuses admission.
+require_zero_blocking_findings = true
+# Evidence older than the head commit is stale and cannot admit.
+require_evidence_after_head_commit = true
+# A later CHANGES_REQUESTED review revokes an earlier acceptance. Revocation
+# follows review submission time, not review id, because a pending review
+# started before the evidence keeps its lower id.
+revoke_on_later_changes_requested = true
+# Authorization to run proof is not authorization to run it on trusted
+# self-hosted capacity. Left false: policy admission routes to gh-hosted
+# overflow unless a separate, deliberate decision grants runner trust.
+allow_trusted_runners = false
+# Logins permitted to post review evidence. Empty means "any association".
+trusted_reviewers = ["EffortlessSteven"]
+# Reviewer standing required by GitHub itself, independent of the record text.
+trusted_reviewer_associations = ["OWNER", "MEMBER", "COLLABORATOR"]
+# Reviewer identity kinds accepted. A review bot must be enabled deliberately
+# here, and its login must also appear in trusted_reviewers: GitHub App reviews
+# report author_association NONE, so the association cannot stand in for the
+# login list. With the default below, only user accounts can post evidence.
+trusted_reviewer_types = ["User"]
+# This repository has a single human identity, so a same-login review is the
+# normal case. It is refused by default: with this false, evidence from the
+# pull request's own author is ignored, which requires a second identity (a
+# review bot or a second maintainer) before mode="enforce" can admit. Turning
+# it on is an explicit, reviewed decision that accepts the residual risk that
+# the author and the reviewer share one set of credentials.
+allow_same_login_reviewer = false
+
+[evidence]
+# Machine-readable record posted as a GitHub review body by a review lane.
+# The emitted marker is `<!-- unsafe-review-<marker>: {...} -->`, so the value
+# here is the suffix after `unsafe-review-`.
+marker = "review-evidence-v1"
+# Accepted native review states. COMMENTED is accepted because this repository
+# has a single human maintainer and one identity cannot approve its own work.
+review_states = ["APPROVED", "COMMENTED"]
+# A review record must carry these keys; additional keys are ignored.
+required_fields = ["repository", "pr", "head", "base", "lane", "author_lane", "blocking", "verdict"]
