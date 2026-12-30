@@ -6,3 +6,6 @@
 /docs/dogfood/USEFULNESS.md text eol=lf
 /docs/dogfood/reports/external-pilot-usefulness-rollup.json text eol=lf
 /docs/dogfood/reports/external-pilot-usefulness-rollup.md text eol=lf
+# Batch manifests bind these files by SHA-256; a CRLF checkout breaks every hash.
+/docs/accuracy/batches/**/diffs/** text eol=lf
+/docs/accuracy/batches/**/outputs/** text eol=lf
