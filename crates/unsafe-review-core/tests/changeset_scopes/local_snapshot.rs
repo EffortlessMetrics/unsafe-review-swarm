@@ -42,6 +42,100 @@ fn same_size_inputs_and_index_movement() -> Result<(), String> {
 }
 
 #[test]
+fn dependency_delta_lockfile_revision_pins_the_selected_scope() -> Result<(), String> {
+    let dir = fresh_repo("snapshot-lockfile")?;
+    let lock = |digit: &str| {
+        format!(
+            r#"version = 4
+
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["dep"]
+
+[[package]]
+name = "dep"
+version = "1.0.0"
+source = "git+https://example.invalid/dep#{}"
+"#,
+            digit.repeat(40)
+        )
+    };
+    write(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ndep = { git = \"https://example.invalid/dep\" }\n",
+    )?;
+    let wrapper = "pub fn read(x: &i32) -> i32 { unsafe { dep::first(x) } }\n";
+    write(&dir, SRC, wrapper)?;
+    write(&dir, "Cargo.lock", &lock("a"))?;
+    // A contributor's global Git excludes may ignore Cargo.lock.
+    git(&dir, &["add", "-f", "--", SRC, "Cargo.toml", "Cargo.lock"])?;
+    git(&dir, &["commit", "-qm", "pin dep"])?;
+    write(&dir, "Cargo.lock", &lock("b"))?;
+    git(&dir, &["add", "Cargo.lock"])?;
+    write(&dir, "Cargo.lock", &lock("c"))?;
+    write(&dir, SRC, &format!("{wrapper}{FIRST}"))?;
+
+    // Only the lockfile is staged. A changed package is not itself evidence
+    // about the wrapper or the identically named local function on disk.
+    let staged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    let set = staged.change_set();
+    assert_eq!(staged.current_text(Path::new(SRC)), Some(wrapper));
+    assert_eq!(
+        set.included_files,
+        [ChangedFile {
+            path: "Cargo.lock".into(),
+            kind: FileChangeKind::Modified,
+            provenance: FileProvenance::StagedOnly,
+        }]
+    );
+    let output = staged.analyze(None)?;
+    let aperture = unsafe_review_core::assemble_aperture(&output, None);
+    assert_eq!(aperture.files.changed_files, 1);
+    assert_eq!(aperture.files.changed_rust_files, 0);
+    assert!(aperture.files.analyzed_diff_files.is_empty());
+    assert!(output.cards.is_empty());
+
+    let working = LocalSourceSnapshot::acquire(&dir, LocalScope::Unstaged)?;
+    assert!(working.analyze(None)?.cards.iter().any(|card| {
+        card.site.owner.as_deref() == Some("first")
+            && card.operation.family.as_str() == "raw_pointer_deref"
+            && card
+                .obligation_evidence
+                .iter()
+                .any(|ev| ev.obligation.key == "pointer-live" && !ev.discharge.present)
+    }));
+
+    // Same version, same length, same paths. Only the chosen revision moves.
+    write(&dir, "Cargo.lock", &lock("d"))?;
+    assert!(
+        working
+            .verify_current()
+            .is_err_and(|e| e.contains("stale snapshot"))
+    );
+    staged.verify_current()?;
+    let unchanged = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(unchanged.change_set(), set);
+    git(&dir, &["add", "Cargo.lock"])?;
+    write(&dir, "Cargo.lock", &lock("c"))?;
+    assert!(
+        staged
+            .verify_current()
+            .is_err_and(|e| e.contains("index updated"))
+    );
+    let updated = LocalSourceSnapshot::acquire(&dir, LocalScope::Staged)?;
+    assert_eq!(updated.change_set().included_files, set.included_files);
+    assert_ne!(
+        updated.change_set().identities.index_state,
+        set.identities.index_state
+    );
+    assert_ne!(updated.change_set().digest, set.digest);
+    Ok(())
+}
+
+#[test]
 fn commit_range_survives_worktree_changes_and_checks_named_endpoints() -> Result<(), String> {
     let dir = fresh_repo("snapshot-commits")?;
     write(&dir, SRC, FIRST)?;
