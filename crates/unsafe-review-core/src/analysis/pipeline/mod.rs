@@ -1965,6 +1965,39 @@ pub unsafe fn advance(ptr: *const u8, offset: usize) -> *const u8 {
     }
 
     #[test]
+    fn responsibility_safe_wrapper_bounds_evidence_requires_local_guard() -> Result<(), String> {
+        // #2332: caller prose on a safe API cannot establish the local bounds obligation.
+        for (guard, expected) in [
+            ("assert!(i < bytes.len());", true),
+            ("assert!(i < other.len());", false),
+            ("", false),
+        ] {
+            let source = format!(
+                r#"/// # Safety
+/// The caller must ensure i < bytes.len().
+pub fn read_at(bytes: &[u8], other: &[u8], i: usize) -> u8 {{
+    {guard}
+    // SAFETY: The caller guarantees the index is in bounds.
+    unsafe {{ *bytes.get_unchecked(i) }}
+}}
+"#
+            );
+            let output = temp_source_output("unsafe-review-safe-wrapper-bounds", &source)?;
+            let card = single_card("read_at", &output)?;
+            assert_eq!(card.site.owner.as_deref(), Some("read_at"));
+            assert_eq!(card.site.kind, UnsafeSiteKind::Operation);
+            assert_eq!(card.operation.family, OperationFamily::GetUnchecked);
+            let bounds = card
+                .obligation_evidence
+                .iter()
+                .find(|row| row.obligation.key == "bounds")
+                .ok_or_else(|| format!("missing bounds obligation for {guard:?}"))?;
+            assert_eq!(bounds.discharge.present, expected, "guard: {guard:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deref_of_get_unchecked_emits_only_the_get_unchecked_card() -> Result<(), String> {
         // Drift-lock for #2238: dereferencing the `&T`/`&mut T` returned by
         // `get_unchecked` cannot be UB by itself, so the deref arm must not
