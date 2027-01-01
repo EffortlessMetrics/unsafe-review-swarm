@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use super::text_detection::{LineCommentState, line_for_text_detection};
 use crate::domain::SourceRole;
 
 /// Directory names that are explicitly neither test nor production signals.
@@ -132,14 +133,22 @@ fn is_cfg_test_attribute(line: &str) -> bool {
 
 /// Balances the first `{...}` region starting at or after `from`, capped at
 /// [`CFG_TEST_REGION_LIMIT_LINES`] lines. Returns the opening and closing
-/// line indexes. String literals are not tracked; test-region detection
-/// only needs the common `mod`/`fn` shapes.
+/// line indexes. Only code tokens can establish the attribute or its braces.
 fn balanced_region(lines: &[&str], from: usize) -> Option<(usize, usize)> {
+    // The raw attribute match is only a prefilter. Recover lexical state
+    // even when a block comment or string starts before the search window.
+    let mut state = LineCommentState::default();
+    for line in &lines[..from] {
+        line_for_text_detection(line, &mut state);
+    }
     let limit = (from + CFG_TEST_REGION_LIMIT_LINES).min(lines.len());
     let mut depth = 0i32;
     let mut open_idx = None;
     for (idx, line) in lines.iter().enumerate().take(limit).skip(from) {
-        let code = line.split("//").next().unwrap_or(line);
+        let code = line_for_text_detection(line, &mut state);
+        if idx == from && !is_cfg_test_attribute(&code) {
+            return None;
+        }
         for ch in code.chars() {
             if ch == '{' {
                 if open_idx.is_none() {

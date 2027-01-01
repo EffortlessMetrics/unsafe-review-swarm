@@ -7895,6 +7895,29 @@ evidence = "test fixture"
         Ok(())
     }
 
+    #[test]
+    fn source_role_requires_active_cfg_test_attribute() -> Result<(), String> {
+        for (prefix, production, test) in [
+            ("#[cfg(test)]", 0, 1),
+            ("// #[cfg(test)]", 1, 0),
+            ("const NOTE: &str = \"#[cfg(test)]\";", 1, 0),
+            ("/*\n#[cfg(test)]\n*/", 1, 0),
+        ] {
+            let source = format!(
+                "{prefix}\npub fn read(ptr: *const u8) -> u8 {{\n    unsafe {{ *ptr }}\n}}"
+            );
+            let output = temp_source_output("source-role-cfg", &source)?;
+            assert_eq!(output.cards.len(), 1, "{prefix}");
+            assert_eq!(
+                output.cards[0].operation.family.as_str(),
+                "raw_pointer_deref"
+            );
+            assert_eq!(output.summary.production_cards, production, "{prefix}");
+            assert_eq!(output.summary.test_cards, test, "{prefix}");
+        }
+        Ok(())
+    }
+
     /// Mixed-repository inventory baseline (#2227 step 1). The
     /// `mixed_source_roles` fixture holds production, `#[cfg(test)]`,
     /// fixture-input, generated, shared/ambiguous, and example seams.
