@@ -797,15 +797,31 @@ fn grouped_target_feature_packet_preserves_membership_and_per_site_authority() -
         .as_array()
         .ok_or_else(|| "grouped packet should expose underlying cards".to_string())?;
 
-    assert!(group["total"].as_u64().is_some_and(|total| total > 1));
-    assert_eq!(
-        underlying.len() as u64,
-        group["total"].as_u64().unwrap_or(0)
-    );
-    assert!(underlying.iter().any(|member| {
-        member["card_id"] == card.id.0
-            && member["context_command"] == format!("unsafe-review context {} --json", card.id.0)
-    }));
+    let lookup = group["complete_card_lookup"].as_str().unwrap_or_default();
+    assert!(lookup.contains("target_feature_group.underlying_cards[].card_id"));
+    assert!(lookup.contains("cards[].id"));
+    assert!(lookup.contains("cards.json"));
+
+    // The documented AVX-512 site stays in the inventory, outside this group.
+    let inventory = parse_json(&crate::api::render_json(&output))?;
+    let cards = inventory["cards"].as_array().ok_or("missing cards array")?;
+    assert_eq!(cards.len(), 4);
+    assert_eq!(group["total"], 3);
+    let expected: Vec<_> = cards
+        .iter()
+        .filter(|item| item["class"] == "contract_missing")
+        .map(|item| &item["id"])
+        .collect();
+    let ids: Vec<_> = underlying.iter().map(|member| &member["card_id"]).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids, expected);
+    for member in underlying {
+        let id = member["card_id"].as_str().ok_or("missing member ID")?;
+        assert_eq!(
+            member["context_command"],
+            format!("unsafe-review context {id} --json")
+        );
+    }
     assert!(
         group["representatives"]
             .as_array()
