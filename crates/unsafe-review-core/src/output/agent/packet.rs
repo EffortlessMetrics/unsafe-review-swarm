@@ -146,7 +146,7 @@ impl AgentTargetFeatureGroup {
                 })
                 .collect(),
             features: group.features,
-            complete_card_lookup: "resolve every member through underlying_card_ids in cards.json",
+            complete_card_lookup: "If you have cards.json from this analysis, match each target_feature_group.underlying_cards[].card_id to cards[].id.",
             edit_authority: "this packet authorizes work on this card/site only; editing one representative does not repair or discharge any sibling card",
         }
     }
