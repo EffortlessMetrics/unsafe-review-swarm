@@ -1805,6 +1805,74 @@ fn init_native_identity_windows_refusal(suffix: &str) -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn effects_badges_foreign_root_respects_explicit_destination() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-badge-effects")?;
+    let caller = temp.path().join("caller");
+    let target = temp.path().join("target repo");
+    init_handoff_repo(&caller)?;
+    init_handoff_repo(&target)?;
+    // Only the target has an actionable unsafe site. Both repositories ignore badges/.
+    fs::write(caller.join("src/inherited.rs"), "pub fn safe() {}\n")?;
+    let before = [work_tree_state(&caller)?, work_tree_state(&target)?];
+    let assert_unchanged = || -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            [work_tree_state(&caller)?, work_tree_state(&target)?],
+            before
+        );
+        for repo in [&caller, &target] {
+            assert!(!repo.join("badges").try_exists()?);
+            assert!(!repo.join("target").try_exists()?);
+        }
+        Ok(())
+    };
+    let badges = |out: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .current_dir(&caller)
+            .args([
+                "unsafe-review",
+                "badges",
+                "--root",
+                "../target repo",
+                "--out",
+            ])
+            .arg(out)
+            .output()
+    };
+
+    let external = temp.path().join("external output");
+    let output = badges(&external)?;
+    let report = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    for name in ["unsafe-review.json", "unsafe-review-plus.json"] {
+        let path = external.join(name);
+        assert_contains(&report, &path.display().to_string());
+        let badge: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_ne!(
+            badge["message"]
+                .as_str()
+                .ok_or("missing count")?
+                .parse::<usize>()?,
+            0
+        );
+    }
+    assert_eq!(fs::read_dir(&external)?.count(), 2);
+    assert_unchanged()?;
+
+    // An unusable explicit destination must never fall back to either default.
+    let occupied = temp.path().join("owner file");
+    fs::write(&occupied, "keep")?;
+    let failed = badges(&occupied)?;
+    assert!(!failed.status.success());
+    assert_contains(
+        &String::from_utf8(failed.stderr)?,
+        &occupied.display().to_string(),
+    );
+    assert!(!String::from_utf8(failed.stdout)?.contains("wrote:"));
+    assert_eq!(fs::read_to_string(occupied)?, "keep");
+    assert_unchanged()
+}
+
+#[test]
 fn init_handoffs_keep_foreign_root_base_and_output() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new("unsafe-review-init-foreign-root")?;
     let caller = temp.path().join("caller");
