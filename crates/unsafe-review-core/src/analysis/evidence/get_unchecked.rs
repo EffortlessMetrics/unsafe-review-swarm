@@ -4,8 +4,9 @@ use super::{
     branch_still_open_at_operation, compact_code, condition_has_top_level_conjunct,
     contains_assignment_to_target, contains_executable_return, is_runtime_assert_at,
     match_some_branch_after_marker, matching_call_argument_end, matching_code_block_end,
-    receiver_before_marker, split_top_level_arguments, strip_block_comments_and_literals,
+    receiver_before_marker, strip_block_comments_and_literals,
 };
+use ra_ap_syntax::{Edition, ast, ast::HasArgList};
 
 pub(super) fn get_unchecked_receiver_and_index(expression: &str) -> Option<(String, String)> {
     let compact = compact_code(&expression.to_ascii_lowercase());
@@ -153,13 +154,35 @@ fn has_get_unchecked_bounds_assertion(
         let Some(end) = matching_call_argument_end(after_bound) else {
             return false;
         };
-        // A matching prefix may still be weakened by `+ 1` or bypassed by
-        // `||`. Only the first argument controls success, not a format message.
-        let arguments = split_top_level_arguments(&after_bound[..end]);
-        arguments.first().is_some_and(|tail| {
-            tail.is_empty() || (tail.starts_with("&&") && !has_top_level_disjunction(tail))
-        }) && context.target_stays_fresh_after(after_bound)
+        assertion_requires_bound(&after_bound[..end])
+            && context.target_stays_fresh_after(after_bound)
     })
+}
+
+fn assertion_requires_bound(tail: &str) -> bool {
+    if tail.is_empty() || tail.starts_with(',') {
+        return true;
+    }
+    // Reject extensions of the comparison (e.g. `+ 1`) and direct bypasses.
+    if !tail.starts_with("&&") {
+        return false;
+    }
+    if !tail.contains("||") {
+        return true;
+    }
+    // Parse mixed expressions as a call with the matched bound replaced by
+    // `true`. Rust distinguishes comparison and generic commas, so an `||`
+    // inside a nested term or a format argument cannot bypass the bound.
+    let Ok(ast::Expr::CallExpr(call)) =
+        ast::Expr::parse(&format!("check(true{tail})"), Edition::CURRENT).ok()
+    else {
+        return false;
+    };
+    let Some(ast::Expr::BinExpr(condition)) = call.arg_list().and_then(|args| args.args().next())
+    else {
+        return false;
+    };
+    condition.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And))
 }
 
 fn has_get_unchecked_bounds_early_return(
@@ -222,6 +245,7 @@ mod tests {
             "assert!(index < values.len());",
             "assert!(values.len() > index, \"retry: {}\", allow || retry);",
             "assert!(index < values.len() && (allow || retry), \"invalid\");",
+            "assert!(index < values.len() && other.len() < 2, \"{}\", allow || retry);",
             "if (allow || retry) && index < values.len() {",
         ] {
             assert!(
@@ -233,6 +257,7 @@ mod tests {
             "assert!(index < values.len() || allow);",
             "assert!(index < values.len() || allow, \"out of range\");",
             "assert!(values.len() > index && allow || retry);",
+            "assert!(index < values.len() && extra::<u8, u16>() || allow, \"bad\");",
             "assert!(index < values.len() + 1);",
             "assert!(index < values.len() && { index += 1; true });",
             "assert!(index < values.len()); index += 1;",
