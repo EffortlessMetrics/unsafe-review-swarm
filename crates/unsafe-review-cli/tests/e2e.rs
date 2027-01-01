@@ -3049,6 +3049,104 @@ fn check_impact_reselects_unchanged_seams_by_owner() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+#[test]
+fn check_stages_distinguish_pending_and_evaluated_impact() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-stages-impact")?;
+    let source = r#"pub unsafe fn guarded(ptr: *const u8, len: usize) -> u8 {
+    if len == 0 { return 0; }
+    unsafe { *ptr }
+}
+
+pub unsafe fn neighbor(ptr: *const u8) -> u8 {
+    // SAFETY: caller supplies readable storage.
+    unsafe { *ptr }
+}
+"#;
+    let file = root.join("src/lib.rs");
+    fs::write(&file, source)?;
+    run_git(&root, &["commit", "-qam", "base"])?;
+    let base = run_git(&root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        file,
+        source
+            .replace("len == 0", "len < 2")
+            .replace("storage", "bytes"),
+    )?;
+    run_git(&root, &["commit", "-qam", "guard and rationale"])?;
+
+    let check = |flags: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let output = checked_output(
+            Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+                .args(["unsafe-review", "check", "--root"])
+                .arg(&root)
+                .args(["--base", &base, "--format", "json", "--stages"])
+                .args(flags),
+        )?;
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let pending = check(&[])?;
+    let evaluated = check(&["--impact"])?;
+    assert_eq!(pending["cards"], evaluated["cards"]);
+    for (report, expected) in [(&pending, "pending"), (&evaluated, "available")] {
+        let stages = report["stages"]["stages"]
+            .as_array()
+            .ok_or("missing stages")?;
+        // Evaluating same-owner impact alone cannot establish route readiness.
+        for (stage, name, state) in [
+            (
+                "affected_subjects_analyzed",
+                "affected_seam_analysis",
+                expected,
+            ),
+            ("action_ready", "route_readiness", "pending"),
+        ] {
+            let fact = stages
+                .iter()
+                .find(|record| record["stage"] == stage)
+                .and_then(|record| record["required_facts"].as_array())
+                .and_then(|facts| facts.iter().find(|fact| fact["name"] == name))
+                .ok_or_else(|| format!("missing {name}"))?;
+            assert_eq!(fact["required"], true, "{name}");
+            assert_eq!(fact["state"], state, "{name}");
+        }
+    }
+
+    // Both reads are in scope. Only the guard edit changes owner code.
+    let cards = evaluated["cards"].as_array().ok_or("missing cards")?;
+    let edges = evaluated["impact"]["affected"]
+        .as_array()
+        .ok_or("missing impact")?;
+    let read_id = |line: u64| {
+        cards
+            .iter()
+            .find(|card| {
+                card["site"]["line"] == line && card["operation_family"] == "raw_pointer_deref"
+            })
+            .and_then(|card| card["id"].as_str())
+            .ok_or("missing read")
+    };
+    let guarded = read_id(3)?;
+    let neighbor = read_id(8)?;
+    assert!(edges.iter().any(|edge| edge["card_id"] == guarded
+        && edge["owner"] == "guarded"
+        && edge["cause"] == "enclosing_owner_changed"
+        && edge["changed_lines"] == serde_json::json!([2])));
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge["card_id"] != neighbor && edge["owner"] != "neighbor")
+    );
+    assert!(
+        evaluated["impact"]["limitations"]
+            .as_array()
+            .ok_or("missing limitations")?
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|note| note.contains("neighbor") && note.contains("call-site SAFETY"))
+    );
+    Ok(())
+}
+
 fn work_fixture_repo(prefix: &str) -> Result<(TempDir, PathBuf), Box<dyn Error>> {
     let temp = TempDir::new(prefix)?;
     let root = temp.path().to_path_buf();
