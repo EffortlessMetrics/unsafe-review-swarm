@@ -110,7 +110,7 @@ impl TaskReadiness {
 pub struct TaskIndexOptions {
     pub role: Option<TaskRole>,
     pub readiness: Option<TaskReadiness>,
-    /// Select only `needs_human` tasks.
+    /// Select tasks with `human_only` applicability, including unsupported routes.
     pub human_only: bool,
     /// Select only cards on changed lines.
     pub changed_only: bool,
@@ -237,7 +237,7 @@ fn task_matches(
     {
         return false;
     }
-    if options.human_only && readiness != AgentLspReadiness::NeedsHuman {
+    if options.human_only && applicability(readiness) != "human_only" {
         return false;
     }
     if options.changed_only && !card.site.changed {
@@ -543,6 +543,57 @@ mod tests {
         let second = assemble_from(&output, &TaskIndexOptions::default());
         if first.digest != second.digest || first != second {
             return Err("same input must assemble identically".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn human_only_matches_projected_applicability() -> Result<(), String> {
+        let fixture =
+            |id, class, kind| card(id, class, SourceRole::Production, true, vec![missing(kind)]);
+        let mut unsupported = fixture("UR-unsupported", ReviewClass::ContractMissing, "contract");
+        unsupported.routes[0].kind = WitnessKind::Unsupported;
+        unsupported.routes[0].command = None;
+        let output = analyzed_output(vec![
+            fixture("UR-ready", ReviewClass::ContractMissing, "contract"),
+            fixture("UR-human", ReviewClass::StaticUnknown, "guard"),
+            unsupported,
+            fixture("UR-witness", ReviewClass::GuardedUnwitnessed, "witness"),
+        ]);
+        let all = assemble_from(&output, &TaskIndexOptions::default());
+        let states: Vec<_> = all
+            .tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.route_readiness.as_str(),
+                    task.agent_applicability.as_str(),
+                )
+            })
+            .collect();
+        if states
+            != [
+                ("ready", "candidate"),
+                ("needs_human", "human_only"),
+                ("unsupported", "human_only"),
+                ("requires_witness_receipt", "requires_witness"),
+            ]
+        {
+            return Err(format!("unexpected readiness controls: {states:?}"));
+        }
+        let filtered = assemble_from(
+            &output,
+            &TaskIndexOptions {
+                human_only: true,
+                ..TaskIndexOptions::default()
+            },
+        );
+        if !filtered.tasks.iter().eq(all
+            .tasks
+            .iter()
+            .filter(|task| task.agent_applicability == "human_only"))
+        {
+            return Err("expected both human-only rows unchanged and no others".to_string());
         }
         Ok(())
     }
