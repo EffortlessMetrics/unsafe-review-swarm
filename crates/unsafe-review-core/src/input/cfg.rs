@@ -125,8 +125,8 @@ impl CfgInputs {
         inputs
     }
 
-    /// Inputs from a discovered environment plus an optional explicitly
-    /// selected target triple (`--target`).
+    /// Use the target bound to the environment digest. The optional triple
+    /// is a fallback for callers with an unselected environment.
     pub fn from_environment(
         env: &crate::AnalysisEnvironment,
         selected_triple: Option<&str>,
@@ -139,7 +139,11 @@ impl CfgInputs {
         } else if matches!(env.features, crate::FeatureSelection::DefaultFeatures) {
             inputs.active_features = inputs.default_features.clone();
         }
-        inputs.target_atoms = selected_triple.map(target_atoms_for_triple);
+        inputs.target_atoms = env
+            .selected_triple
+            .as_deref()
+            .or(selected_triple)
+            .map(target_atoms_for_triple);
         inputs.extra_cfgs = env.cfgs.clone();
         inputs
     }

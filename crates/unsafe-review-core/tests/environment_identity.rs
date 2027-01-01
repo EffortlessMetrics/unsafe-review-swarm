@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use unsafe_review_core::{
-    CargoTargetKind, EnvDiscoverOptions, EnvironmentLimitationKind, EnvironmentSource,
+    CargoTargetKind, CfgInputs, EnvDiscoverOptions, EnvironmentLimitationKind, EnvironmentSource,
     FeatureSelection, ToolchainIdentity, discover_environment, render_environment_human,
     render_environment_json,
 };
@@ -155,6 +155,38 @@ fn discovers_package_features_targets_and_toolchain_channel() -> Result<(), Stri
     if !env.digest.starts_with("environment-sha256:") {
         return Err(format!("digest must carry the scheme: {}", env.digest));
     }
+    Ok(())
+}
+
+#[test]
+fn configuration_binds_target_without_dropping_other_limitations() -> Result<(), String> {
+    let env = discover_environment(
+        &fixture_crate("env-target")?,
+        EnvironmentSource::ExplicitCli,
+        &options_no_probe(FeatureSelection::DefaultFeatures),
+    )?;
+    let target = "x86_64-unknown-linux-gnu";
+    let selected = env.clone().with_selected_triple(target);
+    assert_eq!(selected.selected_triple.as_deref(), Some(target));
+    assert_ne!(selected.digest, env.digest);
+    assert_eq!(selected.clone().with_selected_triple(target), selected);
+    let mut remaining = env.unknown_inputs.clone();
+    remaining.retain(|input| input.kind != EnvironmentLimitationKind::TripleUnselected);
+    assert_eq!(remaining.len() + 1, env.unknown_inputs.len());
+    assert_eq!(selected.unknown_inputs, remaining);
+
+    // Only unbound callers need to supply a target to the evaluator.
+    assert!(
+        CfgInputs::from_environment(&env, None)
+            .target_atoms
+            .is_none()
+    );
+    let expected = CfgInputs::from_environment(&env, Some(target)).target_atoms;
+    assert!(expected.is_some());
+    assert_eq!(
+        CfgInputs::from_environment(&selected, Some("x86_64-pc-windows-msvc")).target_atoms,
+        expected
+    );
     Ok(())
 }
 

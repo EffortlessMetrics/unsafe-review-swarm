@@ -351,10 +351,12 @@ fn configuration_bundle(
         EnvironmentSource::ExplicitCli,
         &discover,
     ) {
-        Ok(env) => {
-            let digest = env.digest.clone();
-            let inputs = CfgInputs::from_environment(&env, target);
-            (digest, None, inputs)
+        Ok(mut env) => {
+            if let Some(triple) = target {
+                env = env.with_selected_triple(triple);
+            }
+            let inputs = CfgInputs::from_environment(&env, None);
+            (env.digest, None, inputs)
         }
         Err(err) => (
             "unknown".to_string(),

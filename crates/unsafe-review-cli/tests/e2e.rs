@@ -2822,10 +2822,13 @@ fn check_configuration_names_gated_cards_under_selection() -> Result<(), Box<dyn
         Ok(serde_json::from_str(&String::from_utf8(output.stdout)?)?)
     };
 
-    let active = run(
-        &["--features", "fast", "--target", "aarch64-apple-darwin"],
-        "json",
-    )?;
+    let selected = |target: &str| {
+        run(
+            &["--features", "fast", "--target", target, "--aperture"],
+            "json",
+        )
+    };
+    let active = selected("aarch64-apple-darwin")?;
     assert!(
         active["cards"].as_array().map(Vec::len).unwrap_or_default() >= 2,
         "gated unsafe fns must produce cards: {active}"
@@ -2842,6 +2845,45 @@ fn check_configuration_names_gated_cards_under_selection() -> Result<(), Box<dyn
             .unwrap_or_default()
             .starts_with("environment-sha256:"),
         "configuration names the envelope digest: {active}"
+    );
+
+    // Change only the target. The feature-gated pair stays active and the
+    // architecture-gated pair changes state without losing either subject.
+    let x86 = selected("x86_64-unknown-linux-gnu")?;
+    let config = &x86["configuration"];
+    assert_eq!(config["active"], 2);
+    assert_eq!(config["inactive"], 2);
+    assert_ne!(
+        config["environment_digest"],
+        active["configuration"]["environment_digest"]
+    );
+    assert_eq!(
+        config["environment_digest"],
+        x86["aperture"]["configuration"]["environment_digest"]
+    );
+    let items = config["items"].as_array().ok_or("missing gated subjects")?;
+    assert_eq!(items.len(), 4);
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(
+            item["card_id"],
+            active["configuration"]["items"][index]["card_id"]
+        );
+        assert_eq!(item["environment_digest"], config["environment_digest"]);
+        let expected = match item["expressions"][0].as_str() {
+            Some("feature = \"fast\"") => "active_in_selected_environment",
+            Some("target_arch = \"aarch64\"") => "inactive_in_selected_environment",
+            _ => return Err(format!("unexpected cfg expression: {item}").into()),
+        };
+        assert_eq!(item["applicability"], expected);
+    }
+
+    // Equal verdict counts do not make different target triples comparable.
+    let musl = selected("x86_64-unknown-linux-musl")?;
+    assert_eq!(musl["configuration"]["active"], config["active"]);
+    assert_eq!(musl["configuration"]["inactive"], config["inactive"]);
+    assert_ne!(
+        musl["configuration"]["environment_digest"],
+        config["environment_digest"]
     );
 
     let inactive = run(

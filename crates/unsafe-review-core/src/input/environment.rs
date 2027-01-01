@@ -194,6 +194,16 @@ pub struct AnalysisEnvironment {
 }
 
 impl AnalysisEnvironment {
+    /// Bind an explicit target to the canonical identity. Selecting a triple
+    /// neither changes the observed host nor establishes support for its cfgs.
+    #[must_use]
+    pub fn with_selected_triple(mut self, triple: &str) -> Self {
+        self.selected_triple = Some(triple.to_owned());
+        self.unknown_inputs
+            .retain(|input| input.kind != EnvironmentLimitationKind::TripleUnselected);
+        self.finish()
+    }
+
     /// Canonical encoding for the digest. Deliberately checkout-independent:
     /// the workspace root is a location, not configuration, so it is
     /// excluded, and absolute paths inside unknown-input details are
