@@ -213,3 +213,39 @@ fn has_get_unchecked_get_probe_match_branch(context: &GetUncheckedBoundsApplicab
         false
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::has_get_unchecked_bounds_guard;
+
+    #[test]
+    fn get_unchecked_requires_the_bound_on_every_admitted_path() {
+        for guard in [
+            "assert!(index < values.len());",
+            "assert!(values.len() > index, \"out of range\");",
+            "assert!(index < values.len() && (allow || retry), \"invalid\");",
+            "if (allow || retry) && index < values.len() {",
+        ] {
+            assert!(
+                has_get_unchecked_bounds_guard(guard, "values", "index"),
+                "{guard}"
+            );
+        }
+        for guard in [
+            "assert!(index < values.len() || allow);",
+            "assert!(values.len() > index && allow || retry);",
+            "assert!(index < values.len() + 1);",
+            "assert!(index < values.len() && { index += 1; true });",
+            "assert!(index < values.len()); index += 1;",
+            "debug_assert!(index < values.len());",
+            "assert!(index < other.len());",
+            "if (index < values.len() && allow || retry) {",
+            "if retry || allow && index < values.len() {",
+        ] {
+            assert!(
+                !has_get_unchecked_bounds_guard(guard, "values", "index"),
+                "{guard}"
+            );
+        }
+    }
+}
