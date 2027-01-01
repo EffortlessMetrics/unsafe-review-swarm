@@ -57,20 +57,16 @@ pub(crate) fn ffi_guarded_call_arguments(site: &ScannedSite, lower: &str) -> Vec
         .collect()
 }
 
-/// Final path segment of the called expression: `ffi_strlen` from
-/// `unsafe { ffi_strlen(s) }`, `ffi_strlen(s)`, or `libc::ffi_strlen(s)`.
+/// Only a bare direct call can use a same-context declaration. A method
+/// or qualified path may name an unrelated callee with the same final segment.
 fn call_callee_name(expression: &str) -> Option<String> {
-    let mut text = expression.trim();
-    if let Some(after_unsafe) = text.strip_prefix("unsafe") {
-        let after_ws = after_unsafe.trim_start();
-        text = after_ws
-            .strip_prefix('{')
-            .map(str::trim)
-            .unwrap_or(after_ws);
-    }
-    let before_paren = text.split('(').next()?;
-    let after_path = before_paren.rsplit("::").next()?;
-    let name = after_path.rsplit('.').next()?.trim();
+    let text = expression.trim();
+    let call = text
+        .strip_prefix("unsafe")
+        .and_then(|rest| rest.trim_start().strip_prefix('{'))
+        .unwrap_or(text);
+    let (name, _) = call.split_once('(')?;
+    let name = name.trim();
     if name.is_empty() || !is_bare_identifier(name) {
         return None;
     }
@@ -241,6 +237,22 @@ mod tests {
             &context_with_decl("pub fn unguarded(s: *const c_char) -> usize {\n"),
         );
         assert_eq!(args, vec!["s".to_string()]);
+    }
+
+    #[test]
+    fn only_direct_calls_can_use_the_same_context_foreign_declaration() {
+        let lower = context_with_decl("");
+        assert_eq!(ffi_pointer_call_arguments("ffi_strlen(s)", &lower), ["s"]);
+        for expression in [
+            "unsafe { other::ffi_strlen(s) }",
+            "reader.ffi_strlen(s)",
+            "(ffi_strlen)(s)",
+        ] {
+            assert!(
+                ffi_pointer_call_arguments(expression, &lower).is_empty(),
+                "{expression} must not borrow the bare declaration"
+            );
+        }
     }
 
     #[test]
