@@ -70,7 +70,8 @@ source = "git+https://example.invalid/dep#{}"
     let wrapper = "pub fn read(x: &i32) -> i32 { unsafe { dep::first(x) } }\n";
     write(&dir, SRC, wrapper)?;
     write(&dir, "Cargo.lock", &lock("a"))?;
-    git(&dir, &["add", "."])?;
+    // A contributor's global Git excludes may ignore Cargo.lock.
+    git(&dir, &["add", "-f", "--", SRC, "Cargo.toml", "Cargo.lock"])?;
     git(&dir, &["commit", "-qm", "pin dep"])?;
     write(&dir, "Cargo.lock", &lock("b"))?;
     git(&dir, &["add", "Cargo.lock"])?;
