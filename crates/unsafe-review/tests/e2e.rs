@@ -4639,6 +4639,24 @@ fn confirm_refuses_without_allow_heavy_and_points_at_dry_run() -> Result<(), Box
     Ok(())
 }
 
+// Convert whole UTC days independently of the CLI's receipt clock.
+fn confirm_expiry_date(mut days: u64) -> String {
+    let mut year = 1970_u64;
+    loop {
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let february = if leap { 29 } else { 28 };
+        let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (index, length) in months.into_iter().enumerate() {
+            if days < length {
+                return format!("{year:04}-{:02}-{:02}", index + 1, days + 1);
+            }
+            days -= length;
+        }
+        year += 1;
+    }
+}
+
 #[test]
 fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
 -> Result<(), Box<dyn Error>> {
@@ -4709,7 +4727,7 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
     );
     assert!(!receipt_path.exists());
 
-    let execution = run_success_in_dir(
+    let confirm_args = |expiry: &str, out: &Path| {
         vec![
             os("confirm"),
             os("--root"),
@@ -4718,15 +4736,18 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
             os("--author"),
             os("e2e/confirm"),
             os("--expires-at"),
-            os("2026-12-31"),
+            os(expiry),
             os("--command"),
             OsString::from(&command_text),
             os("--out"),
-            receipt_path.as_os_str().to_os_string(),
+            out.as_os_str().to_os_string(),
             OsString::from(&card_id),
-        ],
-        &root,
-    )?;
+        ]
+    };
+    // Sample once. Tomorrow remains valid even if execution crosses midnight UTC.
+    let today = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400;
+    let tomorrow = confirm_expiry_date(today + 1);
+    let execution = run_success_in_dir(confirm_args(&tomorrow, &receipt_path), &root)?;
     let text = stdout_text(&execution)?;
     assert!(text.contains(&format!("card: {card_id}")));
     assert!(text.contains("route: miri"));
@@ -4738,7 +4759,7 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
     assert_eq!(receipt.tool, "miri");
     assert_eq!(receipt.strength, "ran");
     assert_eq!(receipt.author.as_deref(), Some("e2e/confirm"));
-    assert_eq!(receipt.expires_at.as_deref(), Some("2026-12-31"));
+    assert_eq!(receipt.expires_at.as_deref(), Some(tomorrow.as_str()));
     assert_eq!(receipt.command.as_deref(), Some(command_text.as_str()));
     assert_eq!(
         receipt.command_hash,
@@ -4839,6 +4860,17 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
         !diff_out.exists(),
         "rejected diff execution must not write a receipt"
     );
+
+    // A rejected expiry can leave a raw execution log, so run it after the clean success checks.
+    let yesterday = confirm_expiry_date(today.checked_sub(1).ok_or("no day before epoch")?);
+    let expired_out = temp.path().join("expired.json");
+    let expired = run_failure_in_dir(confirm_args(&yesterday, &expired_out), &root)?;
+    assert_eq!(expired.status.code(), Some(2));
+    assert_failure_contains(
+        &expired,
+        "`expires_at` must be on or after the `recorded_at` date",
+    );
+    assert!(!expired_out.exists());
     Ok(())
 }
 
