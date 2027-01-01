@@ -14,6 +14,101 @@ fn full_cards(root: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
 }
 
 #[test]
+fn same_size_guard_swap_binds_evidence_to_the_selected_source() -> Result<(), Box<dyn Error>> {
+    fn source_digest(index: &Value) -> Result<&str, &'static str> {
+        index["changeset"]["identities"]["source_digest"]
+            .as_str()
+            .ok_or("missing source digest")
+    }
+
+    let (_temp, root) = work_fixture_repo("snapshot-guard-operand")?;
+    let file = root.join("src/lib.rs");
+    let guarded = concat!(
+        "use core::ptr::NonNull;\n",
+        "pub fn checked(ptr: *mut u8, alt: *mut u8) -> Option<NonNull<u8>> {\n",
+        "    NonNull::new(ptr)?;\n",
+        "    // SAFETY: ptr must be non-null.\n",
+        "    Some(unsafe { NonNull::new_unchecked(ptr) })\n",
+        "}\n",
+    );
+    fs::write(&file, guarded)?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    // Keep the contract, operation, location and file size identical.
+    let edited = guarded.replace("new(ptr)", "new(alt)");
+    assert_eq!(edited.len(), guarded.len());
+    fs::write(&file, &edited)?;
+    let before = fs::read(root.join(".git/index"))?;
+
+    let staged = agent_index(&root, &["--staged"])?;
+    let unstaged = agent_index(&root, &["--unstaged"])?;
+    let combined = agent_index(&root, &["--worktree"])?;
+    assert_ne!(source_digest(&staged)?, source_digest(&unstaged)?);
+    assert_eq!(source_digest(&unstaged)?, source_digest(&combined)?);
+    assert_ne!(unstaged["changeset_digest"], combined["changeset_digest"]);
+
+    let id = staged["tasks"][0]["card_id"]
+        .as_str()
+        .ok_or("missing card")?;
+    let context = |scope: &str, pin: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+        cmd.args(["unsafe-review", "context", "--root"])
+            .arg(&root)
+            .args([scope, "--changeset", pin, id]);
+        cmd
+    };
+    for (scope, index, action) in [
+        ("--staged", &staged, "test"),
+        ("--unstaged", &unstaged, "guard"),
+        ("--worktree", &combined, "guard"),
+    ] {
+        let report = work_json(&root, scope)?;
+        let card = &report["cards"][0];
+        let task = &index["tasks"][0];
+        let from_index = scope == "--staged";
+        assert_eq!(report["cards"].as_array().map(Vec::len), Some(1), "{scope}");
+        assert_eq!(index["tasks"].as_array().map(Vec::len), Some(1), "{scope}");
+        assert_eq!(index["scope"], &scope[2..]);
+        assert_eq!(index["changeset"]["scope"], index["scope"]);
+        assert_eq!(card["id"], id);
+        assert_eq!(task["card_id"], id);
+        assert_eq!(task["changed"], scope != "--unstaged");
+        let evidence = &card["obligation_evidence"][0];
+        assert_eq!(evidence["key"], "non-null");
+        assert_eq!(evidence["contract"]["present"], true);
+        assert_eq!(evidence["discharge"]["present"], from_index, "{scope}");
+        assert_eq!(evidence["witness"]["present"], false);
+        assert_eq!(task["action_kind"], action, "{scope}");
+
+        let pin = index["changeset_digest"].as_str().ok_or("missing digest")?;
+        assert_eq!(index["changeset"]["digest"], pin);
+        let output = checked_output(&mut context(scope, pin))?;
+        let packet: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(packet["policy"], "advisory");
+        assert_eq!(packet["card_id"], id);
+        assert_eq!(packet["changeset"], report["changeset"]);
+        assert_eq!(packet["changeset"], index["changeset"]);
+        assert_eq!(packet["obligation_evidence"], card["obligation_evidence"]);
+    }
+    assert_eq!(fs::read(root.join(".git/index"))?, before);
+    assert_eq!(fs::read_to_string(&file)?, edited);
+
+    // The same card still exists after staging the edit. Its old pin must fail.
+    run_git(&root, &["add", "src/lib.rs"])?;
+    let current = agent_index(&root, &["--staged"])?;
+    assert_eq!(current["tasks"][0]["card_id"], id);
+    assert_eq!(source_digest(&current)?, source_digest(&combined)?);
+    assert_ne!(current["changeset_digest"], staged["changeset_digest"]);
+    let old = staged["changeset_digest"]
+        .as_str()
+        .ok_or("missing digest")?;
+    let stale = context("--staged", old).output()?;
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    assert_contains(&String::from_utf8(stale.stderr)?, "stale changeset");
+    Ok(())
+}
+
+#[test]
 fn scope_keeps_occurrence_numbers_before_applying_a_ledger() -> Result<(), Box<dyn Error>> {
     for (ledger, expiration) in [("baseline", "review_after"), ("suppressions", "expires")] {
         for separator in [" ", "\n\n"] {
