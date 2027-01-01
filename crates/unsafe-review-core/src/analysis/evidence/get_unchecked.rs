@@ -1,9 +1,10 @@
+use super::boolean_condition::has_top_level_disjunction;
 use super::{
     any_compact_if_condition, any_marker_occurrence, any_marker_tail,
     branch_still_open_at_operation, compact_code, condition_has_top_level_conjunct,
     contains_assignment_to_target, contains_executable_return, is_runtime_assert_at,
     match_some_branch_after_marker, matching_call_argument_end, matching_code_block_end,
-    receiver_before_marker, strip_block_comments_and_literals,
+    receiver_before_marker, split_top_level_arguments, strip_block_comments_and_literals,
 };
 
 pub(super) fn get_unchecked_receiver_and_index(expression: &str) -> Option<(String, String)> {
@@ -98,19 +99,6 @@ impl<'a> GetUncheckedBoundsApplicability<'a> {
         })
     }
 
-    fn assertion_marker_preserves_applicability(&self, marker: &str) -> bool {
-        // Use `any_marker_occurrence` (position-aware) so we can apply `is_runtime_assert_at`
-        // to skip matches that fall inside `debug_assert!(`, which is compiled out in release.
-        any_marker_occurrence(
-            self.before_operation,
-            marker,
-            |marker_start, after_assertion| {
-                is_runtime_assert_at(self.before_operation, marker_start)
-                    && self.target_stays_fresh_after(after_assertion)
-            },
-        )
-    }
-
     fn returning_marker_preserves_applicability(&self, marker: &str) -> bool {
         any_marker_tail(self.before_operation, marker, |after_guard| {
             let (guard_body, after_guard_body) = matching_code_block_end(after_guard)
@@ -148,6 +136,7 @@ fn has_get_unchecked_open_bounds_branch(
 ) -> bool {
     any_compact_if_condition(context.before_operation, |condition, after_guard| {
         condition_has_top_level_conjunct(condition, predicate)
+            && !has_top_level_disjunction(condition)
             && context.open_branch_preserves_applicability(after_guard)
     })
 }
@@ -156,11 +145,20 @@ fn has_get_unchecked_bounds_assertion(
     context: &GetUncheckedBoundsApplicability<'_>,
     predicate: &str,
 ) -> bool {
-    // Only `assert!` is a release-runtime guard; `debug_assert!` is compiled out in release
-    // builds and cannot satisfy a runtime bounds obligation.
-    ["assert!("].into_iter().any(|prefix| {
-        let marker = format!("{prefix}{predicate}");
-        context.assertion_marker_preserves_applicability(&marker)
+    let marker = format!("assert!({predicate}");
+    any_marker_occurrence(context.before_operation, &marker, |start, after_bound| {
+        if !is_runtime_assert_at(context.before_operation, start) {
+            return false;
+        }
+        let Some(end) = matching_call_argument_end(after_bound) else {
+            return false;
+        };
+        // A matching prefix may still be weakened by `+ 1` or bypassed by
+        // `||`. Only the first argument controls success, not a format message.
+        let arguments = split_top_level_arguments(&after_bound[..end]);
+        arguments.first().is_some_and(|tail| {
+            tail.is_empty() || (tail.starts_with("&&") && !has_top_level_disjunction(tail))
+        }) && context.target_stays_fresh_after(after_bound)
     })
 }
 
@@ -222,7 +220,7 @@ mod tests {
     fn get_unchecked_requires_the_bound_on_every_admitted_path() {
         for guard in [
             "assert!(index < values.len());",
-            "assert!(values.len() > index, \"out of range\");",
+            "assert!(values.len() > index, \"retry: {}\", allow || retry);",
             "assert!(index < values.len() && (allow || retry), \"invalid\");",
             "if (allow || retry) && index < values.len() {",
         ] {
@@ -233,6 +231,7 @@ mod tests {
         }
         for guard in [
             "assert!(index < values.len() || allow);",
+            "assert!(index < values.len() || allow, \"out of range\");",
             "assert!(values.len() > index && allow || retry);",
             "assert!(index < values.len() + 1);",
             "assert!(index < values.len() && { index += 1; true });",

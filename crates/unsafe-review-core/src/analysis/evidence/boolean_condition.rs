@@ -32,6 +32,13 @@ pub(super) fn condition_has_top_level_conjunct(condition: &str, predicate: &str)
         .any(|conjunct| strip_balanced_outer_parens(conjunct.trim()) == predicate)
 }
 
+/// An outer `||` can bypass a matching `&&` term. An alternative nested
+/// in another term, as in `bound && (a || b)`, cannot bypass the bound.
+pub(super) fn has_top_level_disjunction(condition: &str) -> bool {
+    condition.contains("||")
+        && split_top_level_conditions(strip_balanced_outer_parens(condition.trim()), b'|').len() > 1
+}
+
 pub(super) fn condition_has_top_level_disjunct(condition: &str, predicate: &str) -> bool {
     let condition = strip_balanced_outer_parens(condition.trim());
     split_top_level_conditions(condition, b'|')

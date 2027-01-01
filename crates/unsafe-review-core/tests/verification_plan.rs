@@ -1,5 +1,5 @@
-//! #2327: the first repair must follow the residual guard, even with a
-//! related test and witness commands. The analyzer never runs this fixture.
+//! #2327 keeps guard repair ahead of witness work even with a related test.
+//! The analyzer reads the fixture without running it.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,6 +65,7 @@ fn verification_plan_keeps_bypassable_bounds_ahead_of_witness() -> Result<(), St
     assert_eq!(before.site.owner.as_deref(), Some("pick"));
     assert_eq!(before.operation.family.as_str(), "get_unchecked");
     assert_eq!(before.id, after.id);
+    assert_eq!(before.related_tests, after.related_tests);
     assert_eq!(before.routes, after.routes);
     assert!(!before.next_action.verify_commands.is_empty());
     assert_ne!(
@@ -91,6 +92,7 @@ fn verification_plan_keeps_bypassable_bounds_ahead_of_witness() -> Result<(), St
             output.analysis_identity.analysis_id
         );
         assert_eq!(packet["card_id"], card.id.0);
+        assert_eq!(packet["task"], card.next_action.summary);
         assert_eq!(packet["confirmation_cue"]["runtime_executed"], false);
         let candidates = packet["repair_candidates"]
             .as_array()
