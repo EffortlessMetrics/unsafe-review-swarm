@@ -68,6 +68,13 @@
         "required": false
       }
     ],
+    "related_tests": [
+      {
+        "name": "drops_written_slot",
+        "file": "src/lib.rs",
+        "line": 33
+      }
+    ],
     "missing": [
       "No witness receipt imported for this card"
     ],
@@ -103,7 +110,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "present",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",
@@ -251,7 +258,7 @@
         "discharge": {
           "present": false,
           "state": "missing",
-          "summary": "No obligation-specific guard code was detected"
+          "summary": "No obligation-specific guard code was detected for the `allocation` obligation (no guard pattern is recognized for this obligation)"
         },
         "reach": {
           "present": true,
@@ -281,6 +288,13 @@
         "reason": "cargo-careful is a cheaper compatibility-oriented runtime check for several unsafe preconditions",
         "command": "cargo +nightly careful test drop_written",
         "required": false
+      }
+    ],
+    "related_tests": [
+      {
+        "name": "drops_written_slot",
+        "file": "src/lib.rs",
+        "line": 33
       }
     ],
     "missing": [
@@ -319,7 +333,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "missing",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",

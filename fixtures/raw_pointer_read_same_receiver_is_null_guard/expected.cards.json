@@ -40,9 +40,9 @@
           "summary": "Nearby `SAFETY:` comment was detected"
         },
         "discharge": {
-          "present": true,
-          "state": "present",
-          "summary": "Nullability guard code was detected"
+          "present": false,
+          "state": "missing",
+          "summary": "Nullability guard code was detected, but it supports non-nullness only; pointer liveness remains unresolved"
         },
         "reach": {
           "present": false,
@@ -138,7 +138,7 @@
         "discharge": {
           "present": false,
           "state": "missing",
-          "summary": "No obligation-specific guard code was detected"
+          "summary": "No obligation-specific guard code was detected for the `allocation` obligation (no guard pattern is recognized for this obligation)"
         },
         "reach": {
           "present": false,
@@ -153,29 +153,30 @@
       }
     ],
     "contract": "Nearby `SAFETY:` comment was detected",
-    "discharge": "Some inferred safety obligations are missing local guard evidence",
+    "discharge": "No visible local guard detected",
     "reach": "No static test mention of owner `read_checked` was found",
     "witness": "No imported witness receipt was found",
     "witness_routes": [
       {
         "kind": "miri",
-        "reason": "Pure-Rust UB-adjacent hazard; Miri is the strongest concrete-execution witness when the path is supported",
+        "reason": "Pure-Rust UB-adjacent hazard; Miri is the strongest concrete-execution witness when the path is supported. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "cargo +nightly miri test read_checked",
         "required": false
       },
       {
         "kind": "cargo-careful",
-        "reason": "cargo-careful is a cheaper compatibility-oriented runtime check for several unsafe preconditions",
+        "reason": "cargo-careful is a cheaper compatibility-oriented runtime check for several unsafe preconditions. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "cargo +nightly careful test read_checked",
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
-      "Missing visible local guard for inferred safety obligations",
+      "Missing visible local guard for inferred safety obligations: Nullability guard code was detected, but it supports non-nullness only; pointer liveness remains unresolved",
       "No related test path was found by static search",
       "No witness receipt imported for this card"
     ],
-    "next_action": "Add or expose local guards for these `raw_pointer_read` safety obligations: (1) buffer has enough bytes for the accessed type, (2) pointer is aligned for the accessed type, (3) memory is initialized for the accessed type, (4) access remains inside one live allocation.",
+    "next_action": "Add or expose local guards for these `raw_pointer_read` safety obligations: (1) pointer is live and dereferenceable for the accessed type, (2) buffer has enough bytes for the accessed type, (3) pointer is aligned for the accessed type, (4) memory is initialized for the accessed type, (5) access remains inside one live allocation.",
     "verify_commands": [
       "cargo +nightly miri test read_checked",
       "cargo +nightly careful test read_checked"

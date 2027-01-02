@@ -61,6 +61,7 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "Missing `# Safety` documentation or `SAFETY:` / `Safety:` comment",
       "Missing visible local guard for inferred safety obligations",
@@ -167,6 +168,7 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "Missing `# Safety` documentation or `SAFETY:` / `Safety:` comment",
       "Missing visible local guard for inferred safety obligations",
@@ -273,6 +275,7 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "Missing `# Safety` documentation or `SAFETY:` / `Safety:` comment",
       "Missing visible local guard for inferred safety obligations",
@@ -379,6 +382,7 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "No related test path was found by static search",
       "No witness receipt imported for this card"

@@ -35,7 +35,7 @@
         "discharge": {
           "present": false,
           "state": "missing",
-          "summary": "No obligation-specific guard code was detected"
+          "summary": "No obligation-specific guard code was detected for the `unknown` obligation (no guard pattern is recognized for this obligation)"
         },
         "reach": {
           "present": true,
@@ -59,6 +59,13 @@
         "reason": "The analyzer could not infer a precise witness route; use manual unsafe contract review",
         "command": null,
         "required": false
+      }
+    ],
+    "related_tests": [
+      {
+        "name": "probe_custom_trait_impl",
+        "file": "src/lib.rs",
+        "line": 22
       }
     ],
     "missing": [
@@ -94,7 +101,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "missing",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",

@@ -1308,6 +1308,56 @@ const FIXTURE_GOLDENS: &[&str] = &[
     "pin_new_unchecked",
     "unsafe_fn_unknown_family_no_card",
     "unsafe_fn_pointer_field_no_cards",
+    "asm_options_contradiction",
+    "assume_init_definition_no_cards",
+    "atomic_pointer_state_fetch_not_same_call",
+    "atomic_pointer_state_swap_not_same_call",
+    "ffi_argument_null_check_guard",
+    "ffi_argument_nullable_no_invented_obligation",
+    "ffi_argument_unguarded_not_guard",
+    "ffi_return_value_checked_guard",
+    "ffi_return_value_debug_assert_not_guard",
+    "ffi_return_value_discard_no_obligation",
+    "ffi_return_value_ignored_no_obligation",
+    "ffi_return_value_unchecked_not_guard",
+    "ffi_safe_wrapper_only_no_cards",
+    "from_utf8_unchecked_definition_no_cards",
+    "maybeuninit_assume_init_drop_state_bit_guard",
+    "maybeuninit_assume_init_drop_state_bit_other_slot_not_guard",
+    "maybeuninit_assume_init_drop_state_bit_wrong_arm_not_guard",
+    "mixed_source_roles",
+    "movement_context_card_not_new",
+    "multiline_transmute_all_obligations_met",
+    "public_unsafe_trait_with_safety_docs",
+    "raw_pointer_deref_alignment_is_aligned_guard",
+    "raw_pointer_deref_alignment_post_check_not_guard",
+    "raw_pointer_deref_brownfield_inherited",
+    "raw_pointer_deref_coverage_improved",
+    "raw_pointer_deref_coverage_worsened",
+    "raw_pointer_deref_free_fn_stray_align_not_guard",
+    "raw_pointer_deref_ref_wrapped_cast",
+    "raw_pointer_deref_resolved",
+    "raw_pointer_deref_through_unsafecell_get",
+    "raw_pointer_read_same_receiver_is_null_guard",
+    "raw_pointer_read_unrelated_is_null_not_guard",
+    "reach_bare_mention_no_call_not_reach",
+    "reach_owner_called_in_cfg_test_reached",
+    "reach_production_ref_in_test_file_not_reached",
+    "reach_self_named_test_not_reach",
+    "set_len_definition_no_cards",
+    "slice_from_raw_parts_definition_no_cards",
+    "target_feature_simd_dispatch_repetition",
+    "transmute_all_obligations_met",
+    "transmute_layout_only_not_guard",
+    "unsafe_declaration_volume_summary",
+    "unsafe_fn_call_ref_borrow_not_deref",
+    "unsafe_impl_custom_trait_contract_not_guard",
+    "vec_set_len_cap_not_len_not_guard",
+    "vec_set_len_len_and_cap_guard",
+    "vec_set_len_len_read_cap_guard_not_guard",
+    "witness_mismatch_tool",
+    "zeroed_call_still_cards",
+    "zeroed_definition_no_cards",
 ];
 
 /// Regenerate `expected.cards.json` for each named fixture (or all
@@ -1765,6 +1815,51 @@ mod tests {
             return Err(format!(
                 "calibration fixture(s) with expected.cards.json are missing JSON golden coverage: {}",
                 missing.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_goldens_registry_matches_expected_cards_files() -> Result<(), String> {
+        let registered = FIXTURE_GOLDENS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<&'static str>>();
+
+        let mut unregistered = BTreeSet::new();
+        for entry in fs::read_dir(workspace_root().join("fixtures"))
+            .map_err(|err| format!("read fixtures directory failed: {err}"))?
+        {
+            let entry = entry.map_err(|err| format!("read fixtures entry failed: {err}"))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if !path.join("expected.cards.json").exists() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !registered.contains(name) {
+                unregistered.insert(name.to_owned());
+            }
+        }
+
+        let mut missing_goldens = BTreeSet::new();
+        for fixture in FIXTURE_GOLDENS {
+            if !fixture_root(fixture).join("expected.cards.json").exists() {
+                missing_goldens.insert((*fixture).to_owned());
+            }
+        }
+
+        if !unregistered.is_empty() || !missing_goldens.is_empty() {
+            return Err(format!(
+                "fixture golden registry drift: unregistered expected.cards.json fixtures: [{}]; registered fixtures without expected.cards.json: [{}]",
+                unregistered.into_iter().collect::<Vec<_>>().join(", "),
+                missing_goldens.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
 

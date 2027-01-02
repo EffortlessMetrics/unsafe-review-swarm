@@ -23,7 +23,8 @@
     ],
     "obligations": [
       "foreign declaration matches ABI and layout on both sides",
-      "ownership, lifetime, and nullability contract is explicit"
+      "ownership, lifetime, and nullability contract is explicit",
+      "foreign call return value is checked before use"
     ],
     "obligation_evidence": [
       {
@@ -37,7 +38,7 @@
         "discharge": {
           "present": false,
           "state": "missing",
-          "summary": "No obligation-specific guard code was detected"
+          "summary": "No obligation-specific guard code was detected for the `abi` obligation (no guard pattern is recognized for this obligation)"
         },
         "reach": {
           "present": false,
@@ -73,6 +74,30 @@
           "state": "missing",
           "summary": "No imported witness receipt was found"
         }
+      },
+      {
+        "key": "return-value",
+        "description": "foreign call return value is checked before use",
+        "contract": {
+          "present": true,
+          "state": "present",
+          "summary": "Nearby `SAFETY:` comment was detected"
+        },
+        "discharge": {
+          "present": false,
+          "state": "missing",
+          "summary": "No return-value check with a diverging error arm was detected"
+        },
+        "reach": {
+          "present": false,
+          "state": "missing",
+          "summary": "No static test mention of owner `run` was found"
+        },
+        "witness": {
+          "present": false,
+          "state": "missing",
+          "summary": "No imported witness receipt was found"
+        }
       }
     ],
     "contract": "Nearby `SAFETY:` comment was detected",
@@ -82,13 +107,13 @@
     "witness_routes": [
       {
         "kind": "asan",
-        "reason": "FFI boundary detected; sanitizer/cargo-careful is usually more suitable than Miri for foreign calls",
+        "reason": "FFI boundary detected; sanitizer/cargo-careful is usually more suitable than Miri for foreign calls. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "RUSTFLAGS='-Z sanitizer=address' cargo +nightly test run",
         "required": false
       },
       {
         "kind": "cargo-careful",
-        "reason": "cargo-careful can cheaply exercise Rust-side FFI boundary assumptions when a focused test exists",
+        "reason": "cargo-careful can cheaply exercise Rust-side FFI boundary assumptions when a focused test exists. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "cargo +nightly careful test run",
         "required": false
       },
@@ -99,6 +124,7 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "Missing visible local guard for inferred safety obligations",
       "No related test path was found by static search",
