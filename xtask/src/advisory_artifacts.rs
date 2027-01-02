@@ -9502,34 +9502,80 @@ fn require_witness_plan_card_projections(
         for section in &sections {
             require_witness_plan_common_card_projection(section, path, card_id, card)?;
         }
+
+        // Collect every route entry from every section belonging to this card.
+        // A card may legitimately appear in several route groups, so its routes
+        // can be split across sections; the union is what must match the plan.
+        let mut route_entries = Vec::new();
+        for section in &sections {
+            route_entries.extend(witness_plan_route_entries(section));
+        }
+        let actual_headers = route_entries
+            .iter()
+            .map(|entry| witness_plan_route_entry_header(entry))
+            .collect::<Vec<_>>();
+
+        let expected_headers = card
+            .witness_routes
+            .iter()
+            .map(|route| {
+                let mut header = format!("- Route: `{}`", route.kind);
+                if route.required {
+                    header.push_str(" (required)");
+                }
+                header
+            })
+            .collect::<Vec<_>>();
+
+        let mut actual_sorted = actual_headers.clone();
+        actual_sorted.sort();
+        let mut expected_sorted = expected_headers.clone();
+        expected_sorted.sort();
+        if actual_sorted != expected_sorted {
+            return Err(format!(
+                "{} witness-plan ReviewCard `{card_id}` witness routes must match exactly: expected {:?}, found {:?}",
+                path.display(),
+                expected_sorted,
+                actual_sorted
+            ));
+        }
+
+        // Validate each expected route's reason and command inside its own entry,
+        // so an extra or contradictory bullet in another entry cannot satisfy it.
+        let mut used = vec![false; route_entries.len()];
         for route in &card.witness_routes {
-            let route_line = format!("- Route: `{}`", route.kind);
-            let Some(route_section) = sections
+            let mut header = format!("- Route: `{}`", route.kind);
+            if route.required {
+                header.push_str(" (required)");
+            }
+            let index = route_entries
                 .iter()
-                .copied()
-                .find(|section| section.contains(&route_line))
-            else {
+                .enumerate()
+                .find(|(entry_index, entry)| {
+                    !used[*entry_index]
+                        && witness_plan_route_entry_header(entry) == header
+                })
+                .map(|(entry_index, _)| entry_index)
+                .ok_or_else(|| {
+                    format!(
+                        "{} witness-plan ReviewCard `{card_id}` witness route must include `{header}`",
+                        path.display()
+                    )
+                })?;
+            used[index] = true;
+            let entry = &route_entries[index];
+
+            let reason_line = format!("  - Reason: {}", route.reason);
+            if !entry.lines().any(|line| line.trim() == reason_line.trim()) {
                 return Err(format!(
-                    "{} witness-plan ReviewCard `{card_id}` witness route must include `{route_line}`",
-                    path.display()
+                    "{} witness-plan ReviewCard `{card_id}` witness route reason must include `{}`",
+                    path.display(),
+                    reason_line.trim()
                 ));
-            };
-            require_witness_plan_card_line(
-                route_section,
-                path,
-                card_id,
-                "witness route",
-                &route_line,
-            )?;
-            require_witness_plan_card_line(
-                route_section,
-                path,
-                card_id,
-                "witness route reason",
-                &format!("  - Reason: {}", route.reason),
-            )?;
+            }
+
             if let Some(command) = &route.command {
-                require_witness_plan_route_command(route_section, path, card_id, command)?;
+                require_witness_plan_route_command(entry, path, card_id, command)?;
             }
         }
     }
@@ -9760,6 +9806,36 @@ fn witness_plan_card_sections<'a>(text: &'a str, card_id: &str) -> Vec<&'a str> 
     sections
 }
 
+fn witness_plan_route_entries(section: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("- Route:") {
+            if !current.is_empty() {
+                entries.push(current.join("\n"));
+            }
+            current.clear();
+            current.push(line);
+        } else if !current.is_empty() {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        entries.push(current.join("\n"));
+    }
+    entries
+}
+
+fn witness_plan_route_entry_header(entry: &str) -> String {
+    entry
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("- Route:"))
+        .unwrap_or("")
+        .to_string()
+}
+
 fn require_witness_plan_card_line(
     section: &str,
     path: &Path,
@@ -9778,20 +9854,47 @@ fn require_witness_plan_card_line(
 }
 
 fn require_witness_plan_route_command(
-    section: &str,
+    entry: &str,
     path: &Path,
     card_id: &str,
     command: &str,
 ) -> Result<(), String> {
-    let expected = format!("```bash\n{command}\n```");
-    if section.contains(&expected) {
-        Ok(())
-    } else {
-        Err(format!(
+    let fenced_commands = witness_plan_fenced_commands(entry);
+    if fenced_commands.len() != 1 {
+        return Err(format!(
+            "{} witness-plan ReviewCard `{card_id}` witness route command must include exactly one fenced command `{command}`",
+            path.display()
+        ));
+    }
+    if fenced_commands[0].trim() != command.trim() {
+        return Err(format!(
             "{} witness-plan ReviewCard `{card_id}` witness route command must include fenced command `{command}`",
             path.display()
-        ))
+        ));
     }
+    Ok(())
+}
+
+fn witness_plan_fenced_commands(text: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut inside = false;
+    let mut current = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !inside {
+            if trimmed.starts_with("```") {
+                inside = true;
+                current.clear();
+            }
+        } else if trimmed.starts_with("```") {
+            inside = false;
+            commands.push(current.join("\n").trim().to_string());
+            current.clear();
+        } else {
+            current.push(trimmed);
+        }
+    }
+    commands
 }
 
 fn require_witness_plan_verify_commands(
@@ -12821,6 +12924,84 @@ RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner
             err.contains("suggested_first_pr_has_manual_candidate_pr_aperture"),
             "{err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn witness_plan_projection_accepts_crlf_and_rejects_extra_route() -> Result<(), String> {
+        let mut card = minimal_comment_card_projection("card-1", "ffi_call", "fill_inner", "ffi");
+        card.class_name = "miri_unsupported".to_string();
+        card.proof_path = "observable_red_green".to_string();
+        card.path = "src/backends/windows.rs".to_string();
+        card.line = 51;
+        card.operation =
+            "unsafe { ProcessPrng(dest.as_mut_ptr().cast::<u8>(), dest.len()) }".to_string();
+        card.next_action =
+            "Use sanitizer/cargo-careful or an explicit FFI boundary contract.".to_string();
+        card.verify_commands = vec![
+            "RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner".to_string(),
+            "cargo +nightly careful test fill_inner".to_string(),
+        ];
+        card.witness_routes = vec![WitnessRouteProjection {
+            kind: "cargo-careful".to_string(),
+            reason: "cargo-careful can exercise Rust-side FFI assumptions".to_string(),
+            command: Some("cargo +nightly careful test fill_inner".to_string()),
+            required: false,
+        }];
+        let mut projections = BTreeMap::new();
+        projections.insert(card.id.clone(), card);
+        let text = r#"
+#### `card-1`
+
+- Class: `miri_unsupported`
+- Proof path: `observable_red_green`
+- Location: src/backends/windows.rs:51
+- Operation family: `ffi`
+- Operation: `unsafe { ProcessPrng(dest.as_mut_ptr().cast::<u8>(), dest.len()) }`
+- Hazards: none recorded
+- Next action: Use sanitizer/cargo-careful or an explicit FFI boundary contract.
+- Hypothesis to confirm: static `miri_unsupported` ReviewCard
+- Confirmation step: build/run `RUSTFLAGS='-Z sanitizer=address' cargo +nightly test fill_inner` first
+- Route: `cargo-careful`
+  - Reason: cargo-careful can exercise Rust-side FFI assumptions
+  - Command:
+
+```bash
+cargo +nightly careful test fill_inner
+```
+
+## Trust boundary
+"#;
+
+        let crlf = text.replace('\n', "\r\n");
+        require_witness_plan_card_projections(
+            &crlf,
+            Path::new("target/test/witness-plan.md"),
+            &projections,
+        )?;
+
+        let bad = text.replace(
+            "- Route: `cargo-careful`\n  - Reason: cargo-careful can exercise Rust-side FFI assumptions",
+            "- Route: `cargo-careful`\n  - Reason: cargo-careful can exercise Rust-side FFI assumptions\n- Route: `conflicting`\n  - Reason: contradictory",
+        );
+        let err = err_text(require_witness_plan_card_projections(
+            &bad,
+            Path::new("target/test/witness-plan.md"),
+            &projections,
+        ))?;
+        assert!(err.contains("witness routes must match exactly"), "{err}");
+
+        let bad_command = text.replace(
+            "cargo +nightly careful test fill_inner\n```",
+            "cargo +nightly careful test fill_inner\n```\n\n```bash\ncargo +nightly miri test fill_inner\n```",
+        );
+        let err = err_text(require_witness_plan_card_projections(
+            &bad_command,
+            Path::new("target/test/witness-plan.md"),
+            &projections,
+        ))?;
+        assert!(err.contains("exactly one fenced command"), "{err}");
+
         Ok(())
     }
 }
