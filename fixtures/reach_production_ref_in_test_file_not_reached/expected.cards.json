@@ -1,9 +1,9 @@
 [
   {
     "id": "UR-reach-production-ref-in-test-file-not-reached-src-lib-rs-new-unsafe_fn-unsafe_declaration-new-64255c82962b-unknown-c1",
-    "class": "contract_missing",
-    "priority": "high",
-    "confidence": "high",
+    "class": "unsafe_unreached",
+    "priority": "medium",
+    "confidence": "medium",
     "proof_path": "human_review_only",
     "site": {
       "file": "src/lib.rs",
@@ -28,9 +28,9 @@
         "key": "caller-contract",
         "description": "unsafe declaration caller contract is documented and reviewable",
         "contract": {
-          "present": false,
-          "state": "missing",
-          "summary": "Public unsafe API is missing nearby `# Safety` documentation"
+          "present": true,
+          "state": "present",
+          "summary": "Nearby `SAFETY:` documentation was detected"
         },
         "discharge": {
           "present": true,
@@ -49,7 +49,7 @@
         }
       }
     ],
-    "contract": "Public unsafe API is missing nearby `# Safety` documentation",
+    "contract": "Nearby `SAFETY:` documentation was detected",
     "discharge": "Public unsafe API declaration is a caller-contract site; local guard evidence is not expected at the declaration",
     "reach": "No static test mention of owner `new` was found",
     "witness": "No imported witness receipt was found",
@@ -61,15 +61,15 @@
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
-      "Missing public `# Safety` documentation for unsafe API",
       "No related test path was found by static search",
       "No witness receipt imported for this card"
     ],
-    "next_action": "Add a precise public `# Safety` section that names the required caller obligations.",
+    "next_action": "Add or identify a focused test path that reaches the safe wrapper around this unsafe seam.",
     "verify_commands": [],
     "confirmation_cue": {
-      "hypothesis_to_confirm": "static `contract_missing` ReviewCard for `pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {`; confirm with external evidence before treating it as observed runtime behavior",
+      "hypothesis_to_confirm": "static `unsafe_unreached` ReviewCard for `pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {`; confirm with external evidence before treating it as observed runtime behavior",
       "build_this_first": {
         "kind": "witness_route",
         "command": null,
@@ -93,7 +93,7 @@
       "trust_boundary": "static unsafe contract review only; not memory-safety proof, not UB-free status, not Miri-clean status, and not a site-execution claim unless a matching witness receipt says so."
     },
     "coverage": {
-      "contract_coverage": "missing",
+      "contract_coverage": "present",
       "guard_coverage": "present",
       "test_reach_coverage": "missing",
       "witness_receipt_coverage": "missing",

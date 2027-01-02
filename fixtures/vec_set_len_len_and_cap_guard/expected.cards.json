@@ -93,6 +93,13 @@
         "required": false
       }
     ],
+    "related_tests": [
+      {
+        "name": "probe_len_and_cap_guard",
+        "file": "src/lib.rs",
+        "line": 20
+      }
+    ],
     "missing": [
       "No witness receipt imported for this card"
     ],
@@ -128,7 +135,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "present",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",
